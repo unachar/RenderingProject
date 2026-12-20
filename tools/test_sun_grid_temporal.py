@@ -4,6 +4,9 @@ Real PrepareSunVolume + DispatchSunVolume, writer and shaft column reconstructio
 Only the camera interface, controlled two-layer density and texture resource operations
 are staged. R16F stores, logical padded sample addresses and Z interpolation use
 buffer-backed shader operations. The direct term is the analytic reference, not a marched fallback.
+Static-cloud recenter controls evaluate every distinct old/new X/Z/width
+combination at the same receivers. A world-block anchor is an offline A/B:
+it uses the same writer, storage and reader, not a production policy.
 Not a native GPU frame, fog integral or FPS test.
 """
 import os
@@ -137,6 +140,9 @@ float CloudRaymarchLayerDensity(float3 p, CloudLayerParameters layer,uint i){
     // This diagnostic read does not change what the production path draws.
     float grid=CloudShaftColumnVisibility(c,spacing,w);
     Result[lane]=float4(lerp(exact,grid,w),exact,w,grid);
+    // Record the actual projected world receiver, without reconstructing the
+    // shader's low-sun/altitude path a second time on the host.
+    Result[64*32+lane]=float4(foot,0,0);
 }
 '''
 

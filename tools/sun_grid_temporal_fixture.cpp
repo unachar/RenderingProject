@@ -14,6 +14,105 @@ struct Stats {
     void Add(double v) {Require(std::isfinite(v),"non-finite probe");sq+=v*v;peak=std::max(peak,std::abs(v));++n;}
     double Rms() const {return n?std::sqrt(sq/n):0;}
 };
+// Offline policy, not a renderer change. Quantizing *only* the current canonical
+// layout makes an additional layout change between production snaps impossible.
+// The unit for the width bands is fixed to the full cloud stack, not the eye
+// height. The centre lattice step uses the quantized width in both axes.
+SunConstants blockAnchor(SunConstants s){
+    const float widthStep=6.f*(s.Grid.w-s.Grid.z)/8.f;
+    s.Light.z=std::max(widthStep,std::round(s.Light.z/widthStep)*widthStep);
+    const float block=4.f*s.Light.z/s.Sampling.x;
+    s.Grid.x=std::round(s.Grid.x/block)*block;
+    s.Grid.y=std::round(s.Grid.y/block)*block;
+    return s;
+}
+bool sameStudyLayout(const SunConstants& a,const SunConstants& b){
+    return a.Grid.x==b.Grid.x && a.Grid.y==b.Grid.y && a.Light.z==b.Light.z;
+}
+struct Band {
+    Stats pop,anchorPop,dx,dz,width;
+    void Add(double baseline,double candidate,const double* v){
+        pop.Add(baseline);anchorPop.Add(candidate);dx.Add(v[0]);dz.Add(v[1]);width.Add(v[2]);
+    }
+};
+struct Attribution {
+    Band bins[4][2]{},all{};
+    Stats actualPhysical,anchorPhysical,closure;
+    size_t candidateChanges{},actualDirect{},candidateDirect{};
+    double peakDistance{},peakPop{},peakEffects[3]{};
+    bool peakDominantZ{};
+    void Report(U set) const {
+        static constexpr const char* labels[]={"<1/8","1/8..1/2","1/2..1",">=1"};
+        std::printf("    static same-pose snaps, set %u; projected distance/mean width & dominant axis: "
+                    "count, pop RMS/peak -> block-anchor RMS/peak; signed-factor RMS (X/Z/width)\n",set);
+        for(U b=0;b<4;++b)for(U a=0;a<2;++a){
+            const auto& v=bins[b][a];if(!v.pop.n)continue;
+            std::printf("      %-9s %s %5zu: %.5f/%.5f -> %.5f/%.5f; %.5f/%.5f/%.5f\n",
+                        labels[b],a?"Z":"X",v.pop.n,v.pop.Rms(),v.pop.peak,v.anchorPop.Rms(),
+                        v.anchorPop.peak,v.dx.Rms(),v.dz.Rms(),v.width.Rms());
+        }
+        std::printf("    worst original signed jump %+.6f (X/Z/width %+.6f/%+.6f/%+.6f), "
+                    "distance %.3f widths, %s-dominant receiver.\n",
+                    peakPop,peakEffects[0],peakEffects[1],peakEffects[2],peakDistance,peakDominantZ?"Z":"X");
+        std::printf("    all baseline snap probes %zu: %.7f/%.7f -> %.7f/%.7f; "
+                    "X/Z/width RMS %.7f/%.7f/%.7f, max closure %.2g; block-anchor snaps %zu.\n"
+                    "    all %zu receiver-frames: analytic RMS/peak %.7f/%.7f -> %.7f/%.7f; "
+                    "receivers with direct weight %zu -> %zu (not trajectory ray counts).\n",
+                    all.pop.n,all.pop.Rms(),all.pop.peak,all.anchorPop.Rms(),all.anchorPop.peak,
+                    all.dx.Rms(),all.dz.Rms(),all.width.Rms(),closure.peak,candidateChanges,
+                    actualPhysical.n,actualPhysical.Rms(),actualPhysical.peak,
+                    anchorPhysical.Rms(),anchorPhysical.peak,actualDirect,candidateDirect);
+    }
+};
+// Marginal effect of replacing each factor (X origin, Z origin, width), averaged
+// over all six old->new orders. Includes footprint-dependent confidence as drawn.
+// The three signed effects sum to the same-pose pop, not to the sum of their RMS.
+template<class Draw>
+void AttributeSnap(Attribution& report,const SunConstants& old,const SunConstants& now,
+                   const std::vector<XMFLOAT4>& was,const std::vector<XMFLOAT4>& current,
+                   const std::vector<XMFLOAT4>& oldAnchor,const std::vector<XMFLOAT4>& anchor,
+                   const XMFLOAT4* feet,Draw draw){
+    using Frame=std::vector<XMFLOAT4>;
+    std::array<Frame,8> storage;
+    std::array<const Frame*,8> v{};
+    const U changed=U(now.Grid.x!=old.Grid.x)|(U(now.Grid.y!=old.Grid.y)<<1)|(U(now.Light.z!=old.Light.z)<<2);
+    for(U mask=0;mask<8;++mask){
+        U key=mask&changed;
+        if(key==0)v[mask]=&was;
+        else if(key==changed)v[mask]=&current;
+        else if(mask!=key)v[mask]=v[key];
+        else{
+            auto hybrid=old;
+            if(key&1)hybrid.Grid.x=now.Grid.x;
+            if(key&2)hybrid.Grid.y=now.Grid.y;
+            if(key&4)hybrid.Light.z=now.Light.z;
+            storage[key]=draw(hybrid);v[key]=&storage[key];
+        }
+    }
+    for(U i=0;i<Lanes;++i){
+        double effect[3]{};
+        for(U axis=0;axis<3;++axis){
+            U bit=1u<<axis;
+            for(U m=0;m<8;++m)if(!(m&bit)){
+                Require((*v[m])[i].y==current[i].y && (*v[m|bit])[i].y==current[i].y,"hybrid oracle moved");
+                // A subset of zero or two preceding factors has probability 1/3;
+                // a particular singleton has probability 1/6.
+                effect[axis]+=(double((*v[m|bit])[i].x)-(*v[m])[i].x) / ((m==0 || m==(7^bit))?3.:6.);
+            }
+        }
+        const double pop=double(current[i].x)-was[i].x,other=double(anchor[i].x)-oldAnchor[i].x;
+        report.closure.Add(pop-effect[0]-effect[1]-effect[2]);
+        const double x=std::abs(feet[i].x-.5*(double(now.Grid.x)+old.Grid.x));
+        const double z=std::abs(feet[i].y-.5*(double(now.Grid.y)+old.Grid.y));
+        const double radius=2*std::max(x,z)/(double(now.Light.z)+old.Light.z);
+        const U bin=radius<.125?0:radius<.5?1:radius<1?2:3;
+        if(std::abs(pop)>report.all.pop.peak){
+            report.peakPop=pop;report.peakDistance=radius;report.peakDominantZ=z>x;
+            std::copy_n(effect,3,report.peakEffects);
+        }
+        report.bins[bin][z>x].Add(pop,other,effect);report.all.Add(pop,other,effect);
+    }
+}
 void run(Harness& h, VkPipeline writer,VkPipeline probe,U set,bool moveEye,bool moveCloud,
          Buffer& params,Buffer& cache,Buffer& stamps,Buffer& results) {
     U n=set?129:128, slices=8, cells=n*n, groups=(n+7)/8;
@@ -33,6 +132,10 @@ void run(Harness& h, VkPipeline writer,VkPipeline probe,U set,bool moveEye,bool 
     Stats lag,recenter,physical,column,confidence,closure;
     U mixedSnaps=0, widthChanges=0;
     SunConstants prev{};
+    Attribution study{};
+    const bool studyStatic=moveEye && !moveCloud;
+    // Reuse the baseline old-layout scratch slot for counterfactual diagnostics;
+    // no history, textures, additional row updates or probe taps proposed at runtime.
     for(U f=0;f<Frames;++f){
         float k=float(std::min(f,Stop));
         float walk=moveEye?k:0, drift=moveCloud?k:0;
@@ -83,6 +186,29 @@ void run(Harness& h, VkPipeline writer,VkPipeline probe,U set,bool moveEye,bool 
                 Require(!std::memcmp(row,row+words,n*sizeof(U)),"current density row disagrees with full cache");
             }
         }
+        if(studyStatic){
+            auto redraw=[&](const SunConstants& s){return write(s,2,1,0,groups,groups);};
+            const auto anchor=blockAnchor(current);
+            const bool anchorChanged=f && !sameStudyLayout(blockAnchor(prev),anchor);
+            Require(!anchorChanged || snap,"block anchor changed between canonical snaps");
+            study.candidateChanges+=anchorChanged;
+            auto anchored=redraw(anchor);
+            for(U i=0;i<Lanes;++i){
+                Require(anchored[i].y==fresh[i].y,"anchored oracle moved");
+                study.actualPhysical.Add(fresh[i].x-fresh[i].y);
+                study.anchorPhysical.Add(anchored[i].x-fresh[i].y);
+                study.actualDirect+=fresh[i].z<1.f;
+                study.candidateDirect+=anchored[i].z<1.f;
+            }
+            if(snap){
+                auto before=anchorChanged?redraw(blockAnchor(prev)):anchored;
+                // Probe always writes the same world receiver at each lane for this
+                // frame. Copy the feet before replaying all distinct hybrid layouts.
+                auto* out=results.As<XMFLOAT4>()+Lanes;
+                const std::vector<XMFLOAT4> feet(out,out+Lanes);
+                AttributeSnap(study,prev,current,old,fresh,before,anchored,feet.data(),redraw);
+            }
+        }
         if(cmd.stride==1){++full;Require(frameCols==cells,"full columns");}
         else if(cmd.stride){++stripe;phaseMask|=1u<<cmd.phase;Require(frameCols>0 && frameCols<cells,"invalid stripe");}
         else {++skipped;Require(frameCols==0,"unexpected write");}
@@ -106,6 +232,16 @@ void run(Harness& h, VkPipeline writer,VkPipeline probe,U set,bool moveEye,bool 
             }
         }
         prev=current;
+    }
+    if(studyStatic){
+        size_t n=0;for(const auto& bs:study.bins)for(const auto& b:bs)n+=b.pop.n;
+        Require(study.all.pop.n==recenter.n && n==recenter.n && study.closure.peak<1e-12,
+                "per-distance axis attribution did not close");
+        Require(study.candidateChanges>0 && study.candidateChanges<=snaps && study.actualPhysical.n==Frames*Lanes,
+                "anchor never crossed a true boundary or added layout changes");
+        if(set==2)Require(study.bins[3][0].pop.n && study.bins[3][1].pop.n && study.all.width.peak>0,
+                          "holdout lost far receivers or width changes");
+        else Require(study.all.width.peak==0,"fixed-width camera had a width effect");
     }
     Require((moveEye?snaps>0:snaps==0) && full==1+snaps,"snap cadence");
     // Absolute transmission-error ceilings: original fixtures from 7ce086f;
@@ -140,6 +276,7 @@ void run(Harness& h, VkPipeline writer,VkPipeline probe,U set,bool moveEye,bool 
     if(snaps) std::printf("    same-pose split: column RMS/peak %.7f/%.7f, confidence RMS/peak %.7f/%.7f; "
                           "%u changed-confidence probes, %u width changes, closure %.2g\n",
                           column.Rms(),column.peak,confidence.Rms(),confidence.peak,mixedSnaps,widthChanges,closure.peak);
+    if(studyStatic)study.Report(set);
 }
 // Fixed world receivers, with static and moving density. The camera straddles the old
 // rounding boundary on one or both axes; compare real cached draws with the
@@ -274,7 +411,7 @@ int main(){
         release();
         Harness h;h.Init();Buffer params,cache,stamps,results;
         h.Alloc(params,sizeof(Params));h.Alloc(cache,Slots*129*129*9*sizeof(U));h.Alloc(stamps,Slots*129*129*sizeof(U));
-        h.Alloc(results,Lanes*sizeof(XMFLOAT4));h.Bind(0,params);h.Bind(1,cache);h.Bind(2,stamps);h.Bind(3,results);
+        h.Alloc(results,2*Lanes*sizeof(XMFLOAT4));h.Bind(0,params);h.Bind(1,cache);h.Bind(2,stamps);h.Bind(3,results);
         auto writer=h.Compile("Write.spv","Write"),probe=h.Compile("Probe.spv","Probe");
         for(U set:{0u,1u,2u})for(bool eyeMotion:{false,true})for(bool windMotion:{false,true})
             run(h,writer,probe,set,eyeMotion,windMotion,params,cache,stamps,results);
