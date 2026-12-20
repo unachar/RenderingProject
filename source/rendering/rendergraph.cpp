@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <memory>
 #include <numeric>
+#include <span>
 
 namespace
 {
@@ -312,10 +313,36 @@ void RenderGraph::VisitBarrierBatches(ID3D12GraphicsCommandList* commandList, Vi
         automaticCount += resource.Resource != nullptr && resource.AutomaticBarriers;
     }
 
-    // Merged uses generate at most one barrier per automatic resource in a pass.
-    // This is a reserve hint only: the final batch can span several passes.
-    vector<D3D12_RESOURCE_BARRIER> barriers;
-    barriers.reserve((std::min)(automaticCount, m_MaxPassUsages));
+    // A merged pass, and also the entire final-state batch, can emit at most
+    // one barrier per declared resource. Keep small batches local to this execution.
+    constexpr size_t InlineBarriers = 16;
+    D3D12_RESOURCE_BARRIER inlineBarriers[InlineBarriers];
+    size_t inlineCount = 0;
+    const bool fitsInline = m_Resources.size() <= InlineBarriers;
+    vector<D3D12_RESOURCE_BARRIER> overflow;
+    if (!fitsInline)
+    {
+        // A hint, not a cap: the final batch can span several passes.
+        overflow.reserve((std::min)(automaticCount, m_MaxPassUsages));
+    }
+    auto append = [&](const D3D12_RESOURCE_BARRIER& barrier) {
+        if (fitsInline)
+        {
+            inlineBarriers[inlineCount++] = barrier;
+        }
+        else
+        {
+            overflow.push_back(barrier);
+        }
+    };
+    auto flush = [&](PassRecord* pass) {
+        const std::span<const D3D12_RESOURCE_BARRIER> batch =
+            fitsInline ? std::span<const D3D12_RESOURCE_BARRIER>(inlineBarriers, inlineCount) :
+                         std::span<const D3D12_RESOURCE_BARRIER>(overflow);
+        visit(batch, pass);
+        inlineCount = 0;
+        overflow.clear();
+    };
 
     for (const uint32_t passIndex : m_ExecutionOrder)
     {
@@ -331,7 +358,6 @@ void RenderGraph::VisitBarrierBatches(ID3D12GraphicsCommandList* commandList, Vi
                 }
             }
         }
-        barriers.clear();
 
         for (const Usage& usage : pass.Usages)
         {
@@ -347,20 +373,19 @@ void RenderGraph::VisitBarrierBatches(ID3D12GraphicsCommandList* commandList, Vi
             const bool write = uav && IsWriteAccess(usage.AccessMode);
             if (previous.State != usage.State)
             {
-                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(resource.Resource, previous.State,
-                                                                        usage.State, resource.Subresource));
+                append(CD3DX12_RESOURCE_BARRIER::Transition(resource.Resource, previous.State, usage.State,
+                                                            resource.Subresource));
             }
             else if (uav && previous.PreviousUav && (previous.PreviousWrite || write))
             {
-                barriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(resource.Resource));
+                append(CD3DX12_RESOURCE_BARRIER::UAV(resource.Resource));
             }
             previous = {usage.State, uav, write};
         }
 
-        visit(barriers, &pass);
+        flush(&pass);
     }
 
-    barriers.clear();
     for (uint32_t resourceIndex = 0; resourceIndex < m_Resources.size(); ++resourceIndex)
     {
         const ResourceRecord& resource = m_Resources[resourceIndex];
@@ -369,10 +394,10 @@ void RenderGraph::VisitBarrierBatches(ID3D12GraphicsCommandList* commandList, Vi
         {
             continue;
         }
-        barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(resource.Resource, states[resourceIndex].State,
-                                                               resource.FinalState, resource.Subresource));
+        append(CD3DX12_RESOURCE_BARRIER::Transition(resource.Resource, states[resourceIndex].State,
+                                                    resource.FinalState, resource.Subresource));
     }
-    visit(barriers, nullptr);
+    flush(nullptr);
 }
 
 void RenderGraph::Reset()

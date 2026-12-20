@@ -107,7 +107,8 @@ int main() {
         }
         assert(builds[0] == 2 * repeats && builds[1] == 0);
 #if !defined(_ITERATOR_DEBUG_LEVEL) || _ITERATOR_DEBUG_LEVEL == 0
-        assert(alloc[0] >= repeats && alloc[1] == 0);
+        // This small live graph now fits the inline barrier batch too.
+        assert(alloc[0] == 0 && alloc[1] == 0);
 #endif
         printf("%u frames: scratch allocations %zu -> %zu, barrier constructions %zu -> %zu; "
                "all 9 pass callbacks and both recorded transitions match each frame.\n",
