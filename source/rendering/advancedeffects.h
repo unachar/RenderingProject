@@ -322,7 +322,8 @@ class AdvancedEffects final
             return;
         }
         const auto& quality = RenderQuality::Get();
-        const bool weather = quality.WeatherEnabled && (quality.RainIntensity > 0.001f || quality.SnowFall > 0.001f);
+        const bool weather = quality.WeatherEnabled &&
+            (RenderQuality::GetEffectiveRain() > 0.001f || RenderQuality::GetEffectiveSnowFall() > 0.001f);
         const bool bloom = (quality.DualBloom && s_BloomRequested) || quality.LensFlare || quality.SunFlare || weather ||
                            quality.Diffusion;
         const bool lens = s_Settings.HalfResolutionLens && (s_Settings.MotionBlur || s_Settings.DepthOfField);
@@ -399,7 +400,8 @@ class AdvancedEffects final
             postProcessEnabled &&
             (dualBloom || quality.LensFlare || quality.SunFlare ||
              (quality.Diffusion && quality.DiffusionAmount > 0.001f));
-        const bool weatherOverlayActive = weather && (quality.RainIntensity > 0.001f || quality.SnowFall > 0.001f);
+        const bool weatherOverlayActive = weather &&
+            (RenderQuality::GetEffectiveRain() > 0.001f || RenderQuality::GetEffectiveSnowFall() > 0.001f);
         const bool bloomPass = s_BloomAvailable && (lensEffectsActive || weatherOverlayActive);
         if (!s_Available || !commands || !scene || !depth || !(fog || exposure || motionBlur || dof || bloomPass))
         {
@@ -722,6 +724,9 @@ class AdvancedEffects final
     static inline bool s_MegaLightsFog = false;
     static inline bool s_FogHistoryValid = false, s_ExposureReset = true;
     static inline float s_PrevShaftG = 0.0f;
+    static inline bool s_PrevProceduralFog = false;
+    static inline float s_PrevWeatherFogExtinction = 0.0f;
+    static inline uint64_t s_PrevWeatherFogScene = 0;
     static inline float s_PrevFogNear = 0.0f, s_PrevFogFar = 0.0f;
     static inline XMFLOAT4X4 s_PrevViewProjection{};
     static inline XMFLOAT3 s_PrevCamera{};
@@ -1231,12 +1236,12 @@ class AdvancedEffects final
         constants.Normalization = 1.0f; // The upsample pyramid already stores normalized colors.
         constants.FlareIntensity = lensFlareEnabled ? (std::max)(0.0f, quality.LensFlareIntensity) : 0.0f;
         constants.FlareHalo = lensFlareEnabled ? (std::max)(0.0f, quality.LensFlareHalo) : 0.0f;
-        constants.RainIntensity = weather ? std::clamp(quality.RainIntensity, 0.0f, 1.0f) : 0.0f;
-        constants.SnowIntensity = weather ? std::clamp(quality.SnowFall, 0.0f, 1.0f) : 0.0f;
+        constants.RainIntensity = weather ? std::clamp(RenderQuality::GetEffectiveRain(), 0.0f, 1.0f) : 0.0f;
+        constants.SnowIntensity = weather ? std::clamp(RenderQuality::GetEffectiveSnowFall(), 0.0f, 1.0f) : 0.0f;
         static float s_Time = 0.0f;
         s_Time = fmodf(s_Time + std::clamp(World::GetRawDeltaTime(), 0.0f, 0.25f), 3600.0f);
         constants.Time = s_Time;
-        constants.WindX = quality.WindX;
+        constants.WindX = RenderQuality::GetEffectiveWindX();
         constants.FirstLevel = 0;
         FlareSourceConstants sunFlare{};
         FlareSourceConstants moonFlare{};
@@ -1742,6 +1747,20 @@ class AdvancedEffects final
             s_FogHistoryValid = false; // 前の位相関数の光芒が残らないようにする。
             s_PrevShaftG = shaftG;
         }
+        const HeightFogShader::Constants heightFog = HeightFogShader::Build(air, GetHeightFogCoverage());
+        const bool proceduralFog = fog && !gasOnly && air.Enabled && air.HeightFogEnabled &&
+                                   air.HeightFogWeatherDriven && RenderQuality::HasProceduralWeather();
+        const float weatherExtinction = proceduralFog ? heightFog.Params[0].y : 0.0f;
+        const auto weatherFogScene = TemporalHistory::Context::Capture(0, 0, 0, 0).SceneGeneration;
+        if ((proceduralFog && weatherFogScene != s_PrevWeatherFogScene) ||
+            !RenderQuality::WeatherFogHistoryCompatible(s_PrevProceduralFog, s_PrevWeatherFogExtinction,
+                                                        proceduralFog, weatherExtinction))
+        {
+            s_FogHistoryValid = false;
+        }
+        s_PrevWeatherFogScene = weatherFogScene;
+        s_PrevProceduralFog = proceduralFog;
+        s_PrevWeatherFogExtinction = weatherExtinction;
         constants.PrevViewProjection = s_FogHistoryValid ? s_PrevViewProjection : XMFLOAT4X4{};
         const float deltaTime = std::clamp(World::GetRawDeltaTime(), 0.0f, 0.25f);
         constants.CameraPosition = {position.x, position.y, position.z, deltaTime};
@@ -1788,7 +1807,6 @@ class AdvancedEffects final
             constants.LocalFogColor[index] = {volume.Color.x, volume.Color.y, volume.Color.z, 0.0f};
         }
         constants.MegaLightsFog = {s_MegaLightsFog ? 1u : 0u, static_cast<UINT>(MegaLights::GetFogSamples()), 0u, 0u};
-        const HeightFogShader::Constants heightFog = HeightFogShader::Build(air, GetHeightFogCoverage());
         std::copy(std::begin(heightFog.Params), std::end(heightFog.Params), std::begin(constants.HeightFogParams));
         if (gasOnly)
         {

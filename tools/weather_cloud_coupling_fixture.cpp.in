@@ -1,0 +1,113 @@
+#include "cloudweather.h"
+#include "cloudwind.h"
+#include <bit>
+#include <limits>
+
+#include "../../science/meteorology/weatherfield.h"
+namespace RenderQuality
+{
+    bool enabled = false;
+    Science::WeatherFieldSample sample;
+    bool HasProceduralWeather() { return enabled; }
+    const auto& GetWeatherSample() { return sample; }
+}
+namespace Science
+{
+    namespace ScienceEngine
+    {
+        struct Air { float MetersPerWorldUnit = 1; };
+        const Air& Atmosphere() { static const Air air; return air; }
+    }
+}
+CloudWeather::Drive g_LastWeather{};
+bool g_HistoryReady = true, g_PanoramaValid = true;
+CloudWeather::Drive select(bool cloudsEnabled, bool simulation)
+{
+@SELECT@
+    return weather;
+}
+
+int main()
+{
+    Science::WeatherFieldSettings cfg;
+    cfg.Enabled=true; cfg.Preset=3;
+    Science::WeatherField a,b;
+    auto here=a.Update(cfg,1.0,0,0,12);
+    auto there=b.Update(cfg,1.0,4000,2700,12);
+    assert(here.RegionalWindX==there.RegionalWindX && here.RegionalWindZ==there.RegionalWindZ &&
+        here.CloudCoverage==there.CloudCoverage);
+    RenderQuality::sample=here;
+    assert(!select(true,false).Active && g_HistoryReady && g_PanoramaValid);
+    RenderQuality::enabled=true;
+    assert(!select(false,false).Active);
+    assert(!select(true,true).Active);
+    auto active=select(true,false);
+    assert(active.Active && !g_HistoryReady && !g_PanoramaValid);
+    g_HistoryReady = g_PanoramaValid = true;
+    RenderQuality::sample=there;
+    auto otherEye=select(true,false);
+    assert(otherEye.Downwind.Speed==active.Downwind.Speed && otherEye.RegionalCoverage==active.RegionalCoverage &&
+           g_HistoryReady && g_PanoramaValid);
+    assert(!select(true,true).Active && !g_HistoryReady && !g_PanoramaValid);
+    CloudSettings authored;
+    authored.WindX = -0.6f; authored.WindZ = 0.8f; authored.WindSpeed = 7.5f;
+    const auto manual = CloudWeather::Drive{};
+    for (int i = 0; i <= 100; ++i)
+    {
+        const float a = float(i) / 100.0f;
+        assert(std::bit_cast<unsigned>(manual.Coverage(a)) == std::bit_cast<unsigned>(a));
+    }
+    CloudWind::Motion reference{}, unchanged{}, coupled{};
+    const auto originalDir = CloudWind::Advance(reference, authored.WindX, authored.WindZ, authored.WindSpeed, .5f);
+    const auto advance = [&](CloudWeather::Drive d, CloudWind::Motion& m) { auto w = d.Wind(authored); return CloudWind::Advance(m, w.X, w.Z, w.Speed, .5f); };
+    const auto manualDir = advance(manual, unchanged);
+    assert(manualDir.X == originalDir.X && manualDir.Z == originalDir.Z && unchanged.X==reference.X &&
+        unchanged.Z==reference.Z && unchanged.Travel==reference.Travel);
+    auto weather = CloudWeather::Resolve(.45f, -6.f, 8.f, 2.f);
+    auto dir = advance(weather, coupled);
+    assert(std::abs(dir.X + .6f)<1.e-6f && std::abs(dir.Z-.8f)<1.e-6f);
+    assert(std::abs(coupled.X+1.5)<1.e-6 && std::abs(coupled.Z-2.)<1.e-6 && coupled.Travel==2.5);
+    auto stopped = CloudWeather::Resolve(.4f, 0, 0, 1);
+    const double before = coupled.Travel;
+    const auto calm = advance(stopped, coupled);
+    assert(calm.X==0 && calm.Z==0 && coupled.Travel==before);
+    assert(!CloudWeather::Resolve(.5f, 1, 2, 0).Active && !CloudWeather::Resolve(
+        std::numeric_limits<float>::quiet_NaN(), 1, 2, 1).Active);
+    unsigned long cases=0;
+    for(int j=0;j<=100;++j)
+    {
+        const float a=float(j)/100;
+        float prev=0;
+        for(int k=0;k<=4096;++k)
+        {
+            const float w=float(k)/4096;
+            auto field=CloudWeather::Resolve(w,0,0,1);
+            const float x=field.Coverage(a);
+            const float expected=std::min(1.f, w*(a/.55f));
+            assert(x>=prev && x>=0 && x<=1 && std::abs(x-expected)<=1.f/2048 + 1.e-7f);
+            if(a==0 || w==0) assert(x==0);
+            prev=x; ++cases;
+        }
+    }
+    assert(weather.CutsHistory(manual) && manual.CutsHistory(weather) && !manual.CutsHistory(manual));
+    assert(CloudWeather::Resolve(.9f,1,0,1).CutsHistory(weather));
+    assert(!CloudWeather::Resolve(.4501f,1,0,1).CutsHistory(weather));
+    Constants medium{};
+    medium.Quality.w=2;
+    SunConstants sun{{0,0,20,40},{1,2,120,1},{128,24,64,.4f}};
+    unsigned full=0, skipped=0;
+    for(int i=0;i<64;++i)
+    {
+        auto w=CloudWeather::Resolve(.5f+i*.00001f,0,0,1);
+        medium.Layer={20,40,w.Coverage(.55f),1};
+        medium.AdditionalLayers[0].Layer={60,80,w.Coverage(.35f),1};
+        const bool changed = i==0 || medium.Layer.z!=g_SunVolumeLayout.Layer.z ||
+            medium.AdditionalLayers[0].Layer.z!=g_SunVolumeLayout.AdditionalLayers[0][0].z;
+        ID3D12GraphicsCommandList cmd{};
+        DispatchSunVolume(&cmd,0,medium,sun);
+        assert(cmd.stride==(changed?1u:0u));
+        full+=changed; skipped+=!changed;
+    }
+    assert(full>=2 && full<6 && full+skipped==64);
+    std::printf("PASS %lu monotonic coverage samples; metric wind, history cuts, authored and disabled baselines; slow coverage ramp: %u full + %u reused cache frames (all consumers share the same field).\n",cases,full,skipped);
+}

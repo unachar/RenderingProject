@@ -599,6 +599,9 @@
     <ClInclude Include="source\science\meteorology\cloudprofiles.h">
       <Filter>science\meteorology</Filter>
     </ClInclude>
+    <ClInclude Include="source\science\meteorology\weatherfield.h">
+      <Filter>science\meteorology</Filter>
+    </ClInclude>
     <ClInclude Include="source\science\biology\growth.h">
       <Filter>science\biology</Filter>
     </ClInclude>
@@ -1614,6 +1617,9 @@
       <Filter>rendering\cloud</Filter>
     </ClInclude>
     <ClInclude Include="source\rendering\cloud\cloudsettings.h">
+      <Filter>rendering\cloud</Filter>
+    </ClInclude>
+    <ClInclude Include="source\rendering\cloud\cloudweather.h">
       <Filter>rendering\cloud</Filter>
     </ClInclude>
     <ClInclude Include="source\rendering\cloud\cloudvalidation.h">

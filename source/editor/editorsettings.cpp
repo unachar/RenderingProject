@@ -1131,14 +1131,40 @@ void ImGuiManager::DrawProjectSettingsWindow()
             ImGui::SeparatorText("Weather");
             ImGui::Checkbox("天候を有効化", &rq.WeatherEnabled);
             ImGui::BeginDisabled(!rq.WeatherEnabled);
-            ImGui::SliderFloat("雨", &rq.RainIntensity, 0.0f, 1.0f, "%.2f");
+            auto& weatherField = rq.ProceduralWeather;
+            ImGui::Checkbox("プロシージャル気象", &weatherField.Enabled);
+            if (weatherField.Enabled)
+            {
+                const char* weatherNames[] = {"快晴", "くもり", "にわか雨・雪", "嵐", "霧", "自動変化"};
+                ImGui::Combo("天気", &weatherField.Preset, weatherNames, IM_ARRAYSIZE(weatherNames));
+                ImGui::InputInt("気象シード", &weatherField.Seed);
+                ImGui::SliderFloat("天気の遷移時間 [秒]", &weatherField.TransitionSeconds, 0.0f, 60.0f);
+                ImGui::DragFloat("降水帯の幅 [m]", &weatherField.FrontWidthMeters, 10.0f, 25.0f, 1000000.0f, "%.0f");
+                ImGui::DragFloat("前線速度 [m/s]", &weatherField.FrontSpeedMetersPerSecond, 0.1f, 0.0f, 120.0f);
+                ImGui::SliderFloat("風向 (+X→+Z)", &weatherField.WindDirectionDegrees, -180.0f, 180.0f, "%.0f°");
+                if (weatherField.Preset == 5)
+                {
+                    ImGui::DragFloat("気象変化間隔 [秒]", &weatherField.ForecastSeconds, 1.0f, 2.0f, 86400.0f);
+                }
+                const auto& sample = RenderQuality::GetWeatherSample();
+                ImGui::Text("局地: 雨 %.2f / 雪 %.2f / 霧 %.2f", sample.Rain, sample.Snow, sample.Fog);
+                ImGui::Text("広域雲量 %.2f / 風 %.1f m/s", sample.CloudCoverage,
+                            std::hypot(sample.WindX, sample.WindZ));
+                ImGui::TextDisabled("ノイズ雲と連動。霧は高さフォグ・気象連動を有効化してください。");
+                ImGui::TextDisabled("降水・濡れは観測者周辺の演出値です。");
+            }
             ImGui::Checkbox("雨量に応じて濡れ・水たまりを変化", &rq.AutoWetness);
+            ImGui::BeginDisabled(weatherField.Enabled && rq.AutoWetness);
             ImGui::SliderFloat("濡れ", &rq.Wetness, 0.0f, 1.0f, "%.2f");
             ImGui::SliderFloat("水たまり", &rq.Puddles, 0.0f, 1.0f, "%.2f");
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(weatherField.Enabled);
+            ImGui::SliderFloat("雨", &rq.RainIntensity, 0.0f, 1.0f, "%.2f");
             ImGui::SliderFloat("積雪", &rq.Snow, 0.0f, 1.0f, "%.2f");
             ImGui::SliderFloat("降雪", &rq.SnowFall, 0.0f, 1.0f, "%.2f");
             ImGui::DragFloat("風 X", &rq.WindX, 0.01f, -5.0f, 5.0f, "%.2f");
             ImGui::DragFloat("風 Z", &rq.WindZ, 0.01f, -5.0f, 5.0f, "%.2f");
+            ImGui::EndDisabled();
             ImGui::TextDisabled("現在: 濡れ %.2f / 水たまり %.2f", RenderQuality::GetEffectiveWetness(),
                                 RenderQuality::GetEffectivePuddles());
             ImGui::EndDisabled();
@@ -1859,6 +1885,14 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("quality.WindX", rq.WindX, -10, 10);
     field("quality.WindZ", rq.WindZ, -10, 10);
     field("quality.AutoWetness", rq.AutoWetness, 0, 1);
+    field("weather.ProceduralEnabled", rq.ProceduralWeather.Enabled, 0, 1);
+    field("weather.Seed", rq.ProceduralWeather.Seed, -2147483648.0, 2147483647.0);
+    field("weather.Preset", rq.ProceduralWeather.Preset, 0, 5);
+    field("weather.TransitionSeconds", rq.ProceduralWeather.TransitionSeconds, 0, 300);
+    field("weather.FrontWidthMeters", rq.ProceduralWeather.FrontWidthMeters, 25, 1000000);
+    field("weather.FrontSpeed", rq.ProceduralWeather.FrontSpeedMetersPerSecond, 0, 120);
+    field("weather.ForecastSeconds", rq.ProceduralWeather.ForecastSeconds, 2, 86400);
+    field("weather.WindDirectionDegrees", rq.ProceduralWeather.WindDirectionDegrees, -180, 180);
     field("quality.OIT", rq.OrderIndependentTransparency, 0, 1);
     field("quality.RaytracedRefraction", rq.RaytracedRefraction, 0, 1);
     field("quality.ReSTIRGI", rq.ReSTIRGI, 0, 1);

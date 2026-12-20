@@ -39,7 +39,15 @@ struct Quality
     float BloomThreshold=.25f, BloomRadius=.8f, BloomIntensity=.5f, LensFlareIntensity=1, LensFlareHalo=.5f,
         RainIntensity=.4f, SnowFall=.3f, WindX=.1f, DiffusionAmount=.5f, DiffusionRadius=8;
 } quality;
-namespace RenderQuality { const Quality& Get() { return quality; } }
+bool isProcedural = false;
+float proceduralRain = 0, proceduralSnow = 0, proceduralWind = 0;
+namespace RenderQuality
+{
+    const Quality& Get() { return quality; }
+    float GetEffectiveRain() { return isProcedural ? proceduralRain : quality.RainIntensity; }
+    float GetEffectiveSnowFall() { return isProcedural ? proceduralSnow : quality.SnowFall; }
+    float GetEffectiveWindX() { return isProcedural ? proceduralWind : quality.WindX; }
+}
 namespace CloudRenderer { ID3D12Resource* GetRenderedCloudResource(UINT) { return quality.Cloud ? &cloud : nullptr; } }
 namespace World { float GetRawDeltaTime() { return 0; } }
 struct CD3DX12_RESOURCE_BARRIER
@@ -101,6 +109,9 @@ struct ID3D12GraphicsCommandList
             out->values[m] = node;
         } else {
             assert(pso == s_BloomCombinePso.Get() && cb.Flags == flags);
+            assert(cb.RainIntensity == (quality.WeatherEnabled ? RenderQuality::GetEffectiveRain() : 0));
+            assert(cb.SnowIntensity == (quality.WeatherEnabled ? RenderQuality::GetEffectiveSnowFall() : 0));
+            assert(cb.WindX == RenderQuality::GetEffectiveWindX());
             const std::string b = (flags & 1) ? sample(1) : "-";
             const std::string f = (flags & 2) ? sample(2) : "-";
             assert(!!table.srvs[1].first == bool(flags & 1) && !!table.srvs[2].first == bool(flags & 2));
@@ -135,12 +146,17 @@ int main()
         scene.reset(1, kRead); scene.values[0] = "S";
         cloud.reset(1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); cloud.values[0] = "C";
         s_PostA.reset(1, kRead); s_PostB.reset(1, kRead);
-        for (UINT mask = 0; mask < 256; ++mask) {
+        for (UINT mode = 0; mode < 2; ++mode) for (UINT mask = 0; mask < 256; ++mask) {
+            isProcedural = mode == 1;
             const auto bit = [&](UINT n) { return bool(mask & (1u << n)); };
             bool dual = bit(0), lens = bit(1);
             quality = {true, lens, bit(5), bit(4), bit(6), bit(7)};
             quality.RainIntensity = bit(2) ? .4f : 0;
             quality.SnowFall = bit(3) ? .3f : 0;
+            proceduralRain = bit(2) ? .7f : 0;
+            proceduralSnow = bit(3) ? .6f : 0;
+            proceduralWind = -.4f;
+            if (isProcedural) { quality.RainIntensity = bit(2) ? 0 : .4f; quality.SnowFall = bit(3) ? 0 : .3f; }
             ID3D12GraphicsCommandList cmd{};
             cmd.flags = (!bit(4) && !bit(6)) ? mask & ~128u : mask;
             auto* result = ExecuteBloom(&cmd, 0, &scene, &depth, dual, true);

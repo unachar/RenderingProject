@@ -8,6 +8,9 @@
 #include "atmosphere.h"
 #include "atmospherelut.h"
 #include "daynightcycle.h"
+#include "renderquality.h"
+#include "temporalhistorycontext.h"
+#include "world.h"
 #include "science/core/scienceengine.h"
 #include <algorithm>
 #include <chrono>
@@ -66,6 +69,12 @@ namespace HeightFogShader
         return meanCelsius - 0.5f * dailyRangeKelvin * std::cos(kTwoPi * (hours - kColdestHour) / 24.0f);
     }
 
+    inline bool UsesWeatherField(const AtmosphereParameters& air)
+    {
+        return air.Enabled && air.HeightFogEnabled && air.HeightFogWeatherDriven &&
+               RenderQuality::HasProceduralWeather();
+    }
+
     // 気象の設定（Science の地表の空気）と時刻から、高さフォグの視程を決める。
     //   ・水蒸気量は一日を通して一定とし、日平均気温での相対湿度から水蒸気圧を決める。
     //   ・夜に気温が露点を下回ると、余った水蒸気が霧粒になる（放射霧）。風が強いと混ざって霧は薄れる。
@@ -102,6 +111,15 @@ namespace HeightFogShader
             liquidWater > 1.0e-5f ? 27.0f / std::pow(liquidWater, 0.88f) : (std::numeric_limits<float>::max)();
         state.VisibilityMeters =
             std::clamp((std::min)(state.HazeVisibilityMeters, state.FogVisibilityMeters), 30.0f, 50000.0f);
+        if (UsesWeatherField(air))
+        {
+            // Observer-local mist is a visibility envelope, not a second volume or a change
+            // to the moisture solver. Keep denser radiation fog; clear passages recover the
+            // physical visibility exactly. 250 m is the artistic visibility at full strength.
+            const float fog = std::clamp(RenderQuality::GetWeatherSample().Fog, 0.0f, 1.0f);
+            if (fog > 0.0f)
+                state.VisibilityMeters = (std::min)(state.VisibilityMeters, 250.0f / (std::max)(fog * fog, 1.0e-6f));
+        }
         return state;
     }
 
@@ -120,6 +138,32 @@ namespace HeightFogShader
         // 風が吹いていく向き（+X から +Z へ測る）へ霧を動かす＝ノイズの参照位置は逆向きにずれる。
         offset.x = std::fmod(offset.x - std::cos(radians) * cells, kNoisePeriodCells);
         offset.y = std::fmod(offset.y - std::sin(radians) * cells, kNoisePeriodCells);
+        return offset;
+    }
+
+    // Packed independently by lighting, reflections and froxels. Integrate once per frame,
+    // not per Build(), so all consumers sample the same translated noise.
+    inline XMFLOAT2 ProceduralWindOffsetCells(float noiseScaleMeters)
+    {
+        static XMFLOAT2 offset{};
+        static uint64_t lastFrame = (std::numeric_limits<uint64_t>::max)();
+        static uint64_t lastScene = (std::numeric_limits<uint64_t>::max)();
+        const auto frame = TemporalHistory::Context::Capture(0, 0, 0, 0);
+        if (frame.SceneGeneration != lastScene || frame.Serial - lastFrame > 1)
+        {
+            offset = {};
+            lastScene = frame.SceneGeneration;
+        }
+        if (frame.Serial != lastFrame)
+        {
+            const float rawDt = World::GetRawDeltaTime();
+            const float dt = std::isfinite(rawDt) ? std::clamp(rawDt, 0.0f, 0.25f) : 0.0f;
+            const auto& weather = RenderQuality::GetWeatherSample();
+            const float cellsPerVelocity = dt / noiseScaleMeters;
+            offset.x = std::fmod(offset.x - weather.WindX * cellsPerVelocity, kNoisePeriodCells);
+            offset.y = std::fmod(offset.y - weather.WindZ * cellsPerVelocity, kNoisePeriodCells);
+            lastFrame = frame.Serial;
+        }
         return offset;
     }
 
@@ -146,10 +190,21 @@ namespace HeightFogShader
             windDirection = surface.WindDirectionDegrees;
         }
 
+        const bool procedural = UsesWeatherField(air);
+        float metersPerUnit = 1.0f, groundWorldHeight = 0.0f;
+        if (procedural)
+        {
+            // The forecast uses metres; GPU rays, limits and surface heights use world units.
+            const auto& surface = Science::ScienceEngine::Atmosphere();
+            metersPerUnit = std::clamp(surface.MetersPerWorldUnit, 0.01f, 1000.0f);
+            groundWorldHeight = surface.GroundWorldHeight;
+        }
+
         // Koschmieder の式：視程 V（コントラスト 2%）の媒質の消散係数は 3.912 / V。
         const float extinction = 3.912f / std::clamp(visibility, 1.0f, 1.0e6f);
-        constants.Params[0] = {enabled ? 1.0f : 0.0f, extinction, air.HeightFogBaseHeight,
-                               std::clamp(air.HeightFogScaleHeight, 0.5f, 1.0e5f)};
+        constants.Params[0] = {enabled ? 1.0f : 0.0f, extinction * metersPerUnit,
+                               procedural ? groundWorldHeight + air.HeightFogBaseHeight / metersPerUnit : air.HeightFogBaseHeight,
+                               std::clamp(air.HeightFogScaleHeight, 0.5f, 1.0e5f) / metersPerUnit};
         constants.Params[1] = {std::clamp(air.HeightFogAlbedo.x, 0.0f, 1.0f), std::clamp(air.HeightFogAlbedo.y, 0.0f, 1.0f),
                                std::clamp(air.HeightFogAlbedo.z, 0.0f, 1.0f),
                                std::clamp(air.HeightFogAnisotropy, -0.9f, 0.95f)};
@@ -160,12 +215,15 @@ namespace HeightFogShader
         const bool aerialPerspective = air.Enabled && air.PhysicalSky && AtmosphereLut::IsAerialPerspectiveActive();
         const float aerialScale =
             aerialPerspective ? std::clamp(AtmosphereLut::GetSettings().AerialDistanceScale, 0.0f, 1000.0f) : 0.0f;
-        constants.Params[2] = {shaftDistance, (std::max)(shaftDistance, air.HeightFogMaxDistance), aerialScale,
-                               (std::max)(0.0f, air.HeightFogSkyLight)};
+        constants.Params[2] = {shaftDistance / metersPerUnit,
+                               (std::max)(shaftDistance, air.HeightFogMaxDistance) / metersPerUnit,
+                               aerialScale, (std::max)(0.0f, air.HeightFogSkyLight)};
 
         const float noiseScale = std::clamp(air.HeightFogNoiseScale, 1.0f, 1.0e5f);
-        const XMFLOAT2 windOffset = AdvanceNoiseWindOffsetCells((std::max)(windSpeed, 0.0f), windDirection, noiseScale);
-        constants.Params[3] = {std::clamp(air.HeightFogNoiseAmount, 0.0f, 1.0f), 1.0f / noiseScale, windOffset.x,
+        const XMFLOAT2 windOffset = procedural
+            ? ProceduralWindOffsetCells(noiseScale)
+            : AdvanceNoiseWindOffsetCells((std::max)(windSpeed, 0.0f), windDirection, noiseScale);
+        constants.Params[3] = {std::clamp(air.HeightFogNoiseAmount, 0.0f, 1.0f), metersPerUnit / noiseScale, windOffset.x,
                                windOffset.y};
 
         constants.Params[4] = {std::clamp(air.HeightFogMultipleScattering, 0.0f, 1.0f),

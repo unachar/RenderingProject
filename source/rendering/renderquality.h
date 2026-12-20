@@ -15,6 +15,8 @@
 #include <DirectXMath.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include "science/meteorology/weatherfield.h"
 
 enum class ToneMapper : int
 {
@@ -83,6 +85,7 @@ struct RenderQualitySettings
     float SnowFall = 0.0f;      // 降雪（画面）
     float WindX = 0.2f, WindZ = 0.0f;
     bool AutoWetness = true; // 雨量に応じて濡れ・水たまりを時間変化させる
+    Science::WeatherFieldSettings ProceduralWeather; // オプトイン。手動設定とは独立。
     // --- 半透明 ---
     bool OrderIndependentTransparency = true;
     bool RaytracedRefraction = true;
@@ -140,7 +143,6 @@ class RenderQuality final
     static void Pack(DirectX::XMFLOAT4* out, float time, unsigned frame, bool oitActive, bool refractionActive)
     {
         Settings& s = s_Settings;
-        UpdateWeather();
         out[0] = {static_cast<float>(s.Tonemapper), (std::max)(0.0f, s.Contrast), (std::max)(0.0f, s.Saturation),
                   s.Vibrance};
         out[1] = {std::clamp(s.Temperature, -1.0f, 1.0f), std::clamp(s.Tint, -1.0f, 1.0f), s.AgXPunchy ? 1.0f : 0.0f,
@@ -152,11 +154,12 @@ class RenderQuality final
                   std::clamp(s.ChromaticAberration, 0.0f, 16.0f), std::clamp(s.FilmGrain, 0.0f, 1.0f)};
         out[6] = {time, static_cast<float>(frame & 0xffff), 0.0f, 0.0f};
         const bool weather = s.WeatherEnabled;
-        out[7] = {weather ? std::clamp(s_EffectiveWetness, 0.0f, 1.0f) : 0.0f,
-                  weather ? std::clamp(s_EffectivePuddles, 0.0f, 1.0f) : 0.0f,
-                  weather ? std::clamp(s.Snow, 0.0f, 1.0f) : 0.0f,
-                  weather ? std::clamp(s.RainIntensity, 0.0f, 1.0f) : 0.0f};
-        out[8] = {weather ? std::clamp(s.SnowFall, 0.0f, 1.0f) : 0.0f, s.WindX, s.WindZ, 0.0f};
+        out[7] = {weather ? std::clamp(GetEffectiveWetness(), 0.0f, 1.0f) : 0.0f,
+                  weather ? std::clamp(GetEffectivePuddles(), 0.0f, 1.0f) : 0.0f,
+                  weather ? std::clamp(GetEffectiveSnowCover(), 0.0f, 1.0f) : 0.0f,
+                  weather ? std::clamp(GetEffectiveRain(), 0.0f, 1.0f) : 0.0f};
+        out[8] = {weather ? std::clamp(GetEffectiveSnowFall(), 0.0f, 1.0f) : 0.0f, GetEffectiveWindX(),
+                  GetEffectiveWindZ(), 0.0f};
         out[9] = {s.EnergyCompensation ? 1.0f : 0.0f, s.AreaLights ? 1.0f : 0.0f, oitActive ? 1.0f : 0.0f,
                   refractionActive ? 1.0f : 0.0f};
         // GT トーンマッパー（ToneMapping.hlsli: GranTurismoToneMap）
@@ -164,19 +167,81 @@ class RenderQuality final
                    std::clamp(s.GtLinearStart, 0.01f, 0.9f), std::clamp(s.GtLinearLength, 0.0f, 0.95f)};
     }
 
+    // Main camera weather is advanced exactly once before any lighting pass.
+    // Never overwrite the authored manual sliders or advance in Pack().
+    static void AdvanceWeatherFrame(float deltaTime, double xMeters, double zMeters, float temperatureCelsius,
+                                    uint64_t sceneGeneration, float cameraRightX, float cameraRightZ)
+    {
+        if (!s_Settings.WeatherEnabled || !s_Settings.ProceduralWeather.Enabled)
+        {
+            if (s_WeatherFrameReady)
+            {
+                s_WeatherField.Reset();
+                s_WeatherFrameReady = false;
+            }
+            return;
+        }
+        if (!s_WeatherFrameReady || s_WeatherSceneGeneration != sceneGeneration)
+        {
+            s_WeatherField.Reset();
+            s_WeatherSceneGeneration = sceneGeneration;
+        }
+        const float dt = std::clamp(std::isfinite(deltaTime) ? deltaTime : 0.0f, 0.0f, 0.25f);
+        s_WeatherSample = s_WeatherField.Update(s_Settings.ProceduralWeather, dt, xMeters, zMeters, temperatureCelsius);
+        // Convert SI wind to existing screen-effect controls. The right axis comes from the view matrix.
+        const float projected = s_WeatherSample.WindX * cameraRightX + s_WeatherSample.WindZ * cameraRightZ;
+        s_WeatherScreenWind = std::clamp(std::isfinite(projected) ? projected / 7.5f : 0.0f, -5.0f, 5.0f);
+        s_WeatherFrameReady = true;
+    }
+
+    static bool HasProceduralWeather()
+    {
+        return s_WeatherFrameReady && s_Settings.WeatherEnabled && s_Settings.ProceduralWeather.Enabled;
+    }
+
+    // A changed weather medium must not retain an optically unrelated froxel history.
+    static bool WeatherFogHistoryCompatible(bool previousActive, float previousExtinction,
+                                            bool active, float extinction)
+    {
+        if (previousActive != active)
+        {
+            return false;
+        }
+        if (!active)
+        {
+            return true; // Legacy weather and gas keep their original policy.
+        }
+        return std::isfinite(previousExtinction) && std::isfinite(extinction) &&
+               previousExtinction >= 0 && extinction >= 0 &&
+               extinction <= 2.0f * previousExtinction && previousExtinction <= 2.0f * extinction;
+    }
+
+    static const Science::WeatherFieldSample& GetWeatherSample() { return s_WeatherSample; }
+    static float GetEffectiveRain() { return HasProceduralWeather() ? s_WeatherSample.Rain : s_Settings.RainIntensity; }
+    static float GetEffectiveSnowFall() { return HasProceduralWeather() ? s_WeatherSample.Snow : s_Settings.SnowFall; }
+    static float GetEffectiveSnowCover() { return HasProceduralWeather() ? s_WeatherSample.SnowCover : s_Settings.Snow; }
+    static float GetEffectiveWindX() { return HasProceduralWeather() ? s_WeatherScreenWind : s_Settings.WindX; }
+    static float GetEffectiveWindZ() { return HasProceduralWeather() ? s_WeatherSample.WindZ / 7.5f : s_Settings.WindZ; }
+
     static float GetEffectiveWetness()
     {
-        return s_EffectiveWetness;
+        return HasProceduralWeather() ? (s_Settings.AutoWetness ? s_WeatherSample.Wetness : s_Settings.Wetness)
+                                      : s_EffectiveWetness;
     }
 
     static float GetEffectivePuddles()
     {
-        return s_EffectivePuddles;
+        return HasProceduralWeather() ? (s_Settings.AutoWetness ? s_WeatherSample.Puddles : s_Settings.Puddles)
+                                      : s_EffectivePuddles;
     }
 
     // 雨で徐々に表面が濡れて水たまりができ、止んだ後はゆっくり乾く。
     static void Tick(float deltaTime)
     {
+        if (HasProceduralWeather())
+        {
+            return;
+        }
         Settings& s = s_Settings;
         deltaTime = std::clamp(deltaTime, 0.0f, 0.25f);
         if (!s.WeatherEnabled || !s.AutoWetness)
@@ -196,7 +261,11 @@ class RenderQuality final
     }
 
   private:
-    static void UpdateWeather() {}
+    static inline Science::WeatherField s_WeatherField{};
+    static inline Science::WeatherFieldSample s_WeatherSample{};
+    static inline bool s_WeatherFrameReady = false;
+    static inline uint64_t s_WeatherSceneGeneration = 0;
+    static inline float s_WeatherScreenWind = 0.0f;
 
     static inline Settings s_Settings{};
     static inline float s_EffectiveWetness = 0.0f;

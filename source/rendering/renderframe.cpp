@@ -15,6 +15,10 @@
 #include "materialgraphshader.h"
 #include "imguimanager.h"
 #include "world.h"
+#include "renderquality.h"
+#include "camera.h"
+#include "daynightcycle.h"
+#include "heightfogconstants.h"
 #include "atmospherelut.h"
 #include "temporalhistorycontext.h"
 #include "renderprofiler.h"
@@ -81,6 +85,35 @@ void RenderFrame::BeginDraw()
     }
 
     // UI でシーンを読み替えるとライトの EntityID も変わるため、更新後のシーンからキャッシュを作る。
+    // Publish one snapshot before lighting, clouds, and all fog consumers sample it.
+    const auto& quality = RenderQuality::Get();
+    if (quality.WeatherEnabled && quality.ProceduralWeather.Enabled)
+    {
+        const auto camera = Camera::GetCameraEntity();
+        XMFLOAT3 position{};
+        XMFLOAT4X4 viewStorage{};
+        XMMATRIX view = XMMatrixIdentity(), projection = XMMatrixIdentity();
+        if (camera != g_kINVALID_ENTITY && Registry::IsAlive(camera) &&
+            ComponentManager::HasComponent<TransformComponent>(camera))
+        {
+            position = ComponentManager::GetComponentUnchecked<TransformComponent>(camera).Position;
+            Camera::GetCameraMatrices(camera, view, projection);
+        }
+        XMStoreFloat4x4(&viewStorage, view);
+        const auto& air = Science::ScienceEngine::Atmosphere();
+        const double meters = air.MetersPerWorldUnit;
+        const float temperature = HeightFogShader::DiurnalTemperatureCelsius(
+            air.SurfaceTemperatureCelsius, Atmosphere::GetParameters().HeightFogDiurnalRange,
+            DayNightCycle::GetSettings().Hours);
+        const auto sceneGen = TemporalHistory::Context::Capture(0, 0, 0, 0).SceneGeneration;
+        RenderQuality::AdvanceWeatherFrame(World::GetRawDeltaTime(), double(position.x) * meters,
+                                          double(position.z) * meters, temperature, sceneGen,
+                                          viewStorage._11, viewStorage._31);
+    }
+    else
+    {
+        RenderQuality::AdvanceWeatherFrame(0, 0, 0, 0, 0, 1, 0);
+    }
     TransmittanceShadows::PrepareFrame();
     LightingResources::BeginFrame();
     // このフレームの空 LUT は直ちに非同期コンピュートキューへ記録・送信し、前フレームの

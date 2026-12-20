@@ -2,6 +2,8 @@
 #include "cloudrenderer.h"
 #include "cloudpanoramahistory.h"
 #include "cloudwind.h"
+#include "cloudweather.h"
+#include "renderquality.h"
 #include "rendererstate.h"
 #include "renderprofiler.h"
 #include "graphicslog.h"
@@ -336,6 +338,7 @@ namespace
     UINT g_GenerationCount = 0;
     // 長時間動作してもフレーム単位の増分が失われないよう、オフセットを倍精度で保持する。
     CloudWind::Motion g_Wind;
+    CloudWeather::Drive g_LastWeather;
     constexpr UINT kBaseExtent = 128;
     // ユーザー指定のベースノイズ（Procedural Studio / テクスチャ駆動）。CPU 側に保持し、
     // デバイスリセットや雲の有効化による組み込みノイズ再生成の後に、再アップロードできるようにする。
@@ -1356,6 +1359,7 @@ void CloudRenderer::Shutdown()
     g_Frames = {};
     g_HistoryReady = false;
     g_UseHistory = false;
+    g_LastWeather = {};
     g_PreparedCloudHistory = {};
     g_LastCloudHistory = {};
     g_AppliedCustomNoise = 0;
@@ -1524,11 +1528,25 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
     SelectBaseVolume(simulation && g_SimulationSnapshot);
     // Evolution driven by this procedural wind follows actual advection.
     // The physical simulation's independent buoyancy and timestep are unaffected.
-    const auto windDirection = CloudWind::Advance(g_Wind, g_Settings.WindX, g_Settings.WindZ,
-                                                  g_Settings.WindSpeed, deltaTime);
+    CloudWeather::Drive weather;
+    if (cloudsEnabled && !simulation && RenderQuality::HasProceduralWeather())
+    {
+        const auto& sample = RenderQuality::GetWeatherSample();
+        weather = CloudWeather::Resolve(sample.CloudCoverage, sample.RegionalWindX, sample.RegionalWindZ,
+                                        Science::ScienceEngine::Atmosphere().MetersPerWorldUnit);
+    }
+    if (weather.CutsHistory(g_LastWeather))
+    {
+        g_HistoryReady = false;
+        g_PanoramaValid = false;
+    }
+    g_LastWeather = weather;
+    const auto wind = weather.Wind(g_Settings);
+    const auto windDirection = CloudWind::Advance(g_Wind, wind.X, wind.Z, wind.Speed, deltaTime);
     CloudBuffer buffer{};
     Constants& constants = buffer.Medium;
     constants.Layer = ResolveLayerForRendering(g_Settings);
+    constants.Layer.z = weather.Coverage(constants.Layer.z);
     constants.Shape = {g_Settings.BaseScale, g_Settings.DetailScale, g_Settings.DetailStrength, g_Settings.Extinction};
     constants.Lighting = {g_Settings.PhaseG, g_Settings.AmbientStrength, g_Settings.PowderStrength,
                           g_Settings.JitterStrength};
@@ -1542,6 +1560,7 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
         }
         auto& target = constants.AdditionalLayers[index - 1];
         target.Layer = ResolveLayerForRendering(layer);
+        target.Layer.z = weather.Coverage(target.Layer.z);
         target.Shape = {layer.BaseScale, layer.DetailScale, layer.DetailStrength, 0};
         target.Wind = XMFLOAT4(CloudWind::ProceduralOffsets(g_Wind, layer.BaseScale, layer.DetailScale).data());
     }
