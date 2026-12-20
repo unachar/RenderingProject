@@ -275,6 +275,8 @@ namespace
         map<GeometryKey, BottomLevel> Geometry;
         // std::map nodes stay stable until the retirement pass after the builds.
         vector<map<GeometryKey, BottomLevel>::value_type*> PendingBlas;
+        // BLAS をこのフレームで量子化する TLAS スロットだけを記録する。
+        vector<uint64_t> PendingQuantizedBits;
         map<VertexSourceKey, PackedVertices> PackedSources;
         // BLAS コンパクションのサイズ照会（GPU 書き込み先とリードバック）。
         ComPtr<ID3D12Resource> CompactionSizes;
@@ -2641,20 +2643,21 @@ XMFLOAT4 g_PreviousShadowDistances{};
         GeometryReadBatch geometryReads(commandList);
         // 下記のインスタンス上限と有効性検証に合わせる。キャッシュ済みの静的 BLAS は入力遷移不要。
         // 共有する頂点・インデックスリソースは1回だけ状態遷移する。
-        size_t accepted = 0;
         auto& pendingBlas = frame.PendingBlas;
         pendingBlas.clear();
         pendingBlas.reserve(instances.capacity());
-        vector<char> wantsQuantized(geometry.size(), 0);
+        auto& wantsQuantized = frame.PendingQuantizedBits;
+        wantsQuantized.clear();
         map<VertexSourceKey, const RaytracingGeometry*> quantizeSources;
-        for (size_t index = 0; index < geometry.size(); ++index)
+        size_t inputEnd = 0;
+        for (size_t index = 0; index < geometry.size() && pendingBlas.size() < kMaximumInstances; ++index)
         {
             const auto& entry = geometry[index];
-            if (accepted >= kMaximumInstances || entry.VertexView.StrideInBytes < sizeof(XMFLOAT3))
+            if (entry.VertexView.StrideInBytes < sizeof(XMFLOAT3))
             {
                 continue;
             }
-            ++accepted;
+            inputEnd = index + 1;
             const GeometryKey key = geometryKey(entry);
             auto& cache = BlasCache(frame, key);
             const auto bottom = cache.try_emplace(key).first;
@@ -2669,7 +2672,14 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 }
                 if (WantsQuantizedVertices(entry))
                 {
-                    wantsQuantized[index] = 1;
+                    const size_t slot = pendingBlas.size() - 1;
+                    if (wantsQuantized.empty())
+                    {
+                        // 量子化不要なら確保・初期化しない。必要時も採用上限のビット数で足りる。
+                        const size_t slots = (std::min)(geometry.size(), static_cast<size_t>(kMaximumInstances));
+                        wantsQuantized.resize((slots + 63u) / 64u, 0);
+                    }
+                    wantsQuantized[slot / 64] |= uint64_t{1} << (slot % 64);
                     quantizeSources.emplace(MakeVertexSourceKey(entry), &entry);
                 }
             }
@@ -2679,6 +2689,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         const auto quantizedSources = QuantizeVertexSources(commandList, frame, quantizeSources);
         // The gathered records already have TLAS order when nothing was filtered. Transfer their
         // storage instead of copying every material and COM reference. Never pin an oversized gather.
+        const size_t accepted = pendingBlas.size();
         const bool keepGathered = accepted == geometry.size() && geometry.capacity() <= kMaximumInstances &&
                                   geometry.capacity() <= accepted * 2;
         if (!keepGathered)
@@ -2686,16 +2697,18 @@ XMFLOAT4 g_PreviousShadowDistances{};
             frame.SceneGeometry.reserve(accepted);
         }
         UINT rebuildBudget = static_cast<UINT>((std::max)(g_Settings.DeformingBlasRebuildsPerFrame, 0));
-        for (size_t index = 0; index < geometry.size(); ++index)
+        for (size_t index = 0; index < inputEnd; ++index)
         {
             auto& entry = geometry[index];
-            if (instances.size() >= kMaximumInstances || entry.VertexView.StrideInBytes < sizeof(XMFLOAT3))
+            // 先頭区間に却下された項目が無ければストライドを読み直さない。
+            if (accepted != inputEnd && entry.VertexView.StrideInBytes < sizeof(XMFLOAT3))
             {
                 continue;
             }
-            auto& [key, bottom] = *pendingBlas[instances.size()];
+            const size_t slot = instances.size();
+            auto& [key, bottom] = *pendingBlas[slot];
             ID3D12Resource* packed = nullptr;
-            if (wantsQuantized[index])
+            if (!wantsQuantized.empty() && (wantsQuantized[slot / 64] & (uint64_t{1} << (slot % 64))) != 0)
             {
                 const auto found = quantizedSources.find(MakeVertexSourceKey(entry));
                 if (found != quantizedSources.end())
