@@ -10,6 +10,7 @@
 //     ・月   … 空と同じ仮想の月（影なし）
 // =============================================================================================
 #include "HeightFog.hlsli"
+#include "HeightFogShadowSampling.hlsli"
 
 Texture3D<float4> AerialPerspectiveLut : register(t40, space1);
 
@@ -85,51 +86,116 @@ HeightFogRayLighting HeightFogPrepareRayLighting(float3 cameraPos, float3 viewDi
     return lighting;
 }
 
-// 雲の手前の霧に落ちる影。各区間の寄与は消散の解析積分で重み付けする。
-// 格子の外も同じ区間ごとに実際の太陽光路を評価する。
+// 雲の手前の霧。格子内は実際の受光点で評価し、外へ出る分だけ直接追跡で補う。
+float HeightFogCloudTap(inout CloudShaftPath path, float3 start, float3 span, float3 p, float u, float oldT,
+                        float blend, HeightFogShadowMeasure m, float2 activeMass)
+{
+    if (p.y >= path.top) return 1;
+
+    float w = 0, grid = 0;
+    [branch] if (path.relativeSpacing > 0)
+    {
+        float3 coord = CloudSunGridCoord(p);
+        w = CloudShaftGridConfidence(coord.xy, path.relativeSpacing);
+        [branch] if (w > 0) grid = CloudShaftColumnVisibility(coord);
+        if (w >= 1) return grid;
+    }
+    // 9/10 点の格子から外れる時も直接追跡は最大 8 点。等距離のアンカーを残すと
+    // 濃霧の全サンプルが同じ遠方の雲影になってしまう。受光点と同じ測度で補間する。
+    // どちらの座標も単調増加するので、混ぜても一度通過したセルへ戻らない。
+    float q = 0;
+    if (path.count > 1)
+    {
+        float coord = (oldT - path.active.x) / max(path.active.y - path.active.x, 1e-7f);
+        [branch] if (blend > 0)
+            coord = lerp(coord, (u - activeMass.x) / max(activeMass.y - activeMass.x, 1e-7f), blend);
+        q = clamp(coord * 8.0f - 0.5f, 0.0f, 7.0f);
+    }
+    int cell = min((int)q, 6);
+    [branch] if (path.count == 1 || cell != path.cell)
+    {
+        bool advance = cell == path.cell + 1;
+        if (advance) path.visibility.x = path.visibility.y;
+        [loop] for (int j = advance ? 1 : 0; j < min((int)path.count, 2); ++j)
+        {
+            float3 source = p;
+            if (path.count > 1)
+            {
+                float k = (cell + j + 0.5f) * 0.125f;
+                source = path.start + path.span * k;
+                [branch] if (blend > 0)
+                {
+                    float sourceU = lerp(activeMass.x, activeMass.y, k);
+                    float quantile = clamp(HeightFogShadowSample(m, sourceU), path.active.x, path.active.y);
+                    float anchor = lerp(lerp(path.active.x, path.active.y, k), quantile, blend);
+                    source = start + span * anchor;
+                }
+            }
+            float depth = CloudMarchOpticalDepth(source, path.sun, CloudTrace.x, 2 * CloudSolarRadius);
+            float v = exp(-depth * CloudShape.w * CloudSunDepthScale() * CloudTemporal.w);
+            if (j == 0) path.visibility.x = v; else path.visibility.y = v;
+        }
+        path.cell = cell;
+    }
+    return lerp(lerp(path.visibility.x, path.visibility.y, q - cell), grid, w);
+}
+
 float HeightFogCloudVisibility(float3 start, float3 ray, float lengthToEnd, float3 sun, float segmentT)
 {
-    if (CloudTrace.z < 0.5f || CloudTemporal.w <= 0.0f)
+    if (CloudTrace.z < 0.5f || CloudTemporal.w <= 0.0f) return 1.0f;
+    if (sun.y <= 0.0f) return 0.0f;
+    if (start.y >= CloudHeightBounds().y && ray.y >= 0.0f) return 1.0f;
+
+    int count = CloudSunGridMatches(sun) ? clamp((int)CloudSunSampling.z / 4, 8, 10) : 8;
+    float3 span = ray * lengthToEnd;
+    CloudShaftPath path = PrepareCloudShaftPath(start, start + span, sun, count);
+    if (path.count == 0) return 1;
+    float y0 = start.y - HeightFogParams0.z;
+    HeightFogShadowMeasure m = HeightFogPrepareShadowMeasure(y0, y0 + span.y, lengthToEnd);
+
+    // 薄くほぼ一様な霧は、周期的な雲模様と干渉しにくい従来の二次分布を維持する。
+    // 霧の厚さや高度差が増すと、透過率の差が等しくなる位置・重みへ連続に移す。
+    float blend = smoothstep(1.0f, 4.0f, max(m.tau, abs(m.heightDelta)));
+    // 中間域でも直接追跡点に極端な重みが残らないよう、測度の移行を前倒しする。
+    blend *= 2.0f - blend;
+    float2 activeMass = float2(0, 1);
+    if (blend > 0 && path.count > 1 && (path.active.x > 0 || path.active.y < 1))
     {
-        return 1.0f;
+        // 雲頂の交点より先（または手前）は遮蔽されない。直接追跡の予算を有効域内に保つ。
+        float crossT = path.active.x > 0 ? path.active.x : path.active.y;
+        float tau = HeightFogOpticalDepth(y0, y0 + span.y * crossT, lengthToEnd * crossT);
+        float mCross = saturate(m.tau < 0.01f ? tau / max(m.tau, 1e-30f) * (1.0f + 0.5f * (m.tau - tau))
+                                             : (1.0f - exp(-tau)) / m.opacity);
+        if (path.active.x > 0) activeMass.x = mCross; else activeMass.y = mCross;
     }
-    if (sun.y <= 0.0f)
-    {
-        return 0.0f;
-    }
-    const float cloudTop = CloudHeightBounds().y;
-    if (start.y >= cloudTop && ray.y >= 0.0f)
-    {
-        return 1.0f;
-    }
-    // Keep eight strata when the sun grid drops out near the horizon.
-    int count = 8;
-    if (CloudSunGridMatches(sun))
-    {
-        count = clamp((int)CloudSunSampling.z / 4, 8, 10);
-    }
-    CloudShaftPath path = PrepareCloudShaftPath(start, start + ray * lengthToEnd, sun, count);
-    float originHeight = start.y - HeightFogParams0.z;
-    float lit = 0.0f;
-    float previous = 0.0f;
-    float viewT = 1.0f;
+
+    float sum = 0, previous = 0, viewT = 1;
+    const bool transparent = segmentT > 0.99999f;
+    const float norm = transparent ? 1.0f : 1.0f - segmentT;
     [loop] for (int i = 0; i < count; ++i)
     {
-        float t = (float)(i + 1) / (float)count;
-        float next = t * t;
-        float distance = lengthToEnd * next;
-        float nextT = exp(-HeightFogOpticalDepth(originHeight, originHeight + ray.y * distance, distance));
-        float weight = segmentT > 0.99999f ? next - previous : max(viewT - nextT, 0.0f);
-        float center = 0.5f * (previous + next);
-        if (weight > 0.0f)
+        float edge = (float)(i + 1) / (float)count;
+        float next = edge * edge;
+        float oldT = 0.5f * (previous + next);
+        float weight = norm / count;
+        [branch] if (blend < 1)
         {
-            lit += weight * CloudShaftTraceVisibility(path, start + ray * (center * lengthToEnd), center);
+            float d = lengthToEnd * next;
+            float nextT = exp(-HeightFogOpticalDepth(y0, y0 + ray.y * d, d));
+            float original = transparent ? next - previous : max(viewT - nextT, 0.0f);
+            weight = lerp(original, norm / count, blend);
+            viewT = nextT;
+        }
+        if (weight > 0)
+        {
+            float u = (i + 0.5f) / (float)count;
+            float t = oldT;
+            [branch] if (blend > 0) t = lerp(t, HeightFogShadowSample(m, u), blend);
+            sum += weight * HeightFogCloudTap(path, start, span, start + ray * (lengthToEnd * t), u, oldT, blend, m, activeMass);
         }
         previous = next;
-        viewT = nextT;
     }
-    float denominator = segmentT > 0.99999f ? 1.0f : (1.0f - segmentT);
-    return saturate(lit / denominator);
+    return saturate(sum / norm);
 }
 
 // シーンの影を追わない区間でも、太陽方向の雲の厚さは区間全体で評価する。

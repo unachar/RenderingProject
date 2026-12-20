@@ -22,7 +22,7 @@ static const float4 AtmosphereParams1 = float4(0, 0, 0, 1), HeightFogParams4 = 0
 static const float4 LightColors[1] = {float4(1,1,1,1)};
 static const float CloudSolarRadius = 0.00465;
 static float4 CloudTemporal;
-static const float4 HeightFogParams0 = 0;
+static const float4 HeightFogParams0 = float4(0,0,1,1);
 static uint4 FroxelExtent;
 float SliceToDistance(float slice) { return slice; }
 float HeightFogOpticalDepth(float h0, float h1, float distance) { return 0; }
@@ -104,7 +104,7 @@ def test_cloud_shaft_support():
         return src[start:src.index('\n}', start) + 2]
 
     gap = function('CloudCompositePS.hlsl', 'float3 CloudGapScattering(')
-    fog = function('HeightFogSky.hlsli', 'float HeightFogCloudVisibility(')
+    fog = '#include "HeightFogShadowSampling.hlsli"\n' + function('HeightFogSky.hlsli', 'float HeightFogCloudTap(') + '\n' + function('HeightFogSky.hlsli', 'float HeightFogCloudVisibility(')
     froxel = function('AdvancedEffectsCS.hlsl', 'float FroxelCloudVisibility(')
     queries = function('AdvancedEffectsCS.hlsl', 'bool2 FroxelSunShadowQueries(')
     a = medium.index('float CloudShaftColumnVisibility(')
@@ -129,7 +129,7 @@ def test_cloud_shaft_support():
         shader = tmp / 'probe.hlsl'
         shader.write_text(source, encoding='utf-8')
         subprocess.run([os.environ.get('DXC', 'dxc'), '-E', 'main', '-T', 'cs_6_0', '-HV', '2018',
-                        '-WX', '-O3', '-Fo', tmp / 'probe.dxil', '-Fc', tmp / 'probe.ll', shader], check=True)
+                        '-WX', '-O3', '-I', str(SHADERS), '-Fo', tmp / 'probe.dxil', '-Fc', tmp / 'probe.ll', shader], check=True)
         asm = (tmp / 'probe.ll').read_text(encoding='utf-8')
     stores = re.findall(r'@dx.op.bufferStore.i32\(.*?i32 (\d+), i32 0, i32 (\d+), i32 (\d+),', asm)
     assert sorted(int(i) for i, _, _ in stores) == list(range(len(expected)))
