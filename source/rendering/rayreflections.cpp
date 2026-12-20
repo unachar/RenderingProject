@@ -66,6 +66,9 @@ namespace
     // マテリアルグラフのプログラムと、グラフが読むテクスチャ（t0 space13）。エンジンのテクスチャ表
     // （g_kTEXTURE_SRV_START_INDEX から g_kMAX_SRVS 個）と同じ番号で並べ、ラスターと同じ番号で読めるようにする。
     constexpr UINT kMaterialTextureCount = RendererState::g_kMAX_SRVS;
+    constexpr UINT kMaterialSlotGroupWidth = sizeof(uint32_t);
+    constexpr UINT kMaterialSlotGroupCount = (kMaterialTextureCount + kMaterialSlotGroupWidth - 1) / kMaterialSlotGroupWidth;
+    using MaterialSlotWords = std::array<uint32_t, kMaterialSlotGroupCount>;
     constexpr UINT kMaterialTextureDescriptors = kHeightDescriptors + kMaximumMeshes;
     constexpr UINT kMaterialTextureRootParameter = 27;
     constexpr UINT kCloudConstantsRootParameter = kMaterialTextureRootParameter + 1;
@@ -207,6 +210,8 @@ namespace
             bool Valid = false;
         };
         vector<MaterialTextureRecord> MaterialTextures;
+        MaterialSlotWords MaterialActiveSlots{};
+        bool MaterialTableInitialized = false;
         UINT Width = 0, Height = 0;
         bool LumenDescriptorsInitialized = false;
         bool LumenDescriptorsActive = false;
@@ -425,8 +430,7 @@ namespace
     void WriteMaterialTextureTable(FrameResources& frame, const vector<RaytracingGeometry>& geometry,
                                    TrackSampled&& trackSampledResource)
     {
-        static vector<uint8_t> wanted;
-        wanted.assign(kMaterialTextureCount, 0);
+        std::array<uint8_t, kMaterialSlotGroupCount * kMaterialSlotGroupWidth> wanted{};
         bool anyGraph = false;
         for (const auto& entry : geometry)
         {
@@ -436,14 +440,14 @@ namespace
                 continue;
             }
             anyGraph = true;
-            wanted[program] = 2; // プログラム（データテクスチャ）
+            wanted[program] = 2;
             if (const auto* slots = MaterialManager::GetGraphTextureSlots(entry.GraphMaterial))
             {
                 for (const int slot : *slots)
                 {
                     if (slot >= 0 && slot < static_cast<int>(kMaterialTextureCount) && wanted[slot] == 0)
                     {
-                        wanted[slot] = 1; // グラフが読むテクスチャ
+                        wanted[slot] = 1;
                     }
                 }
             }
@@ -456,8 +460,7 @@ namespace
         {
             frame.MaterialTextures.assign(kMaterialTextureCount, {});
         }
-        for (UINT index = 0; index < kMaterialTextureCount; ++index)
-        {
+        const auto updateSlot = [&](UINT index) {
             const int srvIndex = static_cast<int>(RendererState::g_kTEXTURE_SRV_START_INDEX + index);
             ComPtr<ID3D12Resource> resource;
             UINT mip = 0;
@@ -493,7 +496,28 @@ namespace
             {
                 trackSampledResource(resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             }
+        };
+        // 4 スロットの要否を一度に調べる。全スロットを初期化した後は今も前回も空の組を飛ばす。
+        for (UINT word = 0; word < frame.MaterialActiveSlots.size(); ++word)
+        {
+            const UINT first = word * kMaterialSlotGroupWidth;
+            uint32_t now;
+            memcpy(&now, wanted.data() + first, sizeof(now));
+            auto& previous = frame.MaterialActiveSlots[word];
+            const uint32_t pending = previous | now;
+            if (!frame.MaterialTableInitialized || pending != 0)
+            {
+                // 追跡先の確保に失敗しても、変更しかけたスロットを次回取りこぼさない。
+                previous = pending;
+                const UINT end = (std::min)(first + kMaterialSlotGroupWidth, kMaterialTextureCount);
+                for (UINT index = first; index < end; ++index)
+                {
+                    updateSlot(index);
+                }
+                previous = now;
+            }
         }
+        frame.MaterialTableInitialized = true;
     }
 
     void BufferSrv(ID3D12Resource* resource, D3D12_CPU_DESCRIPTOR_HANDLE handle)
@@ -534,6 +558,8 @@ namespace
             }
             frame.Descriptors.clear(); // 新しいヒープは中身が空
             frame.MaterialTextures.clear();
+            frame.MaterialActiveSlots = {};
+            frame.MaterialTableInitialized = false;
             frame.LumenDescriptorsInitialized = false;
             frame.LumenDescriptorsActive = false;
         }
