@@ -20,12 +20,22 @@ namespace Science
         float WindDirectionDegrees = 30.0f;
     };
 
+    // Camera-relative presentation of the *same* advected precipitation used by Update().
+    // Two float4 registers plus a uint2, packed explicitly by the rendering host.
+    struct WeatherBandSnapshot
+    {
+        float FieldA[4]{};          // wind axis X/Z, 1/width (m^-1), regional liquid supply
+        float FieldB[4]{};          // local axial phase, reduced sine angles (rad), regional snow supply
+        std::uint32_t Identity[2]{}; // seed, nearest axial PRNG cell at the observer, modulo 2^32
+    };
+
     struct WeatherFieldSample
     {
         float CloudCoverage{}, Rain{}, Snow{}, Fog{};
         float WindX{}, WindZ{};                  // Local horizontal wind, m/s.
         float Wetness{}, Puddles{}, SnowCover{}; // Local observer's surface response; not a world-space storage map.
         float RegionalWindX{}, RegionalWindZ{};  // Never depend on the observer. Use for cloud advection.
+        WeatherBandSnapshot Band{};
     };
 
     class WeatherField
@@ -107,16 +117,59 @@ namespace Science
             return Blend(pick(epoch), pick(epoch + 1u), Smooth((phase - .68) / .32));
         }
 
-        static double Band(double phase, std::uint32_t seed)
+        // Negative indices wrap just like unsigned shader arithmetic; never convert an
+        // out-of-range float to uint. This also preserves seeds/cells above 2^24 on GPU.
+        static std::uint32_t WrappedCell(double integralCell)
+        {
+            const double index = std::fmod(integralCell, 4294967296.0);
+            return static_cast<std::uint32_t>(index < 0 ? index + 4294967296.0 : index);
+        }
+
+        static double Band(double phase, std::uint32_t seed, std::uint32_t base = 0)
         {
             // Each unit cell carries one compact front. The entire kernel is zero before
             // reaching a cell boundary, so changing its width/centre cannot create a seam.
             const double nearest = std::floor(phase + .5);
-            const double index = std::fmod(nearest, 4294967296.0);
-            const auto bits = Draw(seed, static_cast<std::uint32_t>(index < 0 ? index + 4294967296.0 : index));
+            const auto bits = Draw(seed, base + WrappedCell(nearest));
             const double halfWidth = .21 + .10 * (bits >> 16) / 65535.0;
             const double offset = .14 * ((bits & 65535u) / 65535.0 - .5);
             return Smooth((halfWidth - std::abs((phase - nearest) - offset)) / (halfWidth * .70));
+        }
+
+        static constexpr double Tau = 6.2831853071795864769;
+
+        struct FrontCoordinates
+        {
+            double Axial, AngleA, AngleB, FallPhase;
+        };
+
+        FrontCoordinates Coordinates(const Domain& d, double travel, const Regime& r) const
+        {
+            const double side = d.Across / d.Width;
+            return {(d.Along - travel) / (3.0 * d.Width),
+                    Tau * side / 4.0 + m_PhaseB,
+                    Tau * side / 1.7 - m_PhaseA,
+                    r.AirSpeed * 18.0 / (3.0 * d.Width)};
+        }
+
+        WeatherBandSnapshot Snapshot(const Domain& d, double cx, double cz) const
+        {
+            WeatherBandSnapshot b{};
+            b.Identity[0] = m_Seed;
+            if (m_Regime.Supply == 0.0) return b;
+            const auto p = Coordinates(d, m_Travel, m_Regime);
+            const double axisPhase = p.Axial + m_PhaseA / Tau - p.FallPhase;
+            const double base = std::floor(axisPhase + .5);
+            b.Identity[1] = WrappedCell(base);
+            b.FieldA[0] = static_cast<float>(cx);
+            b.FieldA[1] = static_cast<float>(cz);
+            b.FieldA[2] = static_cast<float>(1.0 / d.Width);
+            b.FieldA[3] = static_cast<float>(m_Regime.Supply * (1.0 - d.SnowFraction));
+            b.FieldB[0] = static_cast<float>(axisPhase - base);
+            b.FieldB[1] = static_cast<float>(std::remainder(p.AngleA, Tau));
+            b.FieldB[2] = static_cast<float>(std::remainder(p.AngleB, Tau));
+            b.FieldB[3] = static_cast<float>(m_Regime.Supply * d.SnowFraction);
+            return b;
         }
 
         Local At(const Domain& d, double travel, Regime r) const
@@ -127,13 +180,10 @@ namespace Science
             {
                 return {0.0, 0.0, r.Mist, r.AirSpeed};
             }
-            constexpr double tau = 6.2831853071795864769;
-            const double side = d.Across / d.Width;
-            const double bend =
-                .13 * std::sin(tau * side / 4.0 + m_PhaseB) + .045 * std::sin(tau * side / 1.7 - m_PhaseA);
-            const double phase = (d.Along - travel) / (3.0 * d.Width) + bend + m_PhaseA / tau;
-            const double fallDisplacement = r.AirSpeed * 18.0 / (3.0 * d.Width);
-            const double curtain = Band(phase - fallDisplacement, m_Seed);
+            const auto p = Coordinates(d, travel, r);
+            const double bend = .13 * std::sin(p.AngleA) + .045 * std::sin(p.AngleB);
+            const double phase = p.Axial + bend + m_PhaseA / Tau;
+            const double curtain = Band(phase - p.FallPhase, m_Seed);
             const double precursor = Band(phase - .14, m_Seed);
             const double amount = r.Supply * curtain;
             return {amount * (1.0 - d.SnowFraction), amount * d.SnowFraction, Unit(r.Mist + .19 * amount),
@@ -149,6 +199,19 @@ namespace Science
         }
 
       public:
+        // Camera-relative point lookup, for occasional CPU queries such as storm events.
+        // Does not advance the forecast or alter the observer's local surface reservoirs.
+        static float RainBandWeightAt(const WeatherBandSnapshot& b, double dx, double dz)
+        {
+            // Difference between any two world points accepted by Update() lies in this range.
+            if (!(b.FieldA[2] > 0) || !(std::abs(dx) <= 2e15) || !(std::abs(dz) <= 2e15)) return 0;
+            const double along = (dx * b.FieldA[0] + dz * b.FieldA[1]) * b.FieldA[2] / 3.0;
+            const double side = (dz * b.FieldA[0] - dx * b.FieldA[1]) * b.FieldA[2];
+            const double bend = .13 * std::sin(Tau * side / 4.0 + b.FieldB[1]) +
+                                .045 * std::sin(Tau * side / 1.7 + b.FieldB[2]);
+            return static_cast<float>(Band(b.FieldB[0] + along + bend, b.Identity[0], b.Identity[1]));
+        }
+
         void Reset()
         {
             *this = {};
@@ -230,7 +293,8 @@ namespace Science
                     float(m_Puddles),
                     float(m_Snow),
                     float(m_Regime.AirSpeed * cx),
-                    float(m_Regime.AirSpeed * cz)};
+                    float(m_Regime.AirSpeed * cz),
+                    Snapshot(d, cx, cz)};
         }
 
       private:
