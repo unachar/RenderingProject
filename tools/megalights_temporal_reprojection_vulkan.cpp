@@ -30,6 +30,9 @@ int main() {
         auto reference=h.Compile("ref.spv","Temporal"), lazy=h.Compile("lazy.spv","Temporal");
         VkPipeline countPipelines[]={h.Compile("ref-count.spv","CountReads"),h.Compile("lazy-count.spv","CountReads")};
         size_t cases=0, verified=0, clampedPixels=0, empty=0, mature=0;
+#ifdef ML_TEST_NEIGHBOR_DEMAND
+        uint64_t samples[2]{};
+#endif
         auto run=[&](U w,U height,U mask,U history,U fireflies,bool bench){
             U n=w*height, gx=(w+7)/8,gy=(height+7)/8;
             auto& grid=*buffers[0].As<Grid>(); grid={};
@@ -79,6 +82,26 @@ int main() {
                 else if(!history && fireflies && raw[i][0]>c[0]+.01f)++clampedPixels;
             }
             ++cases; verified+=n*12;
+#ifdef ML_TEST_NEIGHBOR_DEMAND
+            (void)bench;
+            std::vector<U> counts[2];
+            for(U k=0;k<2;++k){
+                h.Dispatch({{countPipelines[k],gx}},gy);
+                counts[k].assign(buffers[11].As<U>(),buffers[11].As<U>()+n);
+            }
+            for(U i=0;i<n;++i){
+                auto before=counts[0][i],after=counts[1][i];
+                const auto& rawPixel=raw[i];
+                bool covered=rawPixel[3]>=.5f && depth[i]>0;
+                bool bright=rawPixel[0]>0 || rawPixel[1]>0 || rawPixel[2]>0;
+                bool needed=buffers[9].As<F4>()[i][3]<4.f || (fireflies && bright);
+                U x=i%w, y=i/w;
+                U neighbors=(1u+(x>0)+(x+1<w))*(1u+(y>0)+(y+1<height));
+                Require(before==(covered?neighbors-1:0) && after==(covered&&needed?neighbors-1:0),
+                        "raw luminance texel count changed unexpectedly");
+                samples[0]+=before; samples[1]+=after;
+            }
+#else
             if(bench){
                 std::vector<double> t[2];
                 for(U it=0;it<12;++it)for(U j=0;j<2;++j){
@@ -98,11 +121,17 @@ int main() {
                             (unsigned long long)reads[0],(unsigned long long)reads[1],
                             t[0][t[0].size()/2],t[1][t[1].size()/2]);
             }
+#endif
         };
         for(auto sz:{std::pair<U,U>{1,1},{2,7},{7,8},{8,8},{9,9},{17,16},{33,25},{79,61}})
             for(U mask=0;mask<6;++mask)for(U hist=0;hist<3;++hist)for(U f=0;f<2;++f)
                 run(sz.first,sz.second,mask,hist,f,false);
+#ifdef ML_TEST_NEIGHBOR_DEMAND
+        for(U hist:{0u,2u}) for(U f=0;f<2;++f) run(160,90,0,hist,f,false);
+        std::printf("Raw neighborhood texels %llu -> %llu\n", (unsigned long long)samples[0], (unsigned long long)samples[1]);
+#else
         for(U mask:{0u,2u,3u})for(U hist:{0u,1u})run(512,256,mask,hist,1,true);
+#endif
         Require(clampedPixels && mature && empty,"fixtures failed to exercise firefly/history/empty paths");
         std::printf("%zu cases, %zu A/B output words bit-identical, %zu clamped, %zu mature, %zu empty pixels.\n",
                     cases,verified,clampedPixels,mature,empty);

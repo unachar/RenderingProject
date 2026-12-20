@@ -111,43 +111,6 @@ float3 LoadNormal(uint2 pixel)
     const float viewZ = MLViewZFromDepth(depth);
     const float3 normal = LoadNormal(pixel);
 
-    // ---- 近傍（3x3）の統計：ファイアフライ抑制と、履歴が短い間の分散
-    float3 color = max(raw.rgb, 0.0f);
-    float neighborMax = 0.0f;
-    float sum1 = 0.0f;
-    float sum2 = 0.0f;
-    float count = 0.0f;
-    [unroll] for (int y = -1; y <= 1; ++y)
-    {
-        [unroll] for (int x = -1; x <= 1; ++x)
-        {
-            const int2 q = int2(pixel) + int2(x, y);
-            if (!InScreen(q))
-            {
-                continue;
-            }
-            const float4 neighbor = InputColor[PixelIndex(uint2(q))];
-            if (neighbor.a < 0.5f)
-            {
-                continue;
-            }
-            const float l = Luminance(max(neighbor.rgb, 0.0f));
-            sum1 += l;
-            sum2 += l * l;
-            count += 1.0f;
-            if (x != 0 || y != 0)
-            {
-                neighborMax = max(neighborMax, l);
-            }
-        }
-    }
-    float luminance = Luminance(color);
-    if ((DenoiseFlags & ML_DENOISE_FIREFLY) != 0u && count > 1.5f && luminance > neighborMax && luminance > 0.0f)
-    {
-        color *= neighborMax / luminance;
-        luminance = neighborMax;
-    }
-
     // ---- リプロジェクト（velocity.zw = 現在の UV - 前フレームの UV）
     float3 historyColor = 0.0f;
     float historyLength = 0.0f;
@@ -229,13 +192,59 @@ float3 LoadNormal(uint2 pixel)
     }
 
     float historyLen = 1.0f;
+    if (weightSum > 1.0e-3f)
+    {
+        historyLen = min(historyLength / weightSum + 1.0f, (float)max(MaxHistory, 1u));
+    }
+
+    // ---- 近傍（3x3）の統計：ファイアフライ抑制と、履歴が短い間の分散
+    float3 color = max(raw.rgb, 0.0f);
+    float neighborMax = 0.0f;
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    float count = 0.0f;
+    float luminance = Luminance(color);
+    const bool clampFireflies = (DenoiseFlags & ML_DENOISE_FIREFLY) != 0u && luminance > 0.0f;
+    const bool needNeighborhood = historyLen < 4.0f || clampFireflies;
+    [branch] if (needNeighborhood)
+    {
+        [unroll] for (int y = -1; y <= 1; ++y)
+        {
+            [unroll] for (int x = -1; x <= 1; ++x)
+            {
+                const int2 q = int2(pixel) + int2(x, y);
+                if (!InScreen(q))
+                {
+                    continue;
+                }
+                const float4 neighbor = (x == 0 && y == 0) ? raw : InputColor[PixelIndex(uint2(q))];
+                if (neighbor.a < 0.5f)
+                {
+                    continue;
+                }
+                const float l = Luminance(max(neighbor.rgb, 0.0f));
+                sum1 += l;
+                sum2 += l * l;
+                count += 1.0f;
+                if (x != 0 || y != 0)
+                {
+                    neighborMax = max(neighborMax, l);
+                }
+            }
+        }
+    }
+    if (clampFireflies && count > 1.5f && luminance > neighborMax)
+    {
+        color *= neighborMax / luminance;
+        luminance = neighborMax;
+    }
+
     float3 outputColor = color;
     float2 moments = float2(luminance, luminance * luminance);
     if (weightSum > 1.0e-3f)
     {
         historyColor /= weightSum;
         historyMoments /= weightSum;
-        historyLen = min(historyLength / weightSum + 1.0f, (float)max(MaxHistory, 1u));
         const float alpha = max(AlphaMin, 1.0f / historyLen);
         const float momentsAlpha = max(MomentsAlphaMin, 1.0f / historyLen);
         outputColor = lerp(historyColor, color, alpha);

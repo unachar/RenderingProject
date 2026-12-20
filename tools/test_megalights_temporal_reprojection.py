@@ -36,13 +36,29 @@ def buffer_gbuffer(src):
     return src
 
 
-def main():
+def motion_counter(instrumented):
+    marker = '#define ML_DENOISE_FIREFLY'
+    instrumented = instrumented.replace('GBufferVelocity[PixelIndex(pixel)]',
+                                        'ReadMotion(PixelIndex(pixel))')
+    instrumented = instrumented.replace(marker, '''
+static uint MotionReads;
+RWStructuredBuffer<uint> Counts : register(u3);
+float4 ReadMotion(uint i) { ++MotionReads; return GBufferVelocity[i]; }
+''' + marker)
+    instrumented += '''
+[numthreads(8,8,1)] void CountReads(uint3 id : SV_DispatchThreadID) {
+  MotionReads=0;
+  Temporal(id);
+  if(all(id.xy < MLScreen.xy)) Counts[PixelIndex(id.xy)]=MotionReads;
+}
+'''
+    return instrumented
+
+
+def run_ab(ref, source, instrument, flags=()):
     dxc = shutil.which(os.environ.get('DXC', 'dxc'))
     if not dxc:
         raise RuntimeError('set DXC to a SPIR-V capable compiler')
-    source = FILE.read_text()
-    old = os.environ.get('MEGALIGHTS_TEMPORAL_REFERENCE')
-    ref = Path(old).read_text() if old else scalar_reference(source)
     with tempfile.TemporaryDirectory(prefix='ml-temporal-') as tmp:
         wd = Path(tmp)
         def run(args):
@@ -59,22 +75,7 @@ def main():
             (wd/(variant+'.hlsl')).write_text(buffer_gbuffer(src))
             run(args+[variant+'.hlsl', '-Fo', variant+'.spv'])
             # Count the actual velocity access site in separate shaders. Timings use uninstrumented code.
-            instrumented = buffer_gbuffer(src)
-            marker = '#define ML_DENOISE_FIREFLY'
-            instrumented = instrumented.replace('GBufferVelocity[PixelIndex(pixel)]',
-                                                'ReadMotion(PixelIndex(pixel))')
-            instrumented = instrumented.replace(marker, '''
-static uint MotionReads;
-RWStructuredBuffer<uint> Counts : register(u3);
-float4 ReadMotion(uint i) { ++MotionReads; return GBufferVelocity[i]; }
-''' + marker)
-            instrumented += '''
-[numthreads(8,8,1)] void CountReads(uint3 id : SV_DispatchThreadID) {
-  MotionReads=0;
-  Temporal(id);
-  if(all(id.xy < MLScreen.xy)) Counts[PixelIndex(id.xy)]=MotionReads;
-}
-'''
+            instrumented = instrument(buffer_gbuffer(src))
             arg_count = args.copy()
             arg_count[arg_count.index('Temporal')] = 'CountReads'
             (wd/'count.hlsl').write_text(instrumented)
@@ -89,10 +90,16 @@ float4 ReadMotion(uint i) { ++MotionReads; return GBufferVelocity[i]; }
             assert harness.count(before) == 1, before
             harness = harness.replace(before, after)
         (wd/'harness.inc').write_text(harness)
-        run([os.environ.get('CXX','c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pedantic', '-O2',
+        run([os.environ.get('CXX','c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pedantic', '-O2', *flags,
              '-I'+os.environ.get('VULKAN_INCLUDE','/usr/include'), '-I'+str(wd), '-I'+str(ROOT/'source'),
              str(ROOT/'tools/megalights_temporal_reprojection_vulkan.cpp'), '-l:libvulkan.so.1', '-o', 'run'])
         run([str(wd/'run')])
+
+
+def main():
+    source = FILE.read_text()
+    old = os.environ.get('MEGALIGHTS_TEMPORAL_REFERENCE')
+    run_ab(Path(old).read_text() if old else scalar_reference(source), source, motion_counter)
 
 
 if __name__ == '__main__':
