@@ -23,6 +23,7 @@
 #include "graphicsdevice.h"
 #include "viewportinputgate.h"
 #include "proceduralscene.h"
+#include "rendering/field/planetcamera.h"
 
 namespace EditorSceneNavigation
 {
@@ -108,6 +109,45 @@ namespace EditorSceneNavigation
         }
         const auto& camera = ComponentManager::GetComponentUnchecked<CameraComponent>(entity);
         return camera.AllowUserControl && !camera.IsGameCamera;
+    }
+
+    inline void SetPlanetCameraMode(UnifiedField::PlanetGlobe::CameraNavigationMode newMode)
+    {
+        auto& settings = UnifiedField::PlanetGlobe::GetSettings();
+        if (settings.CameraMode == newMode)
+        {
+            return;
+        }
+        settings.CameraMode = newMode;
+
+        EntityID cameraEntity = g_kINVALID_ENTITY;
+        if (!GetEditorCamera(cameraEntity))
+        {
+            UnifiedField::PlanetCamera::Reset();
+            return;
+        }
+
+        auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(cameraEntity);
+        auto& camera = ComponentManager::GetComponentUnchecked<CameraComponent>(cameraEntity);
+        auto& pcam = UnifiedField::PlanetCamera::Get();
+
+        if (newMode == UnifiedField::PlanetGlobe::CameraNavigationMode::Standard)
+        {
+            if (pcam.Initialized)
+            {
+                pcam.SyncToStandardCamera(transform.Position, transform.Rotation, camera.Target, camera.Up);
+                transform.IsDirty = true;
+                camera.LockOnTarget = g_kINVALID_ENTITY;
+                Focus().Active = false;
+            }
+            UnifiedField::PlanetCamera::Reset();
+        }
+        else
+        {
+            pcam.SyncFromFloatCamera(transform.Position, camera.Target);
+            Focus().Active = false;
+        }
+        Camera::NotifyCut();
     }
 
     inline void FocusOn(EntityID selected)
@@ -249,6 +289,112 @@ namespace EditorSceneNavigation
         const bool dragging = drag.Active && !drag.BoxSelect;
         if ((!sceneHovered && !dragging && !ViewportInputGate::g_RightLookActive) || gizmoInUse)
         {
+            return;
+        }
+
+        // Planet-relative FP64 horizon navigation (modeled on 3merillon/mote camera.ts):
+        // Active only when the Planet camera mode is selected.
+        if (ProceduralScene::WantsGpuGlobe() && UnifiedField::PlanetGlobe::IsPlanetCameraModeEnabled() &&
+            !camera.IsOrthographic)
+        {
+            auto& pcam = UnifiedField::PlanetCamera::Get();
+            if (!pcam.Initialized)
+            {
+                pcam.SyncFromFloatCamera(transform.Position, camera.Target);
+            }
+
+            UnifiedField::PlanetCamera::Vec3d pRight{};
+            UnifiedField::PlanetCamera::Vec3d pCamUp{};
+            UnifiedField::PlanetCamera::Vec3d pAhead{};
+            pcam.GetBasis(pRight, pCamUp, pAhead);
+
+            const ImVec2 mouse = io.MouseDelta;
+            const double baseSpeed = pcam.ComputeFlightSpeedMetresPerSec(ViewportInputGate::g_EditorCameraSpeedScale);
+            bool moved = false;
+
+            auto syncBack = [&]()
+            {
+                pcam.Settle();
+                pcam.GetBasis(pRight, pCamUp, pAhead);
+                transform.Position = {static_cast<float>(pcam.Eye.x), static_cast<float>(pcam.Eye.y),
+                                      static_cast<float>(pcam.Eye.z)};
+                camera.Target = {transform.Position.x + static_cast<float>(pAhead.x),
+                                 transform.Position.y + static_cast<float>(pAhead.y),
+                                 transform.Position.z + static_cast<float>(pAhead.z)};
+                camera.Up = {static_cast<float>(pCamUp.x), static_cast<float>(pCamUp.y),
+                             static_cast<float>(pCamUp.z)};
+                camera.LockOnTarget = g_kINVALID_ENTITY;
+                transform.IsDirty = true;
+                focus.Active = false;
+            };
+
+            // Wheel zoom: smooth exponential approach without stopping at a fixed floor
+            if (sceneHovered && fabsf(io.MouseWheel) > 0.001f && !ImGui::IsMouseDown(ImGuiMouseButton_Right))
+            {
+                double mult = 0.28;
+                if (io.KeyShift)
+                {
+                    mult = 0.90;
+                }
+                const double stepMetres = baseSpeed * mult * double(io.MouseWheel);
+                pcam.MoveByDeltaMetres(UnifiedField::PlanetCamera::Scale(pAhead, stepMetres), true);
+                syncBack();
+                return;
+            }
+
+            const bool rightHeld = ImGui::IsMouseDown(ImGuiMouseButton_Right) && ViewportInputGate::g_RightLookActive;
+            const bool leftHeld = ImGui::IsMouseDown(ImGuiMouseButton_Left) && dragging;
+
+            // Middle drag or Left+Right drag: pan in local planetary tangent plane
+            if (((sceneHovered && ImGui::IsMouseDown(ImGuiMouseButton_Middle)) || (leftHeld && rightHeld && !io.KeyAlt)) &&
+                (mouse.x != 0.0f || mouse.y != 0.0f))
+            {
+                const double panScale = baseSpeed * 0.0045;
+                const UnifiedField::PlanetCamera::Vec3d delta = UnifiedField::PlanetCamera::Add(
+                    UnifiedField::PlanetCamera::Scale(pRight, -double(mouse.x) * panScale),
+                    UnifiedField::PlanetCamera::Scale(pCamUp, double(mouse.y) * panScale));
+                pcam.MoveByDeltaMetres(delta, true);
+                moved = true;
+            }
+            // Alt + Right drag: dolly forward/backward
+            else if (io.KeyAlt && rightHeld && !leftHeld && (mouse.x != 0.0f || mouse.y != 0.0f))
+            {
+                const double dollyMetres = baseSpeed * 0.008 * double(mouse.x - mouse.y);
+                pcam.MoveByDeltaMetres(UnifiedField::PlanetCamera::Scale(pAhead, dollyMetres), true);
+                moved = true;
+            }
+            // Left drag: turn around local planetary Up + glide parallel to local horizon
+            else if (leftHeld && !rightHeld && !io.KeyAlt && !io.KeyCtrl && drag.Moved &&
+                     (mouse.x != 0.0f || mouse.y != 0.0f))
+            {
+                pcam.Turn(double(mouse.x) * 0.004);
+                const double glideMetres = -double(mouse.y) * baseSpeed * 0.012;
+                pcam.MoveByDeltaMetres(UnifiedField::PlanetCamera::Scale(pcam.Heading, glideMetres), true);
+                moved = true;
+            }
+            // Alt + Left drag: look/orbit cleanly around local planetary horizon
+            else if (io.KeyAlt && !io.KeyCtrl && leftHeld && (mouse.x != 0.0f || mouse.y != 0.0f))
+            {
+                double surfaceRadius = UnifiedField::PlanetPreviewGeometry::EarthSurfaceWindow.radius;
+                const double clearance = pcam.ComputeGroundClearanceMetres(surfaceRadius);
+                const double orbitDistMetres = (std::max)(clearance * 1.15, 4.0);
+                const double orbitDistScene = orbitDistMetres / UnifiedField::PlanetPreviewGeometry::MetresPerSceneUnit;
+                const UnifiedField::PlanetCamera::Vec3d pivot = UnifiedField::PlanetCamera::Add(
+                    pcam.Eye, UnifiedField::PlanetCamera::Scale(pAhead, orbitDistScene));
+
+                pcam.Turn(double(mouse.x) * 0.005);
+                pcam.Tilt(-double(mouse.y) * 0.005);
+                pcam.GetBasis(pRight, pCamUp, pAhead);
+                pcam.Eye = UnifiedField::PlanetCamera::Sub(
+                    pivot, UnifiedField::PlanetCamera::Scale(pAhead, orbitDistScene));
+                pcam.MoveByDeltaMetres({0.0, 0.0, 0.0}, true);
+                moved = true;
+            }
+
+            if (moved)
+            {
+                syncBack();
+            }
             return;
         }
 

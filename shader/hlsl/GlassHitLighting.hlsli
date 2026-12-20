@@ -48,7 +48,7 @@ float3 GlassEvaluateWorldLight(float3 P, float3 N, float3 V, float3 color, float
             visibility = TraceSceneLocalShadowColor(P, N, L, positionType.xyz, sourceRadius);
     }
     // Match the direct sun at the reflected hit, not the camera-to-surface fog.
-    [branch] if (reflectedSun)
+    [branch] if (reflectedSun && any(visibility > 0))
     {
         visibility *= CloudSunVisibility(P) * HeightFogLightTransmittance(P, L);
     }

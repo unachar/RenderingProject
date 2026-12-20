@@ -185,20 +185,25 @@ Texture2D LoadMaterialTexture(uint index)
 
 #include "../../source/rendering/stablesampling.h"
 #include "Stbn.hlsli"
-// Screen depth includes POM, but world/TLAS geometry remains on the original mesh.
-float3 ReflectionMeshPositionFromNormalAlpha(float3 position, float normalAlpha)
+// Screen depth includes POM (< 0, view-ray return) or terrain displacement lift (> 1, normal lift).
+float3 ReflectionMeshPositionFromNormalAlpha(float3 position, float3 normal, float normalAlpha)
 {
-    float distance = max(-normalAlpha, 0.0f);
-    if (distance <= 0.0f)
+    if (normalAlpha < 0.0f)
     {
-        return position;
+        return position + CameraViewDirection(position, ReflectionCamera.xyz, ReflectionInvViewProjection) * (-normalAlpha);
     }
-    return position + CameraViewDirection(position, ReflectionCamera.xyz, ReflectionInvViewProjection) * distance;
+    if (normalAlpha > 1.0f)
+    {
+        return position + normal * (normalAlpha - 1.0f);
+    }
+    return position;
 }
 
 float3 ReflectionMeshPosition(float3 position, uint2 pixel)
 {
-    return ReflectionMeshPositionFromNormalAlpha(position, ReflectionNormal.Load(int3(pixel, 0)).a);
+    const float4 normalSample = ReflectionNormal.Load(int3(pixel, 0));
+    const float3 normal = normalize(normalSample.xyz * 2.0f - 1.0f);
+    return ReflectionMeshPositionFromNormalAlpha(position, normal, normalSample.a);
 }
 
 float FastPow32(float value)
@@ -1416,6 +1421,7 @@ void TraceReflectionPixel(uint3 id)
     const float4 normalSample = ReflectionNormal.Load(int3(pixel, 0));
     float3 normal = normalize(normalSample.xyz * 2 - 1);
     const float parallaxDistance = max(-normalSample.a, 0.0f);
+    const float displacementLift = max(normalSample.a - 1.0f, 0.0f);
     float3 view = CameraViewDirection(position, ReflectionCamera.xyz, ReflectionInvViewProjection);
     float roughness = clamp(ReflectionMaterial.Load(int3(pixel, 0)).y, 0.02f, 1);
     float4 adaptiveSignal;
@@ -1449,7 +1455,7 @@ void TraceReflectionPixel(uint3 id)
     {
         // POM で奥にずれた深度から直接撃つと、TLAS 上の元の面が空を遮ってしまう。
         // 通常の反射レイと同じく、法線バイアスを加える前にメッシュ上へ戻す。
-        const float3 meshPosition = position + view * parallaxDistance;
+        const float3 meshPosition = position + view * parallaxDistance + normal * displacementLift;
         float3 skyRadiance = SampleVisibleReflectionSkyWithClouds(meshPosition, normal, reflect(-view, normal),
                                                                   max(0.001f, roughness * 0.02f), true,
                                                                   ReflectionCameraDistance(meshPosition));
@@ -1514,7 +1520,7 @@ void TraceReflectionPixel(uint3 id)
         }
         float3 halfVector = SampleVisibleGgx(sampleView, normal, roughness, sampleRandom);
         float3 direction = reflect(-sampleView, halfVector);
-        ray.Origin = samplePosition + sampleView * parallaxDistance + normal * SceneRayParameters.y;
+        ray.Origin = samplePosition + sampleView * parallaxDistance + normal * (displacementLift + SceneRayParameters.y);
         ray.Direction = direction;
         float nDotL = dot(normal, direction);
         if (nDotL <= 0)
@@ -1905,7 +1911,7 @@ void TraceDiffusePixel(uint3 id)
     float3 tangent = normalize(cross(abs(normal.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0), normal));
     float3 direction =
         tangent * (radius * cos(angle)) + cross(normal, tangent) * (radius * sin(angle)) + normal * sqrt(1 - random.x);
-    float3 meshPosition = ReflectionMeshPositionFromNormalAlpha(position, normalSample.a);
+    float3 meshPosition = ReflectionMeshPositionFromNormalAlpha(position, normal, normalSample.a);
     RayDesc ray;
     ray.Origin = meshPosition + normal * SceneRayParameters.y;
     ray.Direction = direction;
@@ -2475,7 +2481,7 @@ float ReSTIRJacobian(GiReservoir sample, float3 neighbourPosition, float3 positi
         (selectedFromNeighbor || ReSTIRState.x != 0u))
     {
         RayDesc ray;
-        ray.Origin = ReflectionMeshPositionFromNormalAlpha(position, normalAlpha) + normal * SceneRayParameters.y;
+        ray.Origin = ReflectionMeshPositionFromNormalAlpha(position, normal, normalAlpha) + normal * SceneRayParameters.y;
         ray.Direction = direction;
         ray.TMin = SceneRayParameters.y * 0.25f;
         ray.TMax = max(sampleDistance - SceneRayParameters.y * 2.0f, ray.TMin + 0.001f);

@@ -221,11 +221,50 @@ float3 DisplacedNormal(float3 normal, float3 dPdu, float3 dPdv, float2 uv, float
     return dot(result, normal) < 0 ? -result : result;
 }
 
+struct FaceBasis
+{
+    float3 du;
+    float3 dv;
+    float uvStep;
+};
+groupshared FaceBasis SharedFace;
+
+FaceBasis LoadFaceBasis(uint base, uint stride, float span, uint grid)
+{
+    float3 p0 = asfloat(BaseVertices.Load3(base));
+    float2 t0 = asfloat(BaseVertices.Load2(base + 24));
+    float2 d1 = (asfloat(BaseVertices.Load2(base + stride + 24)) - t0) * span;
+    float2 d2 = (asfloat(BaseVertices.Load2(base + 2 * stride + 24)) - t0) * span;
+    float det = d1.x * d2.y - d2.x * d1.y;
+    FaceBasis basis = (FaceBasis)0;
+    if (abs(det) > 1e-12f)
+    {
+        float3 scale = float3(span, 1, span);
+        float3 e1 = (asfloat(BaseVertices.Load3(base + stride)) - p0) * scale;
+        float3 e2 = (asfloat(BaseVertices.Load3(base + 2 * stride)) - p0) * scale;
+        basis.du = (e1 * d2.y - e2 * d1.y) / det;
+        basis.dv = (e2 * d1.x - e1 * d2.x) / det;
+        basis.uvStep = 0.5f * max(length(d1), max(length(d2), length(d2 - d1))) / grid;
+    }
+    return basis;
+}
+
 [numthreads(64, 1, 1)] void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     const bool useDisplacement = (Geometry.z & GeometryDisplacement) != 0;
     const bool triangleList = (Geometry.z & GeometryTriangleList) != 0;
     const bool staticDisplacement = (Geometry.z & GeometryStaticDisplacement) != 0;
     const bool worldContinuous = (Geometry.z & GeometryWorldContinuous) != 0;
+    const uint grid = max(Geometry.w, 1u);
+    const float tileSpan = max(DisplacementPrevious.z, 1.0f);
+    const uint firstVertex = (group.x + group.y * 65535u) * 64u;
+    // Each source triangle emits 3 * grid^2 vertices. Multiples of eight
+    // align every face boundary with a group, including partitioned meshes.
+    const bool shareFace = useDisplacement && triangleList && (grid & 7u) == 0u;
+    if (shareFace && thread == 1 && firstVertex < Geometry.x)
+    {
+        uint face = firstVertex / (3u * grid * grid);
+        SharedFace = LoadFaceBasis(face * 3u * Geometry.y, Geometry.y, tileSpan, grid);
+    }
     if (thread == 0)
     {
         if (useDisplacement)
@@ -248,7 +287,7 @@ float3 DisplacedNormal(float3 normal, float3 dPdu, float3 dPdv, float2 uv, float
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint vertex = (group.x + group.y * 65535u) * 64u + thread;
+    uint vertex = firstVertex + thread;
     if (vertex >= Geometry.x)
     {
         return;
@@ -257,7 +296,6 @@ float3 DisplacedNormal(float3 normal, float3 dPdu, float3 dPdv, float2 uv, float
     g_HeightMean = SharedHeightMean;
     g_HeightTexel = SharedHeightTexel;
     g_HeightMaxLod = SharedHeightMaxLod;
-    const uint grid = max(Geometry.w, 1u);
     uint address = vertex * Geometry.y;
     uint source = address;
     uint triangleBase = (vertex / 3) * 3 * Geometry.y;
@@ -289,7 +327,6 @@ float3 DisplacedNormal(float3 normal, float3 dPdu, float3 dPdv, float2 uv, float
         uv = uv * weights.x + asfloat(BaseVertices.Load2(b + 24)) * weights.y +
              asfloat(BaseVertices.Load2(c + 24)) * weights.z;
     }
-    const float tileSpan = max(DisplacementPrevious.z, 1.0f);
     position.xz *= tileSpan;
     float3 currentPosition = staticDisplacement ? position : DeformPosition(position, Current);
     float3 previousPosition = staticDisplacement ? position : DeformPosition(position, Previous);
@@ -313,25 +350,18 @@ float3 DisplacedNormal(float3 normal, float3 dPdu, float3 dPdv, float2 uv, float
         previousPosition += basePreviousNormal * (Displacement.x * previousHeight);
         if (triangleList)
         {
-            // 元の三角形の位置と UV から dP/du・dP/dv を求める
-            const float3 p0 = asfloat(BaseVertices.Load3(triangleBase));
-            const float3 p1 = asfloat(BaseVertices.Load3(triangleBase + Geometry.y));
-            const float3 p2 = asfloat(BaseVertices.Load3(triangleBase + 2 * Geometry.y));
-            const float2 t0 = asfloat(BaseVertices.Load2(triangleBase + 24));
-            const float2 t1 = asfloat(BaseVertices.Load2(triangleBase + Geometry.y + 24));
-            const float2 t2 = asfloat(BaseVertices.Load2(triangleBase + 2 * Geometry.y + 24));
-            const float3 e1 = (p1 - p0) * float3(tileSpan, 1.0f, tileSpan);
-            const float3 e2 = (p2 - p0) * float3(tileSpan, 1.0f, tileSpan);
-            const float2 d1 = (t1 - t0) * tileSpan;
-            const float2 d2 = (t2 - t0) * tileSpan;
-            const float determinant = d1.x * d2.y - d2.x * d1.y;
-            if (abs(determinant) > 1e-12f)
+            FaceBasis basis;
+            [branch] if (shareFace)
+                basis = SharedFace;
+            else
+                basis = LoadFaceBasis(triangleBase, Geometry.y, tileSpan, grid);
+            if (basis.uvStep > 0)
             {
-                const float3 dPdu = (e1 * d2.y - e2 * d1.y) / determinant;
-                const float3 dPdv = (e2 * d1.x - e1 * d2.x) / determinant;
+                const float3 dPdu = basis.du;
+                const float3 dPdv = basis.dv;
                 // 頂点の UV 間隔（細分化後）。これより細かい勾配はミップで均す
                 const float uvStep = any(edge) ? (0.70710678f / edgeGrid) :
-                    (0.5f * max(length(d1), max(length(d2), length(d2 - d1))) / grid);
+                    basis.uvStep;
                 currentNormal = DisplacedNormal(baseCurrentNormal, dPdu, dPdv, currentUv, uvStep, Displacement.x);
                 previousNormal = staticDisplacement ? currentNormal :
                     DisplacedNormal(basePreviousNormal, dPdu, dPdv, previousUv, uvStep, Displacement.x);

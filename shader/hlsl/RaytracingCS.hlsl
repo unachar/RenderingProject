@@ -57,12 +57,12 @@ float3 Tangent(float3 normal)
 #include "RayTelemetry.hlsli"
 
 float TraceHitDistance(float3 origin, float3 direction, float distance, bool closest = false,
-                       uint visibilityMask = 0x01, uint telemetryChannel = RAY_TELEMETRY_SHADOW)
+                       uint visibilityMask = 0x01, uint telemetryChannel = RAY_TELEMETRY_SHADOW, float tMinOverride = -1.0f)
 {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
-    ray.TMin = Distances.z * 0.25f;
+    ray.TMin = tMinOverride > 0.0f ? tMinOverride : (Distances.z * 0.25f);
     ray.TMax = distance;
     CountTelemetryRay(telemetryChannel);
     // 太陽の影（マスク 0x01）：マテリアル対応が有効なら Masked のキャスター（0x08）も走査し、アルファテストで遮る。
@@ -105,22 +105,39 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
     float2 uv = (pixel + 0.5f) / ExtentSamples.xy;
     float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), InvViewProjection);
     float3 position = world.xyz / world.w;
+    const float viewZValue = abs(mul(float4(position, 1), WorldToView).z);
     bool withinDenoiseRange = false;
 #if USE_NRD
-    const float viewZ = abs(mul(float4(position, 1), WorldToView).z);
+    const float viewZ = viewZValue;
     withinDenoiseRange = (Features.z & 1u) != 0u && viewZ < asfloat(Features.w);
 #endif
+    // 1 画素のワールド幅が AO 半径を超える遠景では、サブピクセルの自己交差ノイズを防ぐため RT AO を減衰する。
+    const float approxPixelWorldSize = viewZValue * (2.0f / max((float)ExtentSamples.y, 1.0f));
+    const float ambientDistanceFade = 1.0f - smoothstep(Distances.y * 0.75f, Distances.y * 2.5f, approxPixelWorldSize);
     float4 normalSample = Normal.Load(int3(pixel, 0));
     float3 normal = normalize(normalSample.xyz * 2.0f - 1.0f);
     float3 origin = position;
-    // Only displaced receivers need the camera ray. Evaluate the depth
-    // differential at the far endpoint to avoid cancellation in reverse Z.
+    // 負の normalSample.a は POM の視線方向戻し距離、1.0 超は地形ディスプレイスメントの法線方向リフト距離。
     [branch] if (normalSample.a < 0.0f)
     {
         float4 farPoint = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), InvViewProjection);
         float3 viewDirection = RayShadowDifferentials::RayDirection(farPoint, InvViewProjection[2]);
-        origin += viewDirection * -normalSample.a;
+        origin += viewDirection * (-normalSample.a);
     }
+    else if (normalSample.a > 1.0f)
+    {
+        origin += normal * (normalSample.a - 1.0f);
+    }
+    // 遠景や低仰角（夕日など）では 1 画素のワールド幅が数 m に達するため、固定 1.5 cm バイアスでは
+    // テッセレーション格子行ごとの自己交差（縞・格子状の影）が出る。
+    // 太陽の影レイだけ画素幅とかすめ角（1 - N·L）に応じた法線バイアス・TMin と遠景対応距離を使う。
+    const float sunNdotL = saturate(dot(normal, SunDirection.xyz));
+    const float grazingFactor = 1.0f - sunNdotL;
+    const float shadowNormalBias = max(Distances.z, approxPixelWorldSize * (0.28f + 0.65f * grazingFactor));
+    const float shadowTMin = max(Distances.z * 0.25f, approxPixelWorldSize * 0.15f);
+    const float3 shadowOrigin = origin + normal * shadowNormalBias;
+    const float directionalShadowRange = max(Distances.x, min(viewZValue * 4.0f, 50000.0f));
+
     origin += normal * Distances.z;
     float3 tangent = Tangent(normal);
     float3 bitangent = cross(normal, tangent);
@@ -128,7 +145,7 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
     const bool sunBackFacing = sunActive && dot(normal, SunDirection.xyz) < -0.6f;
     const uint shadowSamples = sunActive && !sunBackFacing
         ? ((withinDenoiseRange && Stability.y > 0.5f) || Distances.w == 0.0f ? 1u : ExtentSamples.z) : 0u;
-    const uint ambientSamples = Features.y != 0
+    const uint ambientSamples = Features.y != 0 && ambientDistanceFade > 0.001f
         ? (withinDenoiseRange && Stability.z > 0.5f ? 1u : ExtentSamples.z) : 0u;
     float shadow = 0;
     float ambient = 0;
@@ -167,8 +184,9 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
                 }
                 direction = normalize(direction + (sunTangent * shadowDisk.x + sunBitangent * shadowDisk.y) * Distances.w);
             }
-            float hitDistance = TraceHitDistance(origin, direction, Distances.x,
-                                                 needsHitDistance && sample == 0 && Distances.w > 0.0f);
+            float hitDistance = TraceHitDistance(shadowOrigin, direction, directionalShadowRange,
+                                                 needsHitDistance && sample == 0 && Distances.w > 0.0f,
+                                                 0x01, RAY_TELEMETRY_SHADOW, shadowTMin);
             shadow += hitDistance >= 65504.0f ? 1.0f : 0.0f;
 #if USE_NRD
             // SIGMA は単一の確率的レイの半影を入力し、平均した二値の可視性は使わない。
@@ -201,8 +219,13 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
             }
         }
     }
-    Visibility[pixel] = float2(sunActive ? shadow / max(shadowSamples, 1u) : 1.0f,
-                               ambientSamples > 0 ? ambient / max(ambientSamples, 1u) : 1.0f);
+    float resolvedAmbient = 1.0f;
+    if (ambientSamples > 0u)
+    {
+        resolvedAmbient = lerp(1.0f, ambient / (float)ambientSamples, ambientDistanceFade);
+        ambientDistance = lerp(Distances.y, ambientDistance, ambientDistanceFade);
+    }
+    Visibility[pixel] = float2(sunActive ? shadow / max(shadowSamples, 1u) : 1.0f, resolvedAmbient);
 #if USE_NRD
     NrdMotion[pixel] = -Velocity.Load(int3(pixel, 0)).zw + (Jitter.zw - Jitter.xy) / ExtentSamples.xy;
     // The receiver's material, not the reflected object. Only the guide's two alpha bits change.

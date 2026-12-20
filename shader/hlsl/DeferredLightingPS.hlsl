@@ -69,7 +69,17 @@ float MLReferenceVisibility(MegaLightData light, float3 worldPos, float3 normal,
     [loop] for (uint index = 0u; index < side * side; ++index)
     {
         const float2 uv = (float2(index % side, index / side) + jitter) / (float)side;
-        float3 shadowPosition = worldPos + MLViewDirection(worldPos) * max(-NormalTexture.Load(int3(pixel, 0)).a, 0.0f);
+        const float normalAlpha = NormalTexture.Load(int3(pixel, 0)).a;
+        float3 shadowOffset = float3(0.0f, 0.0f, 0.0f);
+        if (normalAlpha < 0.0f)
+        {
+            shadowOffset = MLViewDirection(worldPos) * (-normalAlpha);
+        }
+        else if (normalAlpha > 1.0f)
+        {
+            shadowOffset = normal * (normalAlpha - 1.0f);
+        }
+        float3 shadowPosition = worldPos + shadowOffset;
         visible += TraceSceneSegment(shadowPosition, normal, MLLightSamplePoint(light, worldPos, uv));
     }
     return visible / (float)(side * side);
@@ -146,6 +156,73 @@ float4 FindLiveToonScreenRim(float2 uv, int2 pixel, float depth, float3 position
     return float4(world, saturate(count / 2.0f));
 }
 
+// 大気・高さフォグ・光芒バッファを、Reverse-Z の相対深度差に基づく
+// 3×3 ガウシアン・バイラテラルフィルタで再構成する。
+// 4×4 Bayer 層化ジッターの近傍サンプルを深度境界を跨がずに滑らかへ統合することで、
+// 少ないレイマーチステップ数でも境目（縞）・ちかちか・輪郭ハローをすべて抑える。
+float4 SampleAtmosphereMediaBilateral(float2 uv, int2 fullPixel, float centerDepth, bool isBackground)
+{
+    uint atmoWidth = 1u;
+    uint atmoHeight = 1u;
+    AtmosphereTexture.GetDimensions(atmoWidth, atmoHeight);
+    uint depthWidth = 1u;
+    uint depthHeight = 1u;
+    DepthTexture.GetDimensions(depthWidth, depthHeight);
+
+    float2 atmoSize = float2(atmoWidth, atmoHeight);
+    float2 depthSize = float2(depthWidth, depthHeight);
+    float2 sampleCenter = uv * atmoSize - 0.5f;
+    int2 centerCoord = (int2)round(sampleCenter);
+    int2 maxAtmoCoord = int2((int)atmoWidth - 1, (int)atmoHeight - 1);
+    int2 maxDepthCoord = int2((int)depthWidth - 1, (int)depthHeight - 1);
+    const bool sameResolution = (atmoWidth == depthWidth && atmoHeight == depthHeight);
+
+    float4 weightedSum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float totalWeight = 0.0f;
+    [unroll] for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll] for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 tapCoord = clamp(centerCoord + int2(dx, dy), int2(0, 0), maxAtmoCoord);
+            float2 offsetFromPixel = float2(tapCoord) - sampleCenter;
+            float spatialWeight = exp(-dot(offsetFromPixel, offsetFromPixel) * 0.72f);
+
+            int2 tapFullPixel = tapCoord;
+            if (!sameResolution)
+            {
+                float2 tapUv = (float2(tapCoord) + 0.5f) / atmoSize;
+                tapFullPixel = clamp((int2)floor(tapUv * depthSize), int2(0, 0), maxDepthCoord);
+            }
+            float tapDepth = DepthTexture.Load(int3(tapFullPixel, 0));
+
+            float depthWeight = 0.0005f;
+            if (isBackground)
+            {
+                if (tapDepth <= 0.0f)
+                {
+                    depthWeight = 1.0f;
+                }
+            }
+            else if (tapDepth > 0.0f)
+            {
+                float relativeDepthDelta = abs(centerDepth - tapDepth) / max(centerDepth, 1e-6f);
+                depthWeight = exp(-relativeDepthDelta * 26.0f);
+            }
+
+            float weight = spatialWeight * depthWeight;
+            weightedSum += AtmosphereTexture.Load(int3(tapCoord, 0)) * weight;
+            totalWeight += weight;
+        }
+    }
+
+    if (totalWeight > 1e-6f)
+    {
+        return weightedSum / totalWeight;
+    }
+    int2 nearestCoord = clamp(centerCoord, int2(0, 0), maxAtmoCoord);
+    return AtmosphereTexture.Load(int3(nearestCoord, 0));
+}
+
 float4 ShadeDeferred(PSInputPostProcess input, uint2 pixel)
 {
 
@@ -161,7 +238,7 @@ float4 ShadeDeferred(PSInputPostProcess input, uint2 pixel)
     {
         // 空の積分値には大気の消散と散乱がすでに含まれる。大気パスは空のピクセルに高さフォグだけを
         // 書く（無効時やフロクセルフォグ時は散乱 0・透過率 1 なので、空はそのまま）。
-        float4 skyFog = AtmosphereTexture.SampleLevel(TextureSampler, input.TexCoord, 0);
+        float4 skyFog = SampleAtmosphereMediaBilateral(input.TexCoord, int2(pixel), 0.0f, true);
         float3 sky = EvaluateSkyAtmosphere(ReconstructPostProcessViewRayCommon(input.TexCoord));
         return float4(sky * saturate(skyFog.a) + skyFog.rgb, 1.0f);
     }
@@ -171,7 +248,8 @@ float4 ShadeDeferred(PSInputPostProcess input, uint2 pixel)
         return baseColor;
     }
 
-    float4 atmosphereMedia = AtmosphereTexture.SampleLevel(TextureSampler, input.TexCoord, 0);
+    const float depth = background ? 0.0f : DepthTexture.Load(gbufferPixel);
+    float4 atmosphereMedia = SampleAtmosphereMediaBilateral(input.TexCoord, int2(pixel), depth, background);
     float fogTransmittance = saturate(atmosphereMedia.a);
     if (background)
     {
@@ -200,9 +278,6 @@ float4 ShadeDeferred(PSInputPostProcess input, uint2 pixel)
         baseColor.a = 1.0f;
         return baseColor;
     }
-
-    // No depth read or light-grid lookup on sky, passthrough or unlit pixels.
-    const float depth = DepthTexture.Load(gbufferPixel);
     // グリッド構築（MegaLightsGridCS）・M2 のサンプリングと同じ深度・同じ式でセルを決める
     g_MLCellIndex = MLCellIndexFromDepth(pixel, depth);
     const float3 giReflectance = baseColor.rgb * (1 - saturate(material.x));
@@ -245,7 +320,18 @@ float4 ShadeDeferred(PSInputPostProcess input, uint2 pixel)
         ApplyWeatherToSurface(position, surfaceNormal, baseColor.rgb, material.rgb);
     }
     float3 viewDir = CameraViewDirection(position, PPCameraPos.xyz, PPInvViewProjection);
-    g_PomShadowOffset = viewDir * max(-normal.a, 0.0f);
+    if (normal.a < 0.0f)
+    {
+        g_PomShadowOffset = viewDir * (-normal.a);
+    }
+    else if (normal.a > 1.0f)
+    {
+        g_PomShadowOffset = surfaceNormal * (normal.a - 1.0f);
+    }
+    else
+    {
+        g_PomShadowOffset = float3(0.0f, 0.0f, 0.0f);
+    }
     g_PomShadowOffsetDx = ddx(g_PomShadowOffset);
     g_PomShadowOffsetDy = ddy(g_PomShadowOffset);
     float3 pbrDirectLight;

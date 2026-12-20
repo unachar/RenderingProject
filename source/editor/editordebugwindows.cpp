@@ -350,11 +350,78 @@ void ImGuiManager::DrawAtmosphereWindow()
     ImGui::SeparatorText("高さフォグ");
     ImGui::Checkbox("高さフォグを有効化", &atmosphere.HeightFogEnabled);
     ImGui::BeginDisabled(!atmosphere.HeightFogEnabled);
+    if (ImGui::Button("クリア山岳"))
+    {
+        atmosphere.HeightFogWeatherDriven = false;
+        atmosphere.HeightFogBaseHeight = 0.0f;
+        atmosphere.HeightFogVisibility = 8000.0f;
+        atmosphere.HeightFogScaleHeight = 280.0f;
+        atmosphere.HeightFogAnisotropy = 0.78f;
+        atmosphere.HeightFogAlbedo = {0.88f, 0.93f, 0.99f};
+        atmosphere.HeightFogSkyLight = 0.85f;
+        atmosphere.HeightFogShaftDistance = 800.0f;
+        atmosphere.HeightFogMaxDistance = 30000.0f;
+        atmosphere.HeightFogMultipleScattering = 0.65f;
+        atmosphere.HeightFogNoiseAmount = 0.30f;
+        atmosphere.HeightFogNoiseScale = 220.0f;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("朝霧・谷霧"))
+    {
+        atmosphere.HeightFogWeatherDriven = false;
+        atmosphere.HeightFogBaseHeight = 0.0f;
+        atmosphere.HeightFogVisibility = 2800.0f;
+        atmosphere.HeightFogScaleHeight = 160.0f;
+        atmosphere.HeightFogAnisotropy = 0.82f;
+        atmosphere.HeightFogAlbedo = {0.92f, 0.95f, 0.99f};
+        atmosphere.HeightFogSkyLight = 0.85f;
+        atmosphere.HeightFogShaftDistance = 900.0f;
+        atmosphere.HeightFogMaxDistance = 28000.0f;
+        atmosphere.HeightFogMultipleScattering = 0.70f;
+        atmosphere.HeightFogNoiseAmount = 0.50f;
+        atmosphere.HeightFogNoiseScale = 180.0f;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("濃霧・光芒"))
+    {
+        atmosphere.HeightFogWeatherDriven = false;
+        atmosphere.HeightFogBaseHeight = 0.0f;
+        atmosphere.HeightFogVisibility = 1200.0f;
+        atmosphere.HeightFogScaleHeight = 200.0f;
+        atmosphere.HeightFogAnisotropy = 0.85f;
+        atmosphere.HeightFogAlbedo = {0.90f, 0.94f, 0.98f};
+        atmosphere.HeightFogSkyLight = 0.75f;
+        atmosphere.HeightFogShaftDistance = 1100.0f;
+        atmosphere.HeightFogMaxDistance = 24000.0f;
+        atmosphere.HeightFogMultipleScattering = 0.60f;
+        atmosphere.HeightFogNoiseAmount = 0.45f;
+        atmosphere.HeightFogNoiseScale = 150.0f;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("夕暮れもや"))
+    {
+        atmosphere.HeightFogWeatherDriven = false;
+        atmosphere.HeightFogBaseHeight = 0.0f;
+        atmosphere.HeightFogVisibility = 6000.0f;
+        atmosphere.HeightFogScaleHeight = 350.0f;
+        atmosphere.HeightFogAnisotropy = 0.80f;
+        atmosphere.HeightFogAlbedo = {0.97f, 0.91f, 0.85f};
+        atmosphere.HeightFogSkyLight = 0.85f;
+        atmosphere.HeightFogShaftDistance = 1000.0f;
+        atmosphere.HeightFogMaxDistance = 35000.0f;
+        atmosphere.HeightFogMultipleScattering = 0.65f;
+        atmosphere.HeightFogNoiseAmount = 0.25f;
+        atmosphere.HeightFogNoiseScale = 260.0f;
+    }
     ImGui::BeginDisabled(atmosphere.HeightFogWeatherDriven);
     ImGui::SliderFloat("視程", &atmosphere.HeightFogVisibility, 20.0f, 50000.0f, "%.0f m",
                        ImGuiSliderFlags_Logarithmic);
     ImGui::EndDisabled();
-    ImGui::SliderFloat("基準高度", &atmosphere.HeightFogBaseHeight, -500.0f, 2000.0f, "%.1f m");
+    ImGui::SliderFloat("基準高度 (霧の底面)", &atmosphere.HeightFogBaseHeight, -500.0f, 2000.0f, "%.1f m");
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("霧が最も濃くなる底面の高さです。カメラ高度より高くすると画面全体が濃い霧に覆われます。");
+    }
     ImGui::SliderFloat("スケールハイト", &atmosphere.HeightFogScaleHeight, 1.0f, 2000.0f, "%.1f m",
                        ImGuiSliderFlags_Logarithmic);
     ImGui::SliderFloat("前方散乱 g", &atmosphere.HeightFogAnisotropy, -0.9f, 0.95f, "%.2f");

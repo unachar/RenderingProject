@@ -71,9 +71,13 @@ float2 ShadowReceiverDepthGradient(float3 receiverWorldDx, float3 receiverWorldD
     return clamp(gradient, float2(-4.0f, -4.0f), float2(4.0f, 4.0f));
 }
 
-float DirectionalShadowComparisonBias(float4 shadowParams, float nDotL)
+float DirectionalShadowComparisonBias(float4 shadowParams, float nDotL, float2 depthGradient)
 {
-    return max(shadowParams.z, 0.0f) + max(shadowParams.w, 0.0f) * (1.0f - saturate(nDotL));
+    // Each bilinear PCF tap shares one comparison depth across four texels.
+    // Cover the sub-texel slope left after correcting the tap center.
+    float texelSlope = shadowParams.y * min(abs(depthGradient.x) + abs(depthGradient.y), 4.0f);
+    float slopeBias = max(shadowParams.w, 0.0f) * (1.0f - saturate(nDotL));
+    return max(shadowParams.z, 0.0f) + max(slopeBias, 0.9f * texelSlope);
 }
 
 Texture2DArray<float4> ShadowTransmissionTexture : register(t35);
@@ -180,10 +184,9 @@ bool SampleVirtualShadowLevel(int level, float3 worldPos, float3 worldPosDx, flo
     float4 params = VirtualShadowParams[level];
 
     float nDotL = saturate(dot(normal, lightDir));
-    float baseBias = DirectionalShadowComparisonBias(params, nDotL);
-    float currentDepth = lightNdc.z - baseBias;
     float2 receiverDepthGradient =
         ShadowReceiverDepthGradient(worldPosDx, worldPosDy, VirtualShadowViewProjections[level]);
+    float currentDepth = lightNdc.z - DirectionalShadowComparisonBias(params, nDotL, receiverDepthGradient);
 
     const float2 poisson[9] = {float2(0.0f, 0.0f),       float2(0.286f, 0.088f),   float2(-0.218f, 0.273f),
                                float2(-0.153f, -0.394f), float2(0.424f, -0.309f),  float2(0.523f, 0.334f),
@@ -322,10 +325,10 @@ float3 SampleRasterSurfaceShadow(int lightIndex, float3 worldPos, float3 worldPo
             }
 
             float4 params = VirtualShadowParams[level];
-            float baseBias = DirectionalShadowComparisonBias(params, dot(normal, lightDir));
-            float currentDepth = lightNdc.z - baseBias;
             float2 receiverDepthGradient =
                 ShadowReceiverDepthGradient(worldPosDx, worldPosDy, VirtualShadowViewProjections[level]);
+            float currentDepth = lightNdc.z -
+                DirectionalShadowComparisonBias(params, dot(normal, lightDir), receiverDepthGradient);
             float3 levelVisibility =
                 SampleConventionalShadowPcf9(shadowUv, params.x, params.y * ShadowWorldFilterScaleCommon(level),
                                              currentDepth, receiverDepthGradient, filterRadius);

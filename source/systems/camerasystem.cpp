@@ -12,6 +12,7 @@
 #include "projectmanager.h"
 #include "proceduralscene.h"
 #include "dlssupscaler.h"
+#include "rendering/field/planetcamera.h"
 
 static float Halton(int index, int base)
 {
@@ -65,7 +66,119 @@ void CameraSystem::Update()
             }
         }
 
-        if (isActive && cam.AllowUserControl && !cam.Animation.IsActive && ViewportInputGate::CameraLookActive())
+        const bool usePlanetCamera =
+            isActive && i == Camera::GetEditorCameraEntity() && !cam.IsOrthographic &&
+            !cam.Animation.IsActive && cam.AllowUserControl && ProjectManager::UsesEditorCamera() &&
+            !cam.IsGameCamera && ProceduralScene::WantsGpuGlobe() &&
+            UnifiedField::PlanetGlobe::IsPlanetCameraModeEnabled() && !ProjectManager::IsPlaying();
+
+        static bool previousUsedPlanetCamera = false;
+        if (isActive && i == Camera::GetEditorCameraEntity() && previousUsedPlanetCamera && !usePlanetCamera)
+        {
+            auto& pcam = UnifiedField::PlanetCamera::Get();
+            if (pcam.Initialized)
+            {
+                pcam.SyncToStandardCamera(transform.Position, transform.Rotation, cam.Target, cam.Up);
+                transform.IsDirty = true;
+                pcam.Initialized = false;
+                pcam.CutThisFrame = true;
+                Camera::NotifyCut();
+            }
+        }
+        if (isActive && i == Camera::GetEditorCameraEntity())
+        {
+            previousUsedPlanetCamera = usePlanetCamera;
+        }
+
+        if (usePlanetCamera)
+        {
+            auto& pcam = UnifiedField::PlanetCamera::Get();
+            if (!pcam.Initialized)
+            {
+                pcam.SyncFromFloatCamera(transform.Position, cam.Target);
+            }
+
+            if (ViewportInputGate::CameraLookActive())
+            {
+                const POINT mouseDelta = Input::GetMouseDelta();
+                constexpr double lookSensitivity = 0.004;
+                if (mouseDelta.x != 0 || mouseDelta.y != 0)
+                {
+                    pcam.Turn(double(mouseDelta.x) * lookSensitivity);
+                    pcam.Tilt(-double(mouseDelta.y) * lookSensitivity);
+                    cam.LockOnTarget = g_kINVALID_ENTITY;
+                }
+
+                double moveRight = 0.0;
+                double moveUp = 0.0;
+                double moveForward = 0.0;
+                if (Input::IsKeyHeld('A'))
+                {
+                    moveRight -= 1.0;
+                }
+                if (Input::IsKeyHeld('D'))
+                {
+                    moveRight += 1.0;
+                }
+                if (Input::IsKeyHeld('Q'))
+                {
+                    moveUp -= 1.0;
+                }
+                if (Input::IsKeyHeld('E'))
+                {
+                    moveUp += 1.0;
+                }
+                if (Input::IsKeyHeld('S'))
+                {
+                    moveForward -= 1.0;
+                }
+                if (Input::IsKeyHeld('W'))
+                {
+                    moveForward += 1.0;
+                }
+
+                UnifiedField::PlanetCamera::Vec3d basisRight{};
+                UnifiedField::PlanetCamera::Vec3d basisCamUp{};
+                UnifiedField::PlanetCamera::Vec3d basisAhead{};
+                pcam.GetBasis(basisRight, basisCamUp, basisAhead);
+
+                UnifiedField::PlanetCamera::Vec3d wish{
+                    basisRight.x * moveRight + pcam.Up.x * moveUp + basisAhead.x * moveForward,
+                    basisRight.y * moveRight + pcam.Up.y * moveUp + basisAhead.y * moveForward,
+                    basisRight.z * moveRight + pcam.Up.z * moveUp + basisAhead.z * moveForward};
+                const double wishLen = UnifiedField::PlanetCamera::Length(wish);
+                if (wishLen > 1e-6)
+                {
+                    const double dt = (std::min)(double(World::GetDeltaTime()), 0.1);
+                    double speedMetresPerSec = pcam.ComputeFlightSpeedMetresPerSec(ViewportInputGate::g_EditorCameraSpeedScale);
+                    if (Input::IsKeyHeld(VK_SHIFT))
+                    {
+                        speedMetresPerSec *= 5.0;
+                    }
+                    const double stepMetres = speedMetresPerSec * dt;
+                    pcam.MoveByDeltaMetres(UnifiedField::PlanetCamera::Scale(wish, stepMetres / wishLen), true);
+                }
+            }
+
+            pcam.Settle();
+            pcam.CommitFrameEye();
+
+            UnifiedField::PlanetCamera::Vec3d basisRight{};
+            UnifiedField::PlanetCamera::Vec3d basisCamUp{};
+            UnifiedField::PlanetCamera::Vec3d basisAhead{};
+            pcam.GetBasis(basisRight, basisCamUp, basisAhead);
+
+            transform.Position = {static_cast<float>(pcam.Eye.x), static_cast<float>(pcam.Eye.y),
+                                  static_cast<float>(pcam.Eye.z)};
+            cam.Target = {transform.Position.x + static_cast<float>(basisAhead.x),
+                          transform.Position.y + static_cast<float>(basisAhead.y),
+                          transform.Position.z + static_cast<float>(basisAhead.z)};
+            cam.Up = {static_cast<float>(basisCamUp.x), static_cast<float>(basisCamUp.y),
+                      static_cast<float>(basisCamUp.z)};
+            cam.LockOnTarget = g_kINVALID_ENTITY;
+            transform.IsDirty = true;
+        }
+        else if (isActive && cam.AllowUserControl && !cam.Animation.IsActive && ViewportInputGate::CameraLookActive())
         {
             const POINT mouseDelta = Input::GetMouseDelta();
             const float sensitivity = 0.004f;
@@ -81,8 +194,8 @@ void CameraSystem::Update()
             XMStoreFloat3(&cam.Target, target);
         }
 
-        if (isActive && ProjectManager::UsesEditorCamera() && !cam.IsGameCamera && cam.AllowUserControl &&
-            ViewportInputGate::CameraLookActive())
+        if (!usePlanetCamera && isActive && ProjectManager::UsesEditorCamera() && !cam.IsGameCamera &&
+            cam.AllowUserControl && ViewportInputGate::CameraLookActive())
         {
             XMFLOAT3 input = {};
             if (Input::IsKeyHeld('A'))
@@ -161,11 +274,34 @@ void CameraSystem::Update()
         XMVECTOR at = XMLoadFloat3(&cam.Target);
         XMVECTOR up = XMLoadFloat3(&cam.Up);
         XMMATRIX view = XMMatrixLookAtLH(eye, at, up);
+        if (usePlanetCamera)
+        {
+            const auto& pcam = UnifiedField::PlanetCamera::Get();
+            UnifiedField::PlanetCamera::Vec3d basisRight{};
+            UnifiedField::PlanetCamera::Vec3d basisCamUp{};
+            UnifiedField::PlanetCamera::Vec3d basisAhead{};
+            pcam.GetBasis(basisRight, basisCamUp, basisAhead);
+            const XMVECTOR lookDir = XMVectorSet(
+                static_cast<float>(basisAhead.x), static_cast<float>(basisAhead.y), static_cast<float>(basisAhead.z), 0.0f);
+            const XMVECTOR lookUp = XMVectorSet(
+                static_cast<float>(basisCamUp.x), static_cast<float>(basisCamUp.y), static_cast<float>(basisCamUp.z), 0.0f);
+            view = XMMatrixLookToLH(eye, lookDir, lookUp);
+        }
 
         // Keep the editor's saved lens untouched. All deferred passes use
         // this same reverse-Z projection when inspecting small surface detail.
-        const float nearPlane = isActive && i == Camera::GetEditorCameraEntity() && !cam.IsOrthographic
-            ? cam.NearClip * ProceduralScene::GlobeNavigationScale(transform.Position) : cam.NearClip;
+        float nearPlane = cam.NearClip;
+        if (usePlanetCamera)
+        {
+            double surfaceRadiusMetres = UnifiedField::PlanetPreviewGeometry::EarthSurfaceWindow.radius;
+            const double clearance = UnifiedField::PlanetCamera::Get().ComputeGroundClearanceMetres(surfaceRadiusMetres);
+            const double nearMetres = std::clamp(std::abs(clearance) * 0.08, 0.08, 5000.0);
+            nearPlane = static_cast<float>(nearMetres / UnifiedField::PlanetPreviewGeometry::MetresPerSceneUnit);
+        }
+        else if (isActive && i == Camera::GetEditorCameraEntity() && !cam.IsOrthographic)
+        {
+            nearPlane = cam.NearClip * ProceduralScene::GlobeNavigationScale(transform.Position);
+        }
         XMMATRIX proj = cam.IsOrthographic
                             ? SceneDepth::ReverseZOrthographicLH(cam.OrthographicHeight, aspectRatio, cam.NearClip, cam.FarClip)
                             : SceneDepth::InfiniteReverseZPerspectiveLH(cam.Fov, aspectRatio, nearPlane);

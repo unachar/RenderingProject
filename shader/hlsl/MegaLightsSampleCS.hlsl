@@ -478,7 +478,16 @@ bool MLScreenTraceOccluded(uint2 pixel, float3 worldPos, float3 normal, float3 t
         const MegaLightData light = Lights[lightSample.x & ML_SAMPLE_INDEX];
         const float3 target = MLLightSamplePoint(light, worldPos, MLUnpackUv(lightSample.z));
         float hitDistance;
-        float3 shadowPosition = worldPos + MLViewDirection(worldPos) * max(-packedNormal.a, 0.0f);
+        float3 shadowOffset = float3(0.0f, 0.0f, 0.0f);
+        if (packedNormal.a < 0.0f)
+        {
+            shadowOffset = MLViewDirection(worldPos) * (-packedNormal.a);
+        }
+        else if (packedNormal.a > 1.0f)
+        {
+            shadowOffset = N * (packedNormal.a - 1.0f);
+        }
+        float3 shadowPosition = worldPos + shadowOffset;
         const bool sharedEndpoint = (MLStochastic.x & ML_FLAG_NEURAL_SAMPLING) != 0u && MLUsesFixedShadowEndpoint(light);
         const uint shadowStream = sharedEndpoint ? lightSample.x & ML_SAMPLE_INDEX : k;
         if (MLScreenTraceOccluded(pixel, shadowPosition, N, target,
@@ -519,7 +528,16 @@ bool MLScreenTraceOccluded(uint2 pixel, float3 worldPos, float3 normal, float3 t
     const MegaLightData light = Lights[lightSample.x & ML_SAMPLE_INDEX];
     const float3 target = MLLightSamplePoint(light, worldPos, MLUnpackUv(lightSample.z));
     float hitDistance;
-    float3 shadowPosition = worldPos + MLViewDirection(worldPos) * max(-packedNormal.a, 0.0f);
+    float3 shadowOffset = float3(0.0f, 0.0f, 0.0f);
+    if (packedNormal.a < 0.0f)
+    {
+        shadowOffset = MLViewDirection(worldPos) * (-packedNormal.a);
+    }
+    else if (packedNormal.a > 1.0f)
+    {
+        shadowOffset = N * (packedNormal.a - 1.0f);
+    }
+    float3 shadowPosition = worldPos + shadowOffset;
     if (MLTraceSegment(shadowPosition, N, target, hitDistance))
     {
         lightSample.x |= ML_SAMPLE_VISIBLE;

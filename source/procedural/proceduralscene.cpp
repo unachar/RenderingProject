@@ -22,6 +22,8 @@
 #include "rendering/field/planetpatchlive.h"
 #include "rendering/field/planetpatchpublish.h"
 #include "rendering/field/planetpreviewgeometry.h"
+#include "rendering/field/planetglobesettings.h"
+#include "rendering/field/planetcamera.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -71,6 +73,7 @@ namespace
         uint64_t BuildRevision = 0;
         bool Plane = false;
         AssetHandle Material = 0;
+        uint64_t MaterialSignature = 0;
         bool HeightSourceLoaded = false;
         shared_ptr<const TerrainHeightGraph> HeightGraph;
         map<ChunkCoordinate, TerrainChunk> Chunks;
@@ -81,6 +84,94 @@ namespace
         shared_ptr<StaticMeshData> OriginalNaniteMesh;
         weak_ptr<StaticMeshData> ChunkNaniteMesh; // 差し替えたメッシュ（その後に作り直されていないかの判定用）
     };
+
+    void HashChunkMaterialBytes(uint64_t& hash, const void* data, size_t byteCount)
+    {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < byteCount; ++i)
+        {
+            hash ^= bytes[i];
+            hash *= 1099511628211ULL;
+        }
+    }
+
+    template <typename T>
+    void HashChunkMaterialValue(uint64_t& hash, const T& value)
+    {
+        HashChunkMaterialBytes(hash, &value, sizeof(T));
+    }
+
+    void HashChunkMaterialString(uint64_t& hash, const string& text)
+    {
+        const size_t length = text.size();
+        HashChunkMaterialValue(hash, length);
+        if (length > 0)
+        {
+            HashChunkMaterialBytes(hash, text.data(), length);
+        }
+    }
+
+    // 毎フレーム全チャンクへ巨大な MaterialComponent を丸ごとコピーするコストを避けるため、
+    // チャンク描画に影響するマテリアル内容の署名だけを軽量に算出して差分更新する。
+    uint64_t ComputeChunkMaterialSignature(const MaterialComponent& material)
+    {
+        uint64_t hash = 14695981039346656037ULL;
+        const size_t slotCount = material.MaterialSlots.size();
+        HashChunkMaterialValue(hash, slotCount);
+        for (AssetHandle slot : material.MaterialSlots)
+        {
+            HashChunkMaterialValue(hash, slot);
+        }
+        HashChunkMaterialValue(hash, material.MaterialSceneIdentity);
+        HashChunkMaterialValue(hash, material.RuntimeHandle);
+        HashChunkMaterialValue(hash, material.LiveSurfaceOverride);
+        HashChunkMaterialValue(hash, material.BaseColor);
+        HashChunkMaterialValue(hash, material.NormalScale);
+        HashChunkMaterialValue(hash, material.AOStrength);
+        HashChunkMaterialValue(hash, material.EmissiveColor);
+        HashChunkMaterialValue(hash, material.EmissiveIntensity);
+        HashChunkMaterialValue(hash, material.MetallicRoughnessID);
+        HashChunkMaterialValue(hash, material.AOTextureID);
+        HashChunkMaterialValue(hash, material.EmissiveTextureID);
+        HashChunkMaterialValue(hash, material.HeightTextureID);
+        HashChunkMaterialValue(hash, material.GraphProgramID);
+        HashChunkMaterialBytes(hash, material.Noise.data(), sizeof(material.Noise));
+        HashChunkMaterialValue(hash, material.ParallaxDepth);
+        HashChunkMaterialValue(hash, material.ParallaxSteps);
+        HashChunkMaterialValue(hash, material.AssetSurface);
+        HashChunkMaterialValue(hash, material.ShadingModel);
+        HashChunkMaterialValue(hash, material.ShadingStrength);
+        HashChunkMaterialValue(hash, material.AssetCull);
+        HashChunkMaterialValue(hash, material.AssetDepthWrite);
+        HashChunkMaterialValue(hash, material.AlphaCutoff);
+        HashChunkMaterialValue(hash, material.TextureID);
+        HashChunkMaterialString(hash, material.TexturePath);
+        HashChunkMaterialValue(hash, material.NormalMapID);
+        HashChunkMaterialString(hash, material.NormalMapPath);
+        HashChunkMaterialValue(hash, material.Metallic);
+        HashChunkMaterialValue(hash, material.Roughness);
+        HashChunkMaterialValue(hash, material.Fresnel);
+        HashChunkMaterialValue(hash, material.NormalBlend);
+        HashChunkMaterialValue(hash, material.NormalBias);
+        HashChunkMaterialValue(hash, material.BaseSaturation);
+        HashChunkMaterialValue(hash, material.BaseBrightness);
+        HashChunkMaterialValue(hash, material.ShaderClassMode);
+        HashChunkMaterialValue(hash, material.ShaderClass);
+        HashChunkMaterialValue(hash, material.Alpha);
+        HashChunkMaterialValue(hash, material.ShadowMode);
+        HashChunkMaterialValue(hash, material.ShadowCutoff);
+        HashChunkMaterialValue(hash, material.IOR);
+        HashChunkMaterialValue(hash, material.Transmission);
+        HashChunkMaterialValue(hash, material.TransmissionRoughness);
+        HashChunkMaterialValue(hash, material.RefractionStrength);
+        HashChunkMaterialValue(hash, material.Thickness);
+        HashChunkMaterialValue(hash, material.AbsorptionCoefficient);
+        HashChunkMaterialValue(hash, material.IsTransparent);
+        HashChunkMaterialValue(hash, material.DoubleSided);
+        HashChunkMaterialValue(hash, material.ReceivingPostProcess);
+        HashChunkMaterialValue(hash, material.UseTexture);
+        return hash;
+    }
 
     // 本体の NaniteMesh を、チャンク用に差し替える前のものへ戻す
     void RestoreOwnerNaniteMesh(EntityID owner, TerrainStream& stream)
@@ -1367,6 +1458,7 @@ void ProceduralScene::SetPlanetPreviewMode(PlanetPreviewMode mode)
 {
     if (mode == PlanetPreviewMode::Off || ProjectManager::IsPlaying())
     {
+        UnifiedField::PlanetCamera::Reset();
         StopLivePlanet();
         return;
     }
@@ -1382,6 +1474,10 @@ void ProceduralScene::SetPlanetPreviewMode(PlanetPreviewMode mode)
         g_LivePlanet.GpuUnavailable = false;
         g_LivePlanet.Status = "全球の描画を準備中…";
     }
+    else
+    {
+        UnifiedField::PlanetCamera::Reset();
+    }
 }
 
 bool ProceduralScene::WantsGpuGlobe()
@@ -1392,14 +1488,34 @@ bool ProceduralScene::WantsGpuGlobe()
 
 float ProceduralScene::GlobeNavigationScale(XMFLOAT3 position)
 {
-    if (!WantsGpuGlobe() || ProjectManager::IsPlaying()) return 1.0f;
+    if (!WantsGpuGlobe() || ProjectManager::IsPlaying())
+    {
+        return 1.0f;
+    }
+
     constexpr auto earth = PlanetPreviewGeo::EarthSurfaceWindow;
-    const double x = position.x, y = position.y - PlanetPreviewGeo::CentreScene().y, z = position.z;
-    const double altitude = std::hypot(x,y,z) * PlanetPreviewGeo::MetresPerSceneUnit - earth.radius;
-    if (std::abs(altitude) > 13000.0) return 1.0f;
-    const double clearance = altitude - PlanetRelief::EarthLike({x,y,z},earth.seed);
-    return float(std::clamp(std::abs(clearance), 1.0, PlanetPreviewGeo::MetresPerSceneUnit) /
-                 PlanetPreviewGeo::MetresPerSceneUnit);
+    const double x = double(position.x);
+    const double y = double(position.y) - PlanetPreviewGeo::CentreScene().y;
+    const double z = double(position.z);
+    const double altitudeMetres = std::hypot(x, y, z) * PlanetPreviewGeo::MetresPerSceneUnit - earth.radius;
+
+    // Smoothly accelerate flight speed in high atmosphere and space orbit.
+    if (altitudeMetres > 14000.0)
+    {
+        const double orbitalFactor = 1.0 + (altitudeMetres - 14000.0) / 1800000.0;
+        return static_cast<float>(std::clamp(orbitalFactor, 1.0, 12.0));
+    }
+
+    const auto& settings = UnifiedField::PlanetGlobe::GetSettings();
+    const auto detailed = PlanetRelief::EvaluateDetailed(
+        {x, y, z}, earth.seed, double(settings.RiverStrength),
+        double(settings.CliffStrataStrength), double(settings.SeaLevelOffsetMetres));
+    const double groundMetres = detailed.HasWater
+        ? (std::max)(detailed.TerrainHeightMetres, detailed.WaterHeightMetres)
+        : detailed.TerrainHeightMetres;
+    const double clearanceMetres = altitudeMetres - groundMetres;
+    const double clampedClearance = std::clamp(std::abs(clearanceMetres), 1.0, PlanetPreviewGeo::MetresPerSceneUnit);
+    return static_cast<float>(clampedClearance / PlanetPreviewGeo::MetresPerSceneUnit);
 }
 
 void ProceduralScene::ReportGpuGlobe(bool available, bool recorded, const char* statistics)
@@ -1565,7 +1681,9 @@ void ProceduralScene::UpdateTerrainChunks()
             ? ComponentManager::GetComponentUnchecked<MeshComponent>(owner).GeometryHash
             : ComponentManager::GetComponentUnchecked<ProceduralTerrainComponent>(owner).StreamRevision;
         const auto materialHandle = MaterialManager::SlotHandle(material, 0);
+        const uint64_t materialSignature = ComputeChunkMaterialSignature(material);
         const bool materialChanged = state.Material != materialHandle;
+        const bool materialContentChanged = materialChanged || state.MaterialSignature != materialSignature;
         const bool reset = state.BuildRevision == 0 || state.Plane != target.Plane || state.Revision != revision ||
                            (!target.Plane && materialChanged);
         if (reset)
@@ -1574,6 +1692,7 @@ void ProceduralScene::UpdateTerrainChunks()
             state.Revision = revision;
             state.Plane = target.Plane;
             state.Material = materialHandle;
+            state.MaterialSignature = materialSignature;
             state.HeightSourceLoaded = false;
             state.HeightGraph.reset();
         }
@@ -1591,7 +1710,10 @@ void ProceduralScene::UpdateTerrainChunks()
             }
             else
             {
-                ComponentManager::GetComponentUnchecked<MaterialComponent>(chunk->second.Entity) = material;
+                if (materialContentChanged)
+                {
+                    ComponentManager::GetComponentUnchecked<MaterialComponent>(chunk->second.Entity) = material;
+                }
                 if (target.Plane)
                 {
                     auto& chunkMesh = ComponentManager::GetComponentUnchecked<MeshComponent>(chunk->second.Entity);
@@ -1601,7 +1723,7 @@ void ProceduralScene::UpdateTerrainChunks()
                         chunkMesh.NaniteMesh = ownerMesh.NaniteMesh;
                         meshUpdated = true;
                     }
-                    if (meshUpdated || materialChanged)
+                    if (meshUpdated || materialContentChanged)
                     {
                         GpuSceneChanges::Notify(chunk->second.Entity,
                                                 GpuSceneDirtyFlags::Mesh | GpuSceneDirtyFlags::Bounds |
@@ -1620,9 +1742,9 @@ void ProceduralScene::UpdateTerrainChunks()
                 UnloadChunk(entry.second);
                 return true;
             }
-            ComponentManager::GetComponentUnchecked<MaterialComponent>(entry.second.Entity) = material;
-            if (materialChanged)
+            if (materialContentChanged)
             {
+                ComponentManager::GetComponentUnchecked<MaterialComponent>(entry.second.Entity) = material;
                 GpuSceneChanges::Notify(entry.second.Entity,
                                         GpuSceneDirtyFlags::Material | GpuSceneDirtyFlags::Bounds);
             }
@@ -1631,6 +1753,10 @@ void ProceduralScene::UpdateTerrainChunks()
         if (target.Plane && materialChanged)
         {
             state.Material = materialHandle;
+        }
+        if (materialContentChanged)
+        {
+            state.MaterialSignature = materialSignature;
         }
         resident += state.Chunks.size() + state.FarChunks.size();
         ++stream;

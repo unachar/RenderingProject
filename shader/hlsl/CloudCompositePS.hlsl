@@ -12,36 +12,54 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
     float3 sun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
     float height = CloudHeightBounds().x - eye.y;
     [branch] if (CloudQuality.z != 0 || sunIndex < 0 || AtmosphereParams0.x < 0.5 ||
-                 strength <= 0 || opacity < 0.001 || height <= 0 || ray.y <= 0 || sun.y <= 0 ||
+                 strength <= 0 || opacity < 0.001 || height <= 0 || sun.y <= 0 ||
                  CloudTemporal.w <= 0 || CloudTrace.z < 0.5 || CloudQuality.w == 0)
         return 0;
 
-    float extent = min(cloudDistance, height / max(ray.y, 0.0001));
+    // Clip the finite ray only if it actually crosses the cloud base.
+    float extent = cloudDistance;
+    if (ray.y * extent > height)
+        extent = height / ray.y;
     // 密度が指数関数的に小さくなる高空にはステップを割かない。
     if (AtmosphereParams1.x > 0)
-        extent = min(extent, (max(-eye.y, 0) + 10 / AtmosphereParams1.x) / max(ray.y, 0.0001));
+    {
+        float ceiling = max(-eye.y, 0) + 10 / AtmosphereParams1.x;
+        if (ray.y * extent > ceiling)
+            extent = ceiling / ray.y;
+    }
     float start = HeightFogParams4.y;
     if (extent <= start)
         return 0;
-    const int count = max((int)CloudSunSampling.z, 1);
-    float stepLength = (extent - start) / count;
-    float jitter = frac(52.9829189 * frac(dot(floor(uv * CloudExtent.xy), float2(0.06711056, 0.00583715))));
-    float viewT = 1;
-    float illuminated = 0;
-    float sigma = max(AtmosphereParams1.y, 0);
+    // フル解像度の雲間ゴッドレイは時間固定の 4×4 Bayer 層化ジッター＋12〜20 ステップで評価し、
+    // 毎フレームの点滅（ちかちか）とステップ間の段差を防ぎつつ約 2〜3 倍軽量化する。
+    const int count = clamp((int)CloudSunSampling.z / 2, 12, 20);
+    float stepLength = (extent - start) / (float)count;
+    const float bayer4x4[16] = {
+        0.0625f, 0.5625f, 0.1875f, 0.6875f,
+        0.8125f, 0.3125f, 0.9375f, 0.4375f,
+        0.2500f, 0.7500f, 0.1250f, 0.6250f,
+        1.0000f, 0.5000f, 0.8750f, 0.3750f
+    };
+    int2 jitterCell = int2(floor(uv * CloudExtent.xy)) & 3;
+    float spatialJitter = clamp(bayer4x4[jitterCell.y * 4 + jitterCell.x] - 0.03125f, 0.03125f, 0.96875f);
+    float offset = lerp(0.5f, spatialJitter, CloudLighting.w);
+    float viewT = 1.0f;
+    float illuminated = 0.0f;
+    float sigma = max(AtmosphereParams1.y, 0.0f);
     CloudShaftPath path = PrepareCloudShaftPath(eye + ray * start, eye + ray * extent, sun, count);
     [loop] for (int i = 0; i < count; ++i)
     {
-        float offset = lerp(0.5, frac(jitter + i * 0.618034), CloudLighting.w);
-        if (viewT < 0.001)
+        if (viewT < 0.005f)
+        {
             break;
-        float3 samplePos = eye + ray * (start + (i + offset) * stepLength);
-        float visibility = CloudShaftTraceVisibility(path, samplePos, (i + offset) / count);
-        float density = AtmosphereDensityCommon(eye + ray * (start + (i + 0.5) * stepLength));
-        float mass = density * stepLength * max(AtmosphereParams1.w, 0);
+        }
+        float3 samplePos = eye + ray * (start + ((float)i + offset) * stepLength);
+        float visibility = CloudShaftTraceVisibility(path, samplePos, ((float)i + offset) / (float)count);
+        float density = AtmosphereDensityCommon(eye + ray * (start + ((float)i + 0.5f) * stepLength));
+        float mass = density * stepLength * max(AtmosphereParams1.w, 0.0f);
         float tau = sigma * mass;
         float segmentT = exp(-tau);
-        float integral = tau < 0.001 ? mass * (1 - 0.5 * tau) : (1 - segmentT) / max(sigma, 1e-8);
+        float integral = tau < 0.001f ? mass * (1.0f - 0.5f * tau) : (1.0f - segmentT) / max(sigma, 1e-8f);
         illuminated += viewT * integral * visibility;
         viewT *= segmentT;
     }

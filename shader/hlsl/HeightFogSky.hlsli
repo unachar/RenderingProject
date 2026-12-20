@@ -27,17 +27,26 @@ float3 HeightFogSkyRadiance(float3 direction, float3 towardSun, float viewHeight
     return sky;
 }
 
-// 等方位相で受ける空と地表からの平均放射輝度（HeightFogAmbientFromSky）。
-float3 HeightFogAmbientRadiance(float3 towardSun, float3 sunIrradiance)
+// 視線方位の地平線付近の物理空 LUT と上半球平均を結合した環境放射輝度。
+// 太陽方向は暖色の大気光、反太陽方向は澄んだ青色の空気遠近となり、地平線の空へ自然に溶け込む。
+float3 HeightFogAmbientRadiance(float3 viewDir, float3 towardSun, float3 sunIrradiance)
 {
     float viewHeight = kLutGroundRadius + max(AtmosphereCamera.y, 2.0f);
     float3 upper = float3(0.0f, 0.0f, 0.0f);
-    [unroll] for (int sampleIndex = 0; sampleIndex < kHeightFogSkySampleCount; ++sampleIndex)
+    // Camera altitude and sun direction are uniform. Split the five fixed
+    // directions over active lanes, including waves at the cloud silhouette.
+    const uint active = max(WaveActiveCountBits(true), 1u);
+    [loop] for (uint sampleIndex = WavePrefixCountBits(true); sampleIndex < kHeightFogSkySampleCount; sampleIndex += active)
     {
         upper += HeightFogSkyRadiance(kHeightFogSkyDirections[sampleIndex], towardSun, viewHeight);
     }
-    upper *= max(SkyParameters.z, 0.0f) * max(HeightFogParams2.w, 0.0f) / (float)kHeightFogSkySampleCount;
-    return HeightFogAmbientFromSky(upper, towardSun, sunIrradiance);
+    float skyScale = max(SkyParameters.z, 0.0f) * max(HeightFogParams2.w, 0.0f);
+    upper = WaveActiveSum(upper) * (skyScale / (float)kHeightFogSkySampleCount);
+
+    float3 horizonDir = normalize(float3(viewDir.x, max(viewDir.y, 0.05f), viewDir.z));
+    float3 directionalSky = HeightFogSkyRadiance(horizonDir, towardSun, viewHeight) * skyScale;
+    float3 blendedSky = lerp(upper, directionalSky, 0.55f);
+    return HeightFogAmbientFromSky(blendedSky, towardSun, sunIrradiance);
 }
 
 // レイ 1 本の間は一定とみなす照明。
@@ -71,7 +80,7 @@ HeightFogRayLighting HeightFogPrepareRayLighting(float3 cameraPos, float3 viewDi
     float3 moonIrradiance =
         VirtualMoonIrradiance() * CelestialAtmosphereTransmission(max(cameraPos.y, 0.0f), moonDirection);
     lighting.UnshadowedRadiance =
-        HeightFogAmbientRadiance(lighting.TowardSun, lighting.SunLit ? lighting.SunIrradiance : 0.0f) +
+        HeightFogAmbientRadiance(viewDir, lighting.TowardSun, lighting.SunLit ? lighting.SunIrradiance : 0.0f) +
         moonIrradiance * HeightFogPhase(dot(viewDir, moonDirection), HeightFogParams1.w);
     return lighting;
 }
@@ -80,35 +89,53 @@ HeightFogRayLighting HeightFogPrepareRayLighting(float3 cameraPos, float3 viewDi
 // 格子の外も同じ区間ごとに実際の太陽光路を評価する。
 float HeightFogCloudVisibility(float3 start, float3 ray, float lengthToEnd, float3 sun, float segmentT)
 {
-    if (CloudTrace.z < 0.5 || CloudTemporal.w <= 0)
-        return 1;
-    if (sun.y <= 0)
-        return 0;
-    const int count = CloudSunGridMatches(sun) ? max(8, (int)CloudSunSampling.z / 2) : 8;
+    if (CloudTrace.z < 0.5f || CloudTemporal.w <= 0.0f)
+    {
+        return 1.0f;
+    }
+    if (sun.y <= 0.0f)
+    {
+        return 0.0f;
+    }
+    const float cloudTop = CloudHeightBounds().y;
+    if (start.y >= cloudTop && ray.y >= 0.0f)
+    {
+        return 1.0f;
+    }
+    // Keep eight strata when the sun grid drops out near the horizon.
+    int count = 8;
+    if (CloudSunGridMatches(sun))
+    {
+        count = clamp((int)CloudSunSampling.z / 4, 8, 10);
+    }
     CloudShaftPath path = PrepareCloudShaftPath(start, start + ray * lengthToEnd, sun, count);
     float originHeight = start.y - HeightFogParams0.z;
-    float lit = 0;
-    float previous = 0;
-    float viewT = 1;
+    float lit = 0.0f;
+    float previous = 0.0f;
+    float viewT = 1.0f;
     [loop] for (int i = 0; i < count; ++i)
     {
-        float t = (float)(i + 1) / count;
+        float t = (float)(i + 1) / (float)count;
         float next = t * t;
         float distance = lengthToEnd * next;
         float nextT = exp(-HeightFogOpticalDepth(originHeight, originHeight + ray.y * distance, distance));
-        float weight = segmentT > 0.99999 ? next - previous : max(viewT - nextT, 0);
-        float center = 0.5 * (previous + next);
-        if (weight > 0)
+        float weight = segmentT > 0.99999f ? next - previous : max(viewT - nextT, 0.0f);
+        float center = 0.5f * (previous + next);
+        if (weight > 0.0f)
+        {
             lit += weight * CloudShaftTraceVisibility(path, start + ray * (center * lengthToEnd), center);
+        }
         previous = next;
         viewT = nextT;
     }
-    return saturate(lit / (segmentT > 0.99999 ? 1 : 1 - segmentT));
+    float denominator = segmentT > 0.99999f ? 1.0f : (1.0f - segmentT);
+    return saturate(lit / denominator);
 }
 
 // シーンの影を追わない区間でも、太陽方向の雲の厚さは区間全体で評価する。
+// sceneVisibility に地形による太陽遮蔽を渡すことで、山の裏の太陽が山の手前の霧を貫通して光るのを防ぐ。
 void HeightFogIntegrateAnalytic(HeightFogRayLighting lighting, float3 start, float3 viewDir, float segmentLength,
-                                inout float3 scattering, inout float transmittance)
+                                inout float3 scattering, inout float transmittance, float sceneVisibility = 1.0f)
 {
     if (segmentLength <= 0.001f || transmittance <= 0.002f)
     {
@@ -124,7 +151,8 @@ void HeightFogIntegrateAnalytic(HeightFogRayLighting lighting, float3 start, flo
         // 雲で遮られた直射光は、霧の高次散乱の近似で復活させない。
         sunResponse = HeightFogCloudVisibility(start, viewDir, segmentLength, lighting.TowardSun, segmentTransmittance) *
                       HeightFogSunResponse(lighting.SunPhases,
-                                           HeightFogLightOpticalDepth(representative, lighting.TowardSun), 1.0f);
+                                           HeightFogLightOpticalDepth(representative, lighting.TowardSun),
+                                           sceneVisibility);
     }
     float3 albedo = saturate(HeightFogParams1.rgb);
     scattering += transmittance * albedo * (lighting.SunIrradiance * sunResponse + lighting.UnshadowedRadiance) *

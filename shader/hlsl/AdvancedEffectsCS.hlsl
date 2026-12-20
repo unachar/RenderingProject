@@ -102,8 +102,8 @@ SamplerState PointClamp : register(s1);
 // 大気 LUT の空の表示（AtmosphereLut::WriteSrvs）。高さフォグの空の光に使う。無効なら null 記述子（a = 0）。
 Texture2D<float4> HeightFogSkyViewLut : register(t0, space12);
 
-// 高さフォグが受ける空と地表の光（HeightFogSky.hlsli の HeightFogAmbientRadiance と同じ近似）。
-float3 HeightFogFroxelAmbient(float3 sunIrradiance)
+// 高さフォグが受ける空と地表の光（HeightFogSky.hlsli の HeightFogAmbientRadiance と同じ方向性ブレンド）。
+float3 HeightFogFroxelAmbient(float3 rayDirection, float3 sunIrradiance)
 {
     float viewHeight = kLutGroundRadius + max(CameraPosition.y, 2.0f);
     float3 upper = 0;
@@ -115,8 +115,19 @@ float3 HeightFogFroxelAmbient(float3 sunIrradiance)
         upper += sky.rgb;
         valid = valid && sky.a > 0.5f;
     }
-    upper *= max(HeightFogSky.w, 0.0f) * max(HeightFogParams2.w, 0.0f) / (float)kHeightFogSkySampleCount;
-    if (!valid)
+    float skyScale = max(HeightFogSky.w, 0.0f) * max(HeightFogParams2.w, 0.0f);
+    upper *= skyScale / (float)kHeightFogSkySampleCount;
+    if (valid)
+    {
+        float3 horizonDir = normalize(float3(rayDirection.x, max(rayDirection.y, 0.05f), rayDirection.z));
+        float2 horizonUv = SkyViewLutUv(horizonDir, HeightFogSky.xyz, viewHeight);
+        float4 horizonSky = HeightFogSkyViewLut.SampleLevel(LinearClamp, horizonUv, 0);
+        if (horizonSky.a > 0.5f)
+        {
+            upper = lerp(upper, horizonSky.rgb * skyScale, 0.55f);
+        }
+    }
+    else
     {
         upper = FogAmbientColor.rgb * max(HeightFogParams2.w, 0.0f); // LUT が無いときの粗い代用
     }
@@ -662,7 +673,7 @@ bool2 FroxelSunShadowQueries(bool selectedSun, bool heightFogSun, bool gasLit, f
     if (heightFogExtinction > 0.0f)
     {
         heightFogScattering +=
-            heightFogExtinction * heightFogAlbedo * HeightFogFroxelAmbient(heightFogSunIrradiance);
+            heightFogExtinction * heightFogAlbedo * HeightFogFroxelAmbient(rayDirection, heightFogSunIrradiance);
     }
     scattering += heightFogScattering;
 

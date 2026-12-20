@@ -801,7 +801,7 @@ void ImGuiManager::DrawInspectorWindow()
             transform.Rotation = {rotationDeg[0] * kDegToRad, rotationDeg[1] * kDegToRad, rotationDeg[2] * kDegToRad};
             changed = true;
         }
-        changed |= DrawScaleAxisFloat3("スケール", transform.Scale, 0.01f, 0.001f, 100.0f, kOne);
+        changed |= DrawScaleAxisFloat3("スケール", transform.Scale, 0.01f, 0.001f, 1000000.0f, kOne);
         if (changed)
         {
             ApplySelectionTransform(before, transform);

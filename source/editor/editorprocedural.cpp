@@ -19,6 +19,9 @@
 #include "rendering/field/planetpatchpreview.h"
 #include "rendering/field/planetadaptivedemo.h"
 #include "rendering/field/fieldstudiobake.h"
+#include "rendering/field/planetglobesettings.h"
+#include "rendering/field/planetcamera.h"
+#include "daynightcycle.h"
 
 #include <algorithm>
 #include <array>
@@ -31,42 +34,227 @@
 
 namespace
 {
+    UnifiedField::Vec3 FindScenicPlanetDirection(int presetKind)
+    {
+        namespace Geo = UnifiedField::PlanetPreviewGeometry;
+        const auto& settings = UnifiedField::PlanetGlobe::GetSettings();
+        UnifiedField::Vec3 bestDir{0.0, 1.0, 0.0};
+        double bestScore = -1e9;
+
+        // Global Fibonacci sphere search so presets find authentic soaring mountain ranges,
+        // lush valley rivers, or equatorial coastal mountains.
+        constexpr int sampleCount = 720;
+        constexpr double goldenAngle = 2.3999632297286533;
+        for (int i = 0; i < sampleCount; ++i)
+        {
+            double polarAngle = 0.04 + 0.85 * std::sqrt(double(i) / double(sampleCount));
+            if (presetKind == 2)
+            {
+                // Equator belt search (latitude within +/- 15 degrees)
+                polarAngle = 1.57079632679 + (double(i % 61) / 60.0 - 0.5) * 0.52;
+            }
+            const double azimuth = double(i) * goldenAngle;
+            const double sinP = std::sin(polarAngle);
+            const UnifiedField::Vec3 dir{sinP * std::cos(azimuth), std::cos(polarAngle), sinP * std::sin(azimuth)};
+            const auto sample = PlanetRelief::EvaluateDetailed(
+                dir, Geo::EarthSurfaceWindow.seed, double(settings.RiverStrength),
+                double(settings.CliffStrataStrength), double(settings.SeaLevelOffsetMetres));
+
+            double score = -1e6;
+            if (presetKind == 0)
+            {
+                // Dramatic high mountain peaks with steep cliffs and alpine relief
+                score = sample.TerrainHeightMetres + sample.MountainMask * 3200.0 + sample.CliffMask * 1400.0;
+            }
+            else if (presetKind == 1)
+            {
+                // Scenic valley riverbank surrounded by forest & nearby mountains
+                const double bankWeight = 1.0 - std::abs(sample.RiverMask - 0.18) * 4.2;
+                if (sample.TerrainHeightMetres > settings.SeaLevelOffsetMetres + 15.0 &&
+                    sample.TerrainHeightMetres < 1400.0)
+                {
+                    score = sample.ForestSuitability * 2.4 + bankWeight * 2.2 + sample.MountainMask * 1.4 -
+                            sample.AridMask * 1.5;
+                }
+            }
+            else
+            {
+                // Equator mountain/coastline view
+                if (sample.TerrainHeightMetres > settings.SeaLevelOffsetMetres + 80.0)
+                {
+                    score = sample.TerrainHeightMetres * 0.6 + sample.MountainMask * 2500.0 +
+                            sample.CliffMask * 1200.0 + sample.ForestSuitability * 800.0;
+                }
+            }
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestDir = dir;
+            }
+        }
+        return bestDir;
+    }
+
     void DrawGlobeGroundView()
     {
         namespace Nav = EditorSceneNavigation;
         namespace Geo = UnifiedField::PlanetPreviewGeometry;
+        namespace Globe = UnifiedField::PlanetGlobe;
+        namespace PCam = UnifiedField::PlanetCamera;
+
         EntityID id;
-        if (!ProceduralScene::WantsGpuGlobe() || !Nav::GetEditorCamera(id)) return;
+        if (!ProceduralScene::WantsGpuGlobe() || !Nav::GetEditorCamera(id))
+        {
+            return;
+        }
+
         auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(id);
         auto& camera = ComponentManager::GetComponentUnchecked<CameraComponent>(id);
-        if (camera.IsOrthographic || camera.Animation.IsActive) return;
+        if (camera.IsOrthographic || camera.Animation.IsActive)
+        {
+            return;
+        }
+
         static Registry::EntityRef saved{};
-        static XMFLOAT3 position, rotation, target, up;
-        static EntityID lockOn;
-        static float pivot;
-        const bool canReturn = saved.Id == id && Registry::IsCurrent(saved);
-        if (ImGui::Button("地表へ（高さ 2 m）"))
+        static XMFLOAT3 savedPosition{};
+        static XMFLOAT3 savedRotation{};
+        static XMFLOAT3 savedTarget{};
+        static XMFLOAT3 savedUp{};
+        static EntityID savedLockOn = g_kINVALID_ENTITY;
+        static float savedPivot = 1.0f;
+        const bool canReturn = (saved.Id == id && Registry::IsCurrent(saved));
+
+        auto saveOriginalCamera = [&]()
         {
             if (!canReturn)
             {
                 saved = Registry::GetEntityRef(id);
-                position = transform.Position;
-                rotation = transform.Rotation;
-                target = camera.Target;
-                up = camera.Up;
-                lockOn = camera.LockOnTarget;
-                pivot = Nav::PivotDistance();
+                savedPosition = transform.Position;
+                savedRotation = transform.Rotation;
+                savedTarget = camera.Target;
+                savedUp = camera.Up;
+                savedLockOn = camera.LockOnTarget;
+                savedPivot = Nav::PivotDistance();
             }
-            // The +Y pole is an exact shared lattice sample. The short-wave
-            // Perlin bands vanish there, so the CPU datum is sufficient.
-            const double height = PlanetRelief::EarthLike({0,1,0},Geo::EarthSurfaceWindow.seed);
-            transform.Rotation = {0.52f,0.36f,0};
-            camera.Up = {0,1,0};
+        };
+
+        auto applyPlanetCameraToEntity = [&]()
+        {
+            auto& pcam = PCam::Get();
+            if (Globe::IsPlanetCameraModeEnabled())
+            {
+                PCam::Vec3d right{};
+                PCam::Vec3d camUp{};
+                PCam::Vec3d ahead{};
+                pcam.GetBasis(right, camUp, ahead);
+                transform.Position = {static_cast<float>(pcam.Eye.x), static_cast<float>(pcam.Eye.y),
+                                      static_cast<float>(pcam.Eye.z)};
+                camera.Target = {transform.Position.x + static_cast<float>(ahead.x),
+                                 transform.Position.y + static_cast<float>(ahead.y),
+                                 transform.Position.z + static_cast<float>(ahead.z)};
+                camera.Up = {static_cast<float>(camUp.x), static_cast<float>(camUp.y), static_cast<float>(camUp.z)};
+            }
+            else
+            {
+                pcam.SyncToStandardCamera(transform.Position, transform.Rotation, camera.Target, camera.Up);
+                PCam::Reset();
+            }
+            camera.LockOnTarget = g_kINVALID_ENTITY;
+            transform.IsDirty = true;
             Nav::Focus().Active = false;
-            Nav::PivotDistance() = float(4.0 / Geo::MetresPerSceneUnit);
-            Nav::Store(transform,camera,XMVectorSet(0,float((height+2)/Geo::MetresPerSceneUnit),0,1),
-                       Nav::ForwardOf(transform));
             Camera::NotifyCut();
+        };
+
+        auto jumpToPlanetPoint = [&](UnifiedField::Vec3 unitDir, double altitudeAboveSurfaceMetres,
+                                     double pitchRad)
+        {
+            saveOriginalCamera();
+            const auto& settings = Globe::GetSettings();
+            const auto sample = PlanetRelief::EvaluateDetailed(
+                unitDir, Geo::EarthSurfaceWindow.seed, double(settings.RiverStrength),
+                double(settings.CliffStrataStrength), double(settings.SeaLevelOffsetMetres));
+            double surfaceHeight = sample.TerrainHeightMetres;
+            if (sample.HasWater)
+            {
+                surfaceHeight = (std::max)(sample.TerrainHeightMetres, sample.WaterHeightMetres);
+            }
+            const double totalRadiusMetres = Geo::EarthSurfaceWindow.radius + surfaceHeight + altitudeAboveSurfaceMetres;
+            const double totalRadiusScene = totalRadiusMetres / Geo::MetresPerSceneUnit;
+            constexpr auto centre = Geo::CentreScene();
+
+            const PCam::Vec3d eyeScene{
+                centre.x + unitDir.x * totalRadiusScene,
+                centre.y + unitDir.y * totalRadiusScene,
+                centre.z + unitDir.z * totalRadiusScene};
+            PCam::Vec3d refAxis{0.0, 1.0, 0.0};
+            if (std::abs(unitDir.y) > 0.85)
+            {
+                refAxis = {0.0, 0.0, 1.0};
+            }
+            const PCam::Vec3d headingHint = PCam::Normalize(PCam::Cross(refAxis, {unitDir.x, unitDir.y, unitDir.z}),
+                                                            {0.0, 0.0, 1.0});
+            PCam::Get().SetHorizonView(eyeScene, headingHint, pitchRad);
+            applyPlanetCameraToEntity();
+        };
+
+        {
+            const bool isPlanetMode = Globe::IsPlanetCameraModeEnabled();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("カメラ操作:");
+            ImGui::SameLine();
+            if (ImGui::RadioButton("通常##PlanetCamModeStd", !isPlanetMode))
+            {
+                Nav::SetPlanetCameraMode(Globe::CameraNavigationMode::Standard);
+            }
+            ImGui::SetItemTooltip("通常のエディターカメラ操作（ワールド Y 軸固定）");
+            ImGui::SameLine();
+            if (ImGui::RadioButton("地球（水平追従）##PlanetCamModeEarth", isPlanetMode))
+            {
+                Nav::SetPlanetCameraMode(Globe::CameraNavigationMode::Planet);
+            }
+            ImGui::SetItemTooltip("地球向けの倍精度ホライゾンカメラ（赤道・極地で水平維持）");
+        }
+
+        if (ImGui::Button("軌道ビュー（宇宙）"))
+        {
+            saveOriginalCamera();
+            constexpr auto centre = Geo::CentreScene();
+            const double orbitRadiusScene = (Geo::EarthSurfaceWindow.radius + 11500000.0) / Geo::MetresPerSceneUnit;
+            const PCam::Vec3d eyeScene{
+                centre.x,
+                centre.y + orbitRadiusScene * 0.42,
+                centre.z - orbitRadiusScene * 0.91};
+            const PCam::Vec3d targetScene{
+                centre.x,
+                centre.y + Geo::EarthSurfaceWindow.radius * 0.35 / Geo::MetresPerSceneUnit,
+                centre.z};
+            PCam::Get().SetLook(eyeScene, targetScene);
+            applyPlanetCameraToEntity();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("山脈・絶景"))
+        {
+            const auto peakDir = FindScenicPlanetDirection(0);
+            jumpToPlanetPoint(peakDir, 420.0, -0.14);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("川と森・地表"))
+        {
+            const auto riverDir = FindScenicPlanetDirection(1);
+            jumpToPlanetPoint(riverDir, 12.0, -0.12);
+        }
+
+        if (ImGui::Button("赤道（山脈・海）"))
+        {
+            const auto eqDir = FindScenicPlanetDirection(2);
+            jumpToPlanetPoint(eqDir, 280.0, -0.14);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("地表へ（高さ 2 m）"))
+        {
+            const auto groundDir = FindScenicPlanetDirection(1);
+            jumpToPlanetPoint(groundDir, 2.5, -0.06);
         }
         if (canReturn)
         {
@@ -74,16 +262,105 @@ namespace
             if (ImGui::Button("元の視点に戻る"))
             {
                 Nav::Focus().Active = false;
-                transform.Position = position;
-                transform.Rotation = rotation;
+                transform.Position = savedPosition;
+                transform.Rotation = savedRotation;
                 transform.IsDirty = true;
-                camera.Target = target;
-                camera.Up = up;
-                camera.LockOnTarget = lockOn;
-                Nav::PivotDistance() = pivot;
+                camera.Target = savedTarget;
+                camera.Up = savedUp;
+                camera.LockOnTarget = savedLockOn;
+                Nav::PivotDistance() = savedPivot;
+                if (Globe::IsPlanetCameraModeEnabled())
+                {
+                    PCam::Get().SyncFromFloatCamera(savedPosition, savedTarget);
+                }
+                else
+                {
+                    PCam::Reset();
+                }
                 saved = {};
                 Camera::NotifyCut();
             }
+        }
+
+        if (ImGui::CollapsingHeader("地球規模プロシージャル & 大気設定", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            auto& settings = Globe::GetSettings();
+            ImGui::Checkbox("地球規模大気（Rayleigh/Mie/Ozone）", &settings.EnableAtmosphere);
+            ImGui::SameLine();
+            ImGui::Checkbox("軌道雲レイヤー", &settings.EnableOrbitalClouds);
+
+            ImGui::Checkbox("海・川（水面）", &settings.EnableWater);
+            ImGui::SameLine();
+            ImGui::Checkbox("岩・崖クラッグ", &settings.EnableRocks);
+            ImGui::SameLine();
+            ImGui::Checkbox("木・森林", &settings.EnableTrees);
+
+            ImGui::SliderFloat("大気散乱の強さ", &settings.AtmosphereIntensity, 0.0f, 2.5f, "%.2f");
+            ImGui::SliderFloat("大気の霞み（エアロゾル）", &settings.HazeDensity, 0.0f, 3.0f, "%.2f");
+            ImGui::SliderFloat("軌道雲の被覆率", &settings.OrbitalCloudCoverage, 0.0f, 1.0f, "%.2f");
+
+            ImGui::Separator();
+            ImGui::SliderFloat("川・渓谷の規模", &settings.RiverStrength, 0.0f, 1.5f, "%.2f");
+            ImGui::SliderFloat("崖・地層の強調", &settings.CliffStrataStrength, 0.0f, 1.5f, "%.2f");
+            ImGui::SliderFloat("海面オフセット (m)", &settings.SeaLevelOffsetMetres, -300.0f, 300.0f, "%.0f");
+            ImGui::SliderFloat("岩・崖の密度", &settings.RockDensity, 0.0f, 2.0f, "%.2f");
+            ImGui::SliderFloat("森・樹木の密度", &settings.ForestDensity, 0.0f, 2.0f, "%.2f");
+            ImGui::SliderFloat("LOD 分割しきい値 (px)", &settings.LodDetailPixels, 18.0f, 128.0f, "%.0f");
+            ImGui::Checkbox("LOD 固定（検査用）", &settings.FreezeLod);
+
+            ImGui::Separator();
+            bool sunModified = ImGui::Checkbox("手動太陽方向（大気・陰影）", &settings.UseManualSun);
+            if (settings.UseManualSun)
+            {
+                if (ImGui::SliderFloat("太陽高度 (度)", &settings.ManualSunElevationDeg, -10.0f, 85.0f, "%.1f"))
+                {
+                    sunModified = true;
+                }
+                if (ImGui::SliderFloat("太陽方位 (度)", &settings.ManualSunAzimuthDeg, -180.0f, 180.0f, "%.1f"))
+                {
+                    sunModified = true;
+                }
+                if (ImGui::SmallButton("夕焼け"))
+                {
+                    settings.ManualSunElevationDeg = 3.5f;
+                    settings.HazeDensity = 1.65f;
+                    sunModified = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("日中"))
+                {
+                    settings.ManualSunElevationDeg = 32.0f;
+                    settings.HazeDensity = 1.0f;
+                    sunModified = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("薄明（トワイライト）"))
+                {
+                    settings.ManualSunElevationDeg = -1.5f;
+                    settings.HazeDensity = 1.4f;
+                    sunModified = true;
+                }
+
+                if (sunModified)
+                {
+                    float sx = 0.0f;
+                    float sy = 1.0f;
+                    float sz = 0.0f;
+                    Globe::ResolveManualSunDirection(settings, sx, sy, sz);
+                    for (EntityID sunId : World::GetView<SunComponent, TransformComponent, LightComponent>())
+                    {
+                        const auto& sunComp = ComponentManager::GetComponentUnchecked<SunComponent>(sunId);
+                        auto& sunTransform = ComponentManager::GetComponentUnchecked<TransformComponent>(sunId);
+                        sunTransform.Position = {sunComp.Target.x + sx * 60.0f, sunComp.Target.y + sy * 60.0f,
+                                                 sunComp.Target.z + sz * 60.0f};
+                        sunTransform.IsDirty = true;
+
+                        auto& sunLight = ComponentManager::GetComponentUnchecked<LightComponent>(sunId);
+                        sunLight.Direction = {sx, sy, sz};
+                    }
+                }
+            }
+            Globe::Sanitize(settings);
         }
     }
 
@@ -687,8 +964,8 @@ void ImGuiManager::DrawProceduralWindow()
             ImGui::EndDisabled();
             if (previewMode == PreviewMode::DynamicEarth)
             {
-                ImGui::TextWrapped("ディファード描画では GPU が地形を最大20段階に細分化し、近くの岩と小石を生成します。"
-                                   "中心は (0, -1555.42, 0)、1単位は4096 mです。");
+                ImGui::TextWrapped("ディファード描画で GPU が地球規模（半径 6,371 km）の地形を 22 段階に連続細分化し、"
+                                   "山脈・崖・地層・川・海・自然な群生岩・樹木・物理大気を生成します。");
                 DrawGlobeGroundView();
             }
             else if (previewMode == PreviewMode::PlanetSurfaceWindow)
@@ -1128,7 +1405,8 @@ void ImGuiManager::DrawRaytracingWindow()
     ImGui::EndDisabled();
     ImGui::Text("NRD: %s / GPU パス: %u", NrdDenoiser::GetVersion(), Raytracing::GetDenoiserDispatchCount());
     ImGui::SliderInt("サンプル数", &settings.Samples, 1, 8);
-    ImGui::SliderFloat("影の最大距離", &settings.ShadowDistance, 10.0f, 2000.0f, "%.0f m");
+    ImGui::SliderFloat("影の最大距離", &settings.ShadowDistance, 10.0f, 50000.0f, "%.0f m",
+                       ImGuiSliderFlags_Logarithmic);
     ImGui::SliderFloat("AO の半径", &settings.AmbientRadius, 0.05f, 10.0f, "%.2f m");
     ImGui::SliderFloat("表面からのオフセット", &settings.NormalBias, 0.001f, 0.1f, "%.3f m");
     ImGui::SliderFloat("太陽の角半径", &settings.SunAngularRadius, 0.0f, 0.05f, "%.4f rad");

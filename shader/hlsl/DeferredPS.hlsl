@@ -63,7 +63,7 @@ GBufferOutput DebugGeometryGBuffer(PSInput3D input, float3 color)
 // 近接の細部の遮蔽（チャンク Plane）。ApplySceneDisplacementNormal が求め、ShadeGBuffer が GBuffer へ書く。
 //  g_DisplacementCavity：マイクロキャビティの AO（EmissionAO.a に掛ける）
 //  g_DisplacementSelfShadow：高さマップのセルフシャドウの可視率（主光源。POM のセルフシャドウと同じ GBuffer の枠に書く）
-//  g_DisplacementRayLift：影 / AO / 反射レイの始点を、面から高さ場の点まで視線上で持ち上げる距離（GBuffer 法線の a）
+//  g_DisplacementRayLift：影 / AO / 反射レイの始点を法線方向へ持ち上げる距離（GBuffer 法線の a に 1.0 + 距離で格納）
 static float g_DisplacementCavity = 1.0f;
 static float g_DisplacementSelfShadow = 1.0f;
 static float g_DisplacementRayLift = 0.0f;
@@ -670,11 +670,24 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
 #endif
     output.Color = baseColor;
     output.Normal = MakeGBufferNormal(normal);
-    output.Normal.a = -AssetParallaxRayDistance(pom);
+    const float pomRayDistance = AssetParallaxRayDistance(pom);
+    if (pomRayDistance > 0.0f)
+    {
+        // POM は視線方向に深度を奥へずらすため、負値で視線方向の戻し距離を格納する。
+        output.Normal.a = -pomRayDistance;
+    }
+    else
+    {
+        output.Normal.a = 0.0f;
 #if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
-    // 地形（チャンク Plane）：影 / AO / 反射レイは面ではなく、ピクセル法線が表す高さ場の点から飛ばす
-    output.Normal.a = -max(-output.Normal.a, g_DisplacementRayLift);
+        // 地形（チャンク / 非チャンク Plane）：影 / AO / 反射レイは水平線の上下に依らず法線方向へ持ち上げる。
+        // MakeGBufferNormal やクリア値の 1.0 と衝突しないよう、1.0 + 距離（> 1.0）で格納する。
+        if (g_DisplacementRayLift > 0.0f)
+        {
+            output.Normal.a = 1.0f + min(g_DisplacementRayLift, 32768.0f);
+        }
 #endif
+    }
 
     // ピクセル深度オフセット：GBuffer 深度（ライティング・影・SSAO・反射レイの始点）を凹凸の奥へ。
     output.Depth = AssetParallaxPixelDepth(pom, In.WorldPos, In.CameraPos, saturate(In.Position.z));

@@ -34,6 +34,7 @@
 #include "rendering/field/fieldpreviewdepth.h"
 #include "rendering/field/fieldpreviewresourcesd3d12.h"
 #include "rendering/field/planetchunkstream.h"
+#include "postprocesspass.h"
 #include "proceduralscene.h"
 
 #include <cstring>
@@ -982,10 +983,15 @@ void ScenePasses::TryFieldSpherePreview()
 
 void ScenePasses::ReleaseFieldSpherePreview(bool gpuDrained)
 {
+    PostProcessPass::ReleasePlanetAtmosphere(gpuDrained);
     if (gpuDrained)
+    {
         g_PlanetChunks.reset();
+    }
     else
+    {
         (void)g_PlanetChunks.release();
+    }
     if (!g_FieldSpherePreview)
         return;
     if (g_FieldSpherePreview->ShutdownAfterGpuIdle(gpuDrained))
@@ -1161,11 +1167,66 @@ void ScenePasses::RenderVelocityBuffer()
     m_CommandList->SetGraphicsRootDescriptorTable(2, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::DEPTH)]);
     m_CommandList->SetGraphicsRootDescriptorTable(3, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::DEPTH)]);
 
-    XMMATRIX prevView = XMLoadFloat4x4(&m_PrevViewMatrix);
-    XMMATRIX prevProj = XMLoadFloat4x4(&m_PrevProjMatrix);
-    XMMATRIX prevViewProj = XMMatrixTranspose(prevView * prevProj);
+    const EntityID activeCam = Camera::GetCameraEntity();
+    XMMATRIX currView = XMMatrixIdentity();
+    XMMATRIX currProj = XMMatrixIdentity();
+    bool isOrtho = false;
+    if (activeCam != g_kINVALID_ENTITY && ComponentManager::HasComponent<CameraComponent>(activeCam))
+    {
+        Camera::GetCameraMatrices(activeCam, currView, currProj);
+        isOrtho = ComponentManager::GetComponentUnchecked<CameraComponent>(activeCam).IsOrthographic;
+    }
+
+    const XMMATRIX prevView = XMLoadFloat4x4(&m_PrevViewMatrix);
+    const XMMATRIX prevProj = XMLoadFloat4x4(&m_PrevProjMatrix);
+
+    // Camera-relative clip-to-previous-clip reprojection cancels large Earth-scale origins
+    // in double precision before FP32 matrix math, keeping motion vectors exact everywhere.
+    XMMATRIX reproject = XMMatrixIdentity();
+    if (isOrtho)
+    {
+        reproject = XMMatrixInverse(nullptr, currView * currProj) * (prevView * prevProj);
+    }
+    else
+    {
+        XMMATRIX currRot = currView;
+        currRot.r[3] = XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f);
+        XMMATRIX prevRot = prevView;
+        prevRot.r[3] = XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f);
+
+        double deltaX = 0.0;
+        double deltaY = 0.0;
+        double deltaZ = 0.0;
+        const auto& planetCam = UnifiedField::PlanetCamera::Get();
+        if (ProceduralScene::WantsGpuGlobe() && UnifiedField::PlanetGlobe::IsPlanetCameraModeEnabled() &&
+            planetCam.Initialized)
+        {
+            deltaX = planetCam.LastRenderedEye.x - planetCam.PrevRenderedEye.x;
+            deltaY = planetCam.LastRenderedEye.y - planetCam.PrevRenderedEye.y;
+            deltaZ = planetCam.LastRenderedEye.z - planetCam.PrevRenderedEye.z;
+        }
+        else
+        {
+            const XMMATRIX invCurrView = XMMatrixInverse(nullptr, currView);
+            const XMMATRIX invPrevView = XMMatrixInverse(nullptr, prevView);
+            XMFLOAT3 currEye{};
+            XMFLOAT3 prevEye{};
+            XMStoreFloat3(&currEye, invCurrView.r[3]);
+            XMStoreFloat3(&prevEye, invPrevView.r[3]);
+            deltaX = double(currEye.x) - double(prevEye.x);
+            deltaY = double(currEye.y) - double(prevEye.y);
+            deltaZ = double(currEye.z) - double(prevEye.z);
+        }
+
+        const XMMATRIX invCurrRotProj = XMMatrixInverse(nullptr, currRot * currProj);
+        const XMMATRIX shiftEye = XMMatrixTranslation(
+            static_cast<float>(deltaX), static_cast<float>(deltaY), static_cast<float>(deltaZ));
+        reproject = invCurrRotProj * shiftEye * (prevRot * prevProj);
+    }
+
+    const XMMATRIX transposedReproject = XMMatrixTranspose(reproject);
     float constants[20] = {};
-    memcpy(constants, &prevViewProj, sizeof(XMFLOAT4X4));
+    memcpy(constants, &transposedReproject, sizeof(XMFLOAT4X4));
     constants[16] = 1.0f / max(static_cast<float>(m_SceneWidth), 1.0f);
     constants[17] = 1.0f / max(static_cast<float>(m_SceneHeight), 1.0f);
     m_CommandList->SetGraphicsRoot32BitConstants(4, 20, constants, 0);

@@ -559,17 +559,22 @@ float CloudMarchOpticalDepth(float3 position, float3 towardLight, float nearDist
     [loop] for (uint interval = 0; interval < count; ++interval)
     {
         float lengthInCloud = intervals[interval].y - intervals[interval].x;
+        // Grow the last bin continuously instead of rephasing the entire
+        // light ray at a fixed distance as the sun approaches the horizon.
+        float grazing = 1 - smoothstep(0.04, 0.25, abs(towardLight.y));
+        float bins = lerp(float(stepCount), max(float(stepCount), 24.0), grazing);
+        uint effectiveSteps = (uint)ceil(bins);
         // 長い斜光路は手前を細かくする。近距離の目安で積分自体を打ち切らない。
         float bias = 0.65 * saturate(1 - nearDistance / max(lengthInCloud, 1e-5));
         float previous = 0;
-        [loop] for (uint i = 0; i < stepCount; ++i)
+        [loop] for (uint i = 0; i < effectiveSteps; ++i)
         {
-            float t = (float)(i + 1) / stepCount;
+            float t = min((float)(i + 1) / bins, 1.0);
             float next = lengthInCloud * lerp(t, t * t, bias);
             float ds = next - previous;
             float distance = intervals[interval].x + (previous + next) * 0.5;
             previous = next;
-            CloudSampleFootprint = max(footprint, distance * angularDiameter);
+            CloudSampleFootprint = max(footprint, max(distance * angularDiameter, 0.25 * ds * grazing));
             opticalDepth += CloudDensity(position + towardLight * distance) * ds;
             CloudSampleFootprint = footprint;
             // Match CloudSunVolumeCS. Returning the overshooting sample would
@@ -1033,7 +1038,17 @@ float CloudSunVisibility(float3 position)
     {
         return 0; // 不透明な惑星が地平線より下からの太陽光を遮る。
     }
-    return CloudLightTransmittance(position, towardSun, 2.0 * CloudSolarRadius);
+    // 低仰角の夕日では遠方の雲影が数万 m 引き伸ばされて鋭い水平縞になりやすいため、
+    // 見かけの太陽角径を広げて遠方雲影を物理的に柔らかく拡散させる。
+    float grazingBlur = (1.0f - smoothstep(0.02f, 0.18f, towardSun.y)) * 0.035f;
+    float angularDiameter = max(2.0f * CloudSolarRadius, grazingBlur);
+    // Surface shadows must not depend on the camera-centered, nonuniform
+    // shaft grid. Integrate the same world-space ray for a fixed receiver.
+    float savedFootprint = CloudSampleFootprint;
+    CloudSampleFootprint = 0;
+    float depth = CloudMarchOpticalDepth(position, towardSun, CloudTrace.x, angularDiameter);
+    CloudSampleFootprint = savedFootprint;
+    return exp(-depth * CloudShape.w * CloudSunDepthScale());
 }
 #endif
 

@@ -31,7 +31,7 @@ class Raytracing
         bool StableSampling = true;
         DenoiserType RadianceDenoiser = DenoiserType::Nrd;
         int Samples = 2;
-        float ShadowDistance = 500.0f;
+        float ShadowDistance = 15000.0f;
         float AmbientRadius = 1.5f;
         float NormalBias = 0.015f;
         float SunAngularRadius = 0.00465f;

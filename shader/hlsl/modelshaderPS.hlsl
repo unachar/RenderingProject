@@ -177,6 +177,14 @@ float3 SampleGlassVisibleBackground(float3 origin, float3 direction, float rough
     return c;
 }
 
+bool ProjectRefractionStep(float4 projected, out float3 uvDepth)
+{
+    uvDepth = projected.xyz / max(projected.w, 1e-6f);
+    uvDepth.xy = uvDepth.xy * float2(0.5f, -0.5f) + 0.5f;
+    return projected.w > 1e-6f && uvDepth.z >= 0 && uvDepth.z <= 1 &&
+           all(uvDepth.xy > 0) && all(uvDepth.xy < 1);
+}
+
 float3 ComputeRefraction(SurfaceData surface, float3 position, float3 normal, float3 viewDir, float2 screenUv,
                          out float pathLength)
 {
@@ -227,38 +235,37 @@ float3 ComputeRefraction(SurfaceData surface, float3 position, float3 normal, fl
         }
     }
 #endif
+    // Project the ray once. Reverse Z orders points along the same camera
+    // ray, so only the final hit needs a world-space thickness check.
+    float4 clipStart = mul(float4(exitPosition, 1), PPViewProjection);
+    float4 clipDelta = mul(float4(exitDirection, 0), PPViewProjection);
     float previous = 0.0f;
     [loop] for (uint step = 0; step < 32; ++step)
     {
         float distance = 0.025f * (exp2((step + 1) * 0.40f) - 1.0f);
-        float3 p = exitPosition + exitDirection * distance;
-        float2 uv;
-        if (!ProjectWorldToScreenCommon(p, uv) || any(uv <= 0) || any(uv >= 1))
+        float3 samplePoint;
+        if (!ProjectRefractionStep(clipStart + clipDelta * distance, samplePoint))
         {
             break;
         }
-        float depth = DepthTexture.SampleLevel(g_SamplerState, uv, 0);
+        float depth = DepthTexture.SampleLevel(g_SamplerState, samplePoint.xy, 0);
         if (depth > 0.0f)
         {
-            float3 opaque = ReconstructForwardWorld(uv, depth);
-            float delta = length(p - SurfaceCameraOriginCommon(p, CameraPos)) - length(opaque - SurfaceCameraOriginCommon(opaque, CameraPos));
-            if (delta >= 0.0f)
+            if (samplePoint.z <= depth)
             {
                 float low = previous;
                 float high = distance;
                 [unroll] for (uint j = 0; j < 5; ++j)
                 {
                     float mid = (low + high) * 0.5f;
-                    float3 q = exitPosition + exitDirection * mid;
-                    float2 quv;
-                    if (!ProjectWorldToScreenCommon(q, quv) || any(quv <= 0) || any(quv >= 1))
+                    float3 probe;
+                    if (!ProjectRefractionStep(clipStart + clipDelta * mid, probe))
                     {
                         high = mid;
                         continue;
                     }
-                    float qd = DepthTexture.SampleLevel(g_SamplerState, quv, 0);
-                    float3 qw = ReconstructForwardWorld(quv, qd);
-                    if (qd > 0.0f && length(q - SurfaceCameraOriginCommon(q, CameraPos)) >= length(qw - SurfaceCameraOriginCommon(qw, CameraPos)))
+                    float qd = DepthTexture.SampleLevel(g_SamplerState, probe.xy, 0);
+                    if (qd > 0.0f && probe.z <= qd)
                     {
                         high = mid;
                     }
@@ -508,6 +515,11 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
     // 従来の Forward 集約（ResolveLightAggregate や環境マップ二重サンプル）を先回り実行しない。
     [branch] if (pbr || transparent || btdf || bsdf)
     {
+#if __SHADER_TARGET_MAJOR > 6 || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 6)
+        // The forward lighting path has already captured its screen derivatives.
+        if (IsHelperLane())
+            return 0;
+#endif
         SurfaceData surface = BuildLightingSurface(baseColor, surfaceNormal, material.rgb, assetEmissionAO);
         g_ShadingModel = DecodeShadingModel(EncodeShadingModel(assetMaterial, 0.0f));
         surface.Transmission = saturate(materialGraph.Active && materialGraph.Out2.z >= 0
@@ -536,27 +548,26 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
         bool hasSurfaceReflection = false;
 #ifdef SHADER_RAYTRACING
         hasSurfaceReflection = transparentReceiver && SceneRayMaterialFlags.w > 0.5f && SceneRayFlags.w > 0.5f;
-        [branch] if (hasSurfaceReflection)
-        {
-            reflectedScene = TraceTransparentReflection(In.WorldPos, surfaceNormal, viewDir, saturate(surface.Roughness));
-        }
+        float3 geometryRadiance = 0;
+        bool geometryGlass = false;
         // ジオメトリガラスの経路追跡が担当するピクセルは、後段の直接光ループを使わないため先に判定する。
         [branch] if (glassWeight > 0.001f)
         {
-            float3 geometryRadiance;
             bool ownsPixel;
-            if (TraceGeometryGlass(In.WorldPos, viewDir, glassRayDx, glassRayDy, glassOriginDx, glassOriginDy,
-                                   surface, materialGraph.Active, geometryRadiance, ownsPixel))
-            {
-                // 最も手前のラスターレイヤーだけが、追跡した経路全体を担当する。
-                if (!ownsPixel)
-                {
-                    clip(-1.0f);
-                }
-                float reflection = GlassFresnel(abs(dot(surfaceNormal, viewDir)), 1.0f, surface.IOR);
-                geometryRadiance += reflectedScene * reflection;
-                return float4(geometryRadiance * surface.Opacity, surface.Opacity);
-            }
+            geometryGlass = TraceGeometryGlass(In.WorldPos, viewDir, glassRayDx, glassRayDy, glassOriginDx, glassOriginDy,
+                                               surface, materialGraph.Active, geometryRadiance, ownsPixel);
+            if (geometryGlass && !ownsPixel)
+                discard;
+        }
+        [branch] if (hasSurfaceReflection && (glassWeight > 0.001f || surface.Transmission <= 0.0f))
+        {
+            reflectedScene = TraceTransparentReflection(In.WorldPos, surfaceNormal, viewDir, saturate(surface.Roughness));
+        }
+        [branch] if (geometryGlass)
+        {
+            float reflection = GlassFresnel(abs(dot(surfaceNormal, viewDir)), 1.0f, surface.IOR);
+            geometryRadiance += reflectedScene * reflection;
+            return float4(geometryRadiance * surface.Opacity, surface.Opacity);
         }
 #endif
 

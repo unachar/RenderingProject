@@ -2046,6 +2046,20 @@ void EditorShell::DrawViewportHeader()
                                  ImGuiSliderFlags_Logarithmic);
             }
             ImGui::Separator();
+            ImGui::TextDisabled("カメラ操作モード");
+            {
+                using CamMode = UnifiedField::PlanetGlobe::CameraNavigationMode;
+                const bool isPlanetCam = UnifiedField::PlanetGlobe::IsPlanetCameraModeEnabled();
+                if (ImGui::MenuItem("通常カメラ（ワールド Y 軸）", nullptr, !isPlanetCam))
+                {
+                    EditorSceneNavigation::SetPlanetCameraMode(CamMode::Standard);
+                }
+                if (ImGui::MenuItem("地球カメラ（水平追従・倍精度）", nullptr, isPlanetCam))
+                {
+                    EditorSceneNavigation::SetPlanetCameraMode(CamMode::Planet);
+                }
+            }
+            ImGui::Separator();
             ImGui::TextDisabled("視点");
             DrawViewDirectionItems();
             ImGui::EndPopup();
@@ -2149,6 +2163,29 @@ void EditorShell::DrawViewportHeader()
     const float startX = ImGui::GetCursorPosX() + (std::max)(0.0f, ImGui::GetContentRegionAvail().x - rightGroupWidth);
     ImGui::SetCursorPosX(startX);
     ImGui::BeginGroup();
+    if (ProceduralScene::WantsGpuGlobe())
+    {
+        using CamMode = UnifiedField::PlanetGlobe::CameraNavigationMode;
+        const bool isPlanetCam = UnifiedField::PlanetGlobe::IsPlanetCameraModeEnabled();
+        const char* modeLabel = "通常カメラ##PlanetCamToggle";
+        if (isPlanetCam)
+        {
+            modeLabel = "地球カメラ##PlanetCamToggle";
+        }
+        if (ToggleButton(modeLabel, isPlanetCam,
+                         "カメラ操作モードの切り替え\n通常: ワールド Y 軸固定\n地球: 地表水平追従・倍精度（赤道対応）"))
+        {
+            if (isPlanetCam)
+            {
+                EditorSceneNavigation::SetPlanetCameraMode(CamMode::Standard);
+            }
+            else
+            {
+                EditorSceneNavigation::SetPlanetCameraMode(CamMode::Planet);
+            }
+        }
+        ImGui::SameLine();
+    }
     // #3 カメラ速度（右ドラッグ中のホイールでも変更）
     if (prefs.ShowViewportSpeed)
     {

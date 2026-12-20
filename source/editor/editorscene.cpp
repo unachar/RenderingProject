@@ -2243,21 +2243,36 @@ void ImGuiManager::ApplySelectionTransform(const TransformComponent& before, con
 {
     SyncEntitySelection();
     // Property edits describe a delta in the displayed TRS frame. Apply that delta
-    // to the exact affine matrix so moving a sheared child preserves its shape.
+    // in double precision so large scales (e.g. 10,000+) keep exact values and sheared
+    // children preserve their shape without FP32 inverse/decompose drift.
     const XMMATRIX original = TransformMath::World(before.Position, before.Rotation, before.Scale);
     if (std::abs(XMVectorGetX(XMMatrixDeterminant(original))) < 0.0000001f)
     {
         return;
     }
-    const XMMATRIX delta =
-        XMMatrixInverse(nullptr, original) * TransformMath::World(after.Position, after.Rotation, after.Scale);
+    const XMMATRIX targetWorld = TransformMath::World(after.Position, after.Rotation, after.Scale);
     const auto batch = EntityHierarchy::BuildTransformSelection(
         m_SelectedEntities, ComponentManager::GetDenseEntities<TransformComponent>(), SceneHierarchy::Parent);
     BeginTransformUndoBatch(batch.Roots, batch.UndoOrder);
     for (EntityID entity : batch.Roots)
     {
         auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
-        TransformMath::SetWorld(transform, TransformMath::World(transform) * delta);
+        if (entity == m_SelectedEntity && !TransformMath::IsShearedTransform(transform))
+        {
+            transform.Position = TransformMath::SanitizeFloat3(after.Position);
+            transform.Rotation = TransformMath::SanitizeFloat3(after.Rotation);
+            transform.Scale = TransformMath::SanitizeFloat3(after.Scale);
+            transform.HasAffineWorld = false;
+            XMStoreFloat4x4(&transform.WorldMatrix,
+                            TransformMath::World(transform.Position, transform.Rotation, transform.Scale));
+            transform.IsDirty = true;
+        }
+        else
+        {
+            const XMMATRIX updatedWorld =
+                TransformMath::ApplyAffineDeltaDouble(TransformMath::World(transform), original, targetWorld);
+            TransformMath::SetWorld(transform, updatedWorld);
+        }
     }
     SceneHierarchy::Update();
     for (EntityID entity : batch.Affected)

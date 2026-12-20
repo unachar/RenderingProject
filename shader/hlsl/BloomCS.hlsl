@@ -295,11 +295,16 @@ float SourceVisibilityTap(FlareSource source, uint index)
     const float angle = index * 2.39996323f;
     const float radius = sqrt(t) * source.DiscRadius;
     const float2 uv = source.Uv + float2(cos(angle) / max(source.Aspect, 0.01f), sin(angle)) * radius;
-    // 幾何遮蔽（逆 Z：空は深度 0）。画面外は遮蔽物が分からないので見えているとみなす
+    // 幾何遮蔽（逆 Z：空は深度 0）。バイリニア補間による稜線での深度漏れを防ぐため整数座標で直接読む。
     float geometry = 1.0f;
     if (all(uv >= 0.0f) && all(uv <= 1.0f))
     {
-        geometry = SceneDepth.SampleLevel(LinearClamp, uv, 0) <= 0.0f ? 1.0f : 0.0f;
+        uint depthWidth = 1u;
+        uint depthHeight = 1u;
+        SceneDepth.GetDimensions(depthWidth, depthHeight);
+        int2 depthPixel = clamp((int2)floor(uv * float2(depthWidth, depthHeight)), int2(0, 0),
+                                int2((int)depthWidth - 1, (int)depthHeight - 1));
+        geometry = SceneDepth.Load(int3(depthPixel, 0)) <= 0.0f ? 1.0f : 0.0f;
     }
     // 雲の遮蔽：その方向の視線の透過率が、光源から届く直達光の割合そのもの。
     // 雲のレイマーチは透過率 1% で打ち切るため、そこを 0 とする。画面外は画面端の値で近似する

@@ -99,6 +99,7 @@ namespace
         UINT StaticEdgeGrid = 0;
         XMFLOAT2 StaticOffset{};
         bool StaticWorld = false;
+        bool StaticPartition = false;
         shared_ptr<PoolSlot> Slot;
         UINT64 VertexOffset = 0;
         UINT64 BoundsOffset = 0;
@@ -157,10 +158,11 @@ namespace
     // Nanite の動的テッセレーション（VirtualGeometryMS.hlsl の DisplacementMaxLevel = 7 → 2^7 = 128 分割）の上限。
     constexpr UINT kMaxNativeDisplacementLevel = 7;
     constexpr UINT kMaxNativeDisplacementSubdivision = 1u << kMaxNativeDisplacementLevel;
-    // Nanite 描画のチャンク Plane の影 / DXR BLAS 用上限（LOD0=256, LOD1=128, LOD2=64 を維持して
-    // DXR 自己遮蔽を防ぎつつ、384/512 分割による VRAM 膨張・BLAS TDR を抑える）
-    constexpr UINT kNativeChunkVertexBudget = 420000;
-    constexpr UINT kMaxNativeChunkSubdivision = 256;
+    // Nanite 描画のチャンク Plane の影 / DXR BLAS 用上限。
+    // VirtualGeometryMS.hlsl のタイル密度上限（1 辺 128 分割）と一致させ、
+    // 自己遮蔽の不一致を防ぎつつ VRAM・頂点変形・BLAS 再構築負荷を約 1/4 に抑える。
+    constexpr UINT kNativeChunkVertexBudget = 102400;
+    constexpr UINT kMaxNativeChunkSubdivision = kMaxNativeDisplacementSubdivision;
     // 1 三角形あたりの最大分割数（以前は 64。2048 の高さマップに対して 1 辺 64 分割では足りなかった）
     constexpr UINT kMaxSubdivision = 256;
     constexpr UINT kMaxChunkSubdivision = 512;
@@ -932,6 +934,30 @@ namespace
 
     // triangleList：非インデックスの三角形リスト（プリミティブ）。三角形ごとに細分化し、法線も高さから作り直す。
     // 戻り値：細分化した（grid > 1）か
+    struct HeightSource
+    {
+        ComPtr<ID3D12Resource> Map;
+        UINT Mip = 0;
+        UINT64 Revision = 0;
+        float Extent = 0;
+
+        explicit HeightSource(const MaterialRuntime* runtime)
+        {
+            if (!runtime || runtime->DisplacementTextureDescriptor < 0)
+                return;
+            const int texture = runtime->DisplacementTextureDescriptor;
+            TextureManager::TouchTexture(texture);
+            Map = TextureManager::GetTextureResource(texture, &Mip, &Revision);
+            if (!Map || Map.Get() == TextureManager::GetTextureResource(TextureManager::GetErrorTextureIndex()).Get())
+            {
+                Map.Reset();
+                return;
+            }
+            const auto desc = Map->GetDesc();
+            Extent = static_cast<float>((std::max)(desc.Width, UINT64(desc.Height)));
+        }
+    };
+
     bool DispatchGeometry(ID3D12GraphicsCommandList* commandList, const GeometryKey& key, ID3D12Resource* base,
                           const D3D12_VERTEX_BUFFER_VIEW& view, const ProceduralMotionComponent& motion,
                           const MaterialRuntime* displacementRuntime, bool triangleList = false,
@@ -941,31 +967,34 @@ namespace
                           const XMFLOAT2* worldOffset = nullptr,
                           EntityID poolOwner = g_kINVALID_ENTITY, UINT poolCapacity = 0,
                           UINT maxSubdivision = kMaxSubdivision, XMFLOAT3 planeNormal = {},
-                          bool alignPowerOfTwo = false)
+                          bool alignPowerOfTwo = false, bool allowMeshletPartition = true,
+                          const HeightSource* planeSource = nullptr)
     {
-        g_PixelDetails.erase(key);
-        g_SubdivisionGrids.erase(key);
+        const auto clearDetails = [&]() {
+            g_PixelDetails.erase(key);
+            g_SubdivisionGrids.erase(key);
+        };
         if (!base || view.StrideInBytes != sizeof(Vertex) || view.SizeInBytes == 0)
         {
+            clearDetails();
             return false;
         }
         auto* heap = FrameConstants::GetCbvHeap();
         if (!heap)
         {
+            clearDetails();
             return false;
         }
         const auto* displacement = displacementRuntime ? &displacementRuntime->Editing : nullptr;
         const int texture = displacementRuntime ? displacementRuntime->DisplacementTextureDescriptor : -1;
-        if (texture >= 0)
-        {
-            TextureManager::TouchTexture(texture);
-        }
-        UINT residentMip = 0;
-        UINT64 textureContentRevision = 0;
-        auto heightMap = texture >= 0
-            ? TextureManager::GetTextureResource(texture, &residentMip, &textureContentRevision) : nullptr;
-        const auto errorMap = TextureManager::GetTextureResource(TextureManager::GetErrorTextureIndex());
-        const bool useDisplacement = heightMap && heightMap.Get() != errorMap.Get();
+        const HeightSource localSource(planeSource ? nullptr : displacementRuntime);
+        const auto& source = planeSource ? *planeSource : localSource;
+        const auto& heightMap = source.Map;
+        const UINT residentMip = source.Mip;
+        const UINT64 textureContentRevision = source.Revision;
+        const bool useDisplacement = heightMap != nullptr;
+        if (!useDisplacement || !triangleList)
+            clearDetails();
         if (!motion.Enabled && !useDisplacement)
         {
             return false;
@@ -981,8 +1010,7 @@ namespace
         const float span = farTile ? static_cast<float>(PlaneChunkComponent::FarSpan) : 1.0f;
         if (canSubdivide)
         {
-            const auto description = heightMap->GetDesc();
-            const float texels = averageUvEdge * static_cast<float>((std::max)(description.Width, UINT64(description.Height)));
+            const float texels = averageUvEdge * source.Extent;
             const UINT texelGrid = texels > 1.0f ? static_cast<UINT>(std::ceil(texels)) : 1u;
             const UINT budgetGrid = static_cast<UINT>(std::floor(std::sqrt(double(vertexBudget) / (std::max)(baseVertices, 1u))));
             grid = std::clamp((std::min)(texelGrid, budgetGrid), 1u, maxSubdivision);
@@ -1001,8 +1029,12 @@ namespace
             else if (alignPowerOfTwo)
             {
                 // Nanite の動的テッセレーション（2^L 分割）と三角形の格子を完全に一致させ、
-                // 拡大時の BLAS 自己交差（黒い斑点・モアレ縞）を防ぐ。
+                // 拡大時・チャンク描画時の BLAS 自己交差（黒いまだら模様・モアレ縞）を防ぐ。
                 grid = std::bit_floor(grid);
+                if (planeLod > 0u)
+                {
+                    grid = (std::max)(1u, grid >> planeLod);
+                }
             }
         }
         if (useDisplacement && triangleList)
@@ -1011,6 +1043,7 @@ namespace
         }
         if (view.SizeInBytes > UINT_MAX / (grid * grid))
         {
+            clearDetails();
             return false;
         }
         auto outputView = view;
@@ -1051,6 +1084,7 @@ namespace
             }
             g_PixelDetails[key] = detail;
         }
+        const bool useMeshletPartition = allowMeshletPartition && g_MeshletPartition != nullptr;
         FrameGeometry& slot = g_Frames[g_FrameIndex][key];
         if (shared)
         {
@@ -1061,11 +1095,15 @@ namespace
                 if (snapshot.Base.Get() == base && snapshot.View.SizeInBytes == outputView.SizeInBytes &&
                     snapshot.HeightMap.Get() == heightMap.Get() && snapshot.StaticTexture == texture &&
                     snapshot.StaticScale == displacement->DisplacementScale && snapshot.StaticEdgeGrid == edgeGrid &&
+                    snapshot.StaticPartition == useMeshletPartition &&
                     snapshot.ResidentMip == residentMip && snapshot.TextureContentRevision == textureContentRevision &&
                     sameOffset(snapshot))
                 {
                     snapshot.Revision = g_Revision;
-                    slot = snapshot;
+                    if (slot.SharedGeneration != snapshot.SharedGeneration)
+                        slot = snapshot;
+                    else
+                        slot.Revision = g_Revision;
                     return grid > 1;
                 }
             }
@@ -1099,6 +1137,7 @@ namespace
         const bool buildBounds = meshletCount && geometry.MeshletBounds;
         if (!shared && staticDisplacement && geometry.StaticTexture == texture && geometry.HeightMap.Get() == heightMap.Get() &&
             geometry.StaticScale == displacement->DisplacementScale && geometry.StaticEdgeGrid == edgeGrid &&
+            geometry.StaticPartition == useMeshletPartition &&
             geometry.ResidentMip == residentMip && geometry.TextureContentRevision == textureContentRevision &&
             sameOffset(geometry) && (!buildBounds || geometry.MeshletBoundsValid))
         {
@@ -1114,7 +1153,7 @@ namespace
         constants.Geometry = {vertexCount, view.StrideInBytes,
                               (useDisplacement ? 1u : 0u) | (useDisplacement && triangleList ? 2u : 0u) |
                                   (staticDisplacement ? 4u : 0u) | (skipPrevious ? 8u : 0u) | (world ? 16u : 0u) |
-                                  (g_MeshletPartition ? 32u : 0u), grid};
+                                  (useMeshletPartition ? 32u : 0u), grid};
         if (useDisplacement)
         {
             const double now = motion.Time;
@@ -1181,12 +1220,13 @@ namespace
         g_PendingDispatches.push_back(pending);
         history ={view.BufferLocation, constants.Current, motion.Time, true};
         geometry.Revision = g_Revision;
-        geometry.HeightMap = std::move(heightMap);
+        geometry.HeightMap = heightMap;
         geometry.StaticTexture = staticDisplacement ? texture : -1;
         geometry.StaticScale = staticDisplacement ? displacement->DisplacementScale : 0;
         geometry.StaticEdgeGrid = edgeGrid;
         geometry.StaticOffset = tileOffset;
         geometry.StaticWorld = world;
+        geometry.StaticPartition = useMeshletPartition;
         geometry.ResidentMip = residentMip;
         geometry.TextureContentRevision = textureContentRevision;
         if (shared)
@@ -1546,23 +1586,36 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             // 当たって黒い斑点になる（以前の 65536 頂点では 16 分割の Plane が 1 辺約 96 分割しかなかった）。
             UINT ownerVertexBudget = tileBudget;
             UINT ownerMaxSubdivision = maxSubdivision;
+            UINT ownerFaceDivisions = faceDivisions;
+            bool ownerCacheBounds = cacheBounds;
             bool alignOwnerPowerOfTwo = false;
+            bool ownerAllowPartition = true;
             if (native && chunkedPlane)
             {
+                // 画面描画は VirtualGeometryMS（2^L の規則格子、対角線は v00-v11）を使うため、
+                // 影 / DXR BLAS も同じ 128 分割の 2 の累乗格子に揃え、不要な境界吸着・メッシュレット
+                // 対角線シャッフル・メッシュレット境界 CS を省く。
                 ownerVertexBudget = kNativeChunkVertexBudget;
                 ownerMaxSubdivision = kMaxNativeChunkSubdivision;
+                ownerFaceDivisions = 0;
+                ownerCacheBounds = false;
+                alignOwnerPowerOfTwo = true;
+                ownerAllowPartition = false;
             }
             else if (native)
             {
                 ownerMaxSubdivision = (std::min)(maxSubdivision, kMaxNativeDisplacementSubdivision);
                 alignOwnerPowerOfTwo = true;
+                ownerAllowPartition = false;
             }
+            // All tiles of this plane use the same streamed mip and content revision for this dispatch batch.
+            const HeightSource planeSource(displacement);
             const bool subdivided =
                 DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, displacement,
                                  true, averageUvEdge, ownerVertexBudget, 0,
-                                 faceDivisions, cacheBounds, chunkedPlane, coarseRing,
+                                 ownerFaceDivisions, ownerCacheBounds, chunkedPlane, coarseRing,
                                  ownerWorld ? &ownerOffset : nullptr, entity, static_cast<UINT>(tileCount),
-                                 ownerMaxSubdivision, planeNormal, alignOwnerPowerOfTwo);
+                                 ownerMaxSubdivision, planeNormal, alignOwnerPowerOfTwo, ownerAllowPartition, &planeSource);
             hasDisplacedPlane |= displacement != nullptr && subdivided && !native;
             if (worldContinuous)
             {
@@ -1581,16 +1634,39 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
                         }
                         const GeometryKey tileKey(tile, kPrimitiveMesh, -1);
                         live.insert(tileKey);
-                        const bool useNativeNearBudget = native && !isFarTile;
-                        const UINT perTileBudget = useNativeNearBudget ? kNativeChunkVertexBudget : tileBudget;
-                        const UINT perTileMaxSubdivision =
-                            useNativeNearBudget ? kMaxNativeChunkSubdivision : maxSubdivision;
-                        const unsigned effectiveLod = stitchPlane ? lod : (isFarTile ? lod : 0u);
+                        const bool useNativeNearChunk = native && !isFarTile;
+                        UINT perTileBudget = tileBudget;
+                        UINT perTileMaxSubdivision = maxSubdivision;
+                        UINT perTileFaceDivisions = faceDivisions;
+                        bool perTileCacheBounds = cacheBounds;
+                        bool perTileAlignPowerOfTwo = false;
+                        bool perTileAllowPartition = true;
+                        unsigned effectiveLod = 0u;
+                        if (useNativeNearChunk)
+                        {
+                            // 近距離・中距離タイル（LOD0 / LOD1）は VirtualGeometryMS の 128 分割上限と揃え、
+                            // 粗い BLAS が谷を覆って自己遮蔽（黒いまだら）を起こすのを防ぐ。
+                            perTileBudget = kNativeChunkVertexBudget;
+                            perTileMaxSubdivision = kMaxNativeChunkSubdivision;
+                            perTileFaceDivisions = 0;
+                            perTileCacheBounds = false;
+                            perTileAlignPowerOfTwo = true;
+                            perTileAllowPartition = false;
+                            if (stitchPlane && lod >= 2u)
+                            {
+                                effectiveLod = lod - 1u;
+                            }
+                        }
+                        else if (stitchPlane || isFarTile)
+                        {
+                            effectiveLod = lod;
+                        }
                         DispatchGeometry(commandList, tileKey, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion,
                                          displacement, true, averageUvEdge, perTileBudget,
                                          effectiveLod,
-                                         faceDivisions, cacheBounds, chunkedPlane, coarseRing, &tileOffset,
-                                         entity, static_cast<UINT>(tileCount), perTileMaxSubdivision, planeNormal);
+                                         perTileFaceDivisions, perTileCacheBounds, chunkedPlane, coarseRing, &tileOffset,
+                                         entity, static_cast<UINT>(tileCount), perTileMaxSubdivision, planeNormal,
+                                         perTileAlignPowerOfTwo, perTileAllowPartition, &planeSource);
                     }
                 }
             }

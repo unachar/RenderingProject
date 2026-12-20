@@ -7,4 +7,5 @@ class PostProcessPass : protected RenderTargets
     static void UpdateCameraConstants();
     static void ApplyPostProcess(const PostProcessComponent& config, bool postProcessEnabled = true);
     static void ApplyAntiAliasing();
+    static void ReleasePlanetAtmosphere(bool gpuDrained);
 };

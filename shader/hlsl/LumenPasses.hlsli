@@ -614,7 +614,7 @@ bool LumenFindHistory(float3 position, float3 normal, out uint previousIndex)
             position = world.xyz / world.w;
             float4 normalSample = ReflectionNormal.Load(int3(pixel, 0));
             normal = normalize(normalSample.xyz * 2 - 1);
-            meshPosition = ReflectionMeshPositionFromNormalAlpha(position, normalSample.a);
+            meshPosition = ReflectionMeshPositionFromNormalAlpha(position, normal, normalSample.a);
         }
         LumenProbeSharedPosition[local] = float4(position, sky ? 0.0f : 1.0f);
         LumenProbeSharedNormal[local] = normal;

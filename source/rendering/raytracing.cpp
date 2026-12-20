@@ -273,6 +273,8 @@ namespace
         array<ComPtr<ID3D12Resource>, 4> Guides;
         ComPtr<ID3D12Resource> AmbientGuide;
         map<GeometryKey, BottomLevel> Geometry;
+        // std::map nodes stay stable until the retirement pass after the builds.
+        vector<map<GeometryKey, BottomLevel>::value_type*> PendingBlas;
         map<VertexSourceKey, PackedVertices> PackedSources;
         // BLAS コンパクションのサイズ照会（GPU 書き込み先とリードバック）。
         ComPtr<ID3D12Resource> CompactionSizes;
@@ -2616,6 +2618,9 @@ XMFLOAT4 g_PreviousShadowDistances{};
         // 下記のインスタンス上限と有効性検証に合わせる。キャッシュ済みの静的 BLAS は入力遷移不要。
         // 共有する頂点・インデックスリソースは1回だけ状態遷移する。
         size_t accepted = 0;
+        auto& pendingBlas = frame.PendingBlas;
+        pendingBlas.clear();
+        pendingBlas.reserve(instances.capacity());
         vector<char> wantsQuantized(geometry.size(), 0);
         map<VertexSourceKey, const RaytracingGeometry*> quantizeSources;
         for (size_t index = 0; index < geometry.size(); ++index)
@@ -2627,13 +2632,14 @@ XMFLOAT4 g_PreviousShadowDistances{};
             }
             ++accepted;
             const GeometryKey key = geometryKey(entry);
-            const auto& cache = BlasCache(frame, key);
-            const auto bottom = cache.find(key);
-            if (bottom == cache.end() || !bottom->second.Result || entry.Deforming)
+            auto& cache = BlasCache(frame, key);
+            const auto bottom = cache.try_emplace(key).first;
+            pendingBlas.push_back(std::addressof(*bottom));
+            if (!bottom->second.Result || entry.Deforming)
             {
                 geometryReads.Add(entry.Vertices.Get(), entry.VertexState);
                 geometryReads.Add(entry.Indices.Get(), entry.IndexState);
-                if (bottom != cache.end())
+                if (bottom->second.Result)
                 {
                     geometryReads.PrepareUpdate(bottom->second.Result.Get());
                 }
@@ -2663,8 +2669,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             {
                 continue;
             }
-            const GeometryKey key = geometryKey(entry);
-            BottomLevel& bottom = BlasCache(frame, key)[key];
+            auto& [key, bottom] = *pendingBlas[instances.size()];
             ID3D12Resource* packed = nullptr;
             if (wantsQuantized[index])
             {
@@ -3241,7 +3246,7 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
                           sceneReady && g_Frames[g_FrameIndex].GlassReady
                               ? static_cast<float>(g_Frames[g_FrameIndex].SceneGeometry.size())
                               : 0.0f};
-        lighting.Parameters = {clamp(g_Settings.ShadowDistance, 1.0f, 2000.0f),
+        lighting.Parameters = {clamp(g_Settings.ShadowDistance, 1.0f, 50000.0f),
                                clamp(g_Settings.NormalBias, 0.001f, 0.1f),
                                clamp(g_Settings.SunAngularRadius, 0.0f, 0.05f),
                                -static_cast<float>(clamp(g_Settings.Samples, 1, 8))};
@@ -3308,7 +3313,7 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
                            materialShadows ? static_cast<float>(frame.SceneGeometry.size()) : 0.0f};
     constants.ExtentSamples = {frame.Width, frame.Height, static_cast<UINT>(clamp(g_Settings.Samples, 1, 8)),
                                static_cast<UINT>(g_Serial)};
-    constants.Distances = {clamp(g_Settings.ShadowDistance, 1.0f, 2000.0f),
+    constants.Distances = {clamp(g_Settings.ShadowDistance, 1.0f, 50000.0f),
                            clamp(g_Settings.AmbientRadius, 0.05f, 10.0f), clamp(g_Settings.NormalBias, 0.001f, 0.1f),
                            clamp(g_Settings.SunAngularRadius, 0.0f, 0.05f)};
     constants.Features = {static_cast<UINT>(UsesRaytracedShadows()), static_cast<UINT>(UsesRaytracedAmbientOcclusion()),
@@ -3331,7 +3336,15 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
     nrdFrame.AmbientRadius = constants.Distances.y;
     if (ComponentManager::HasComponent<CameraComponent>(cameraEntity))
     {
-        nrdFrame.Range = (max)(ComponentManager::GetComponentUnchecked<CameraComponent>(cameraEntity).FarClip, 1.0f);
+        const auto& cam = ComponentManager::GetComponentUnchecked<CameraComponent>(cameraEntity);
+        // 無限遠逆 Z 透視投影では FarClip (例: 1000 m) を超えた大規模地形も描画されるため、
+        // NRD のデノイズ範囲が途中で切れて生の 1 spp ノイズがちらつかないよう遠方まで広げる。
+        float minRange = 1.0f;
+        if (!cam.IsOrthographic)
+        {
+            minRange = 50000.0f;
+        }
+        nrdFrame.Range = (max)(cam.FarClip, minRange);
     }
     nrdFrame.ResetHistory = !g_NrdHistoryValid;
     const uint64_t historyConfiguration = static_cast<uint64_t>(g_Settings.RenderMode) |

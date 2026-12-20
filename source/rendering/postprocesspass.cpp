@@ -36,6 +36,8 @@
 #include "transparencyeffects.h"
 #include "temporalhistorycontext.h"
 #include "colormanagement.h"
+#include "proceduralscene.h"
+#include "rendering/field/planetatmospherepass.h"
 
 namespace
 {
@@ -44,6 +46,18 @@ namespace
     bool g_TaaHistoryValid = false;
     bool g_CanReuseTaaHistory = false;
     uint64_t g_PreUpscaleTaaHistoryGeneration = 0;
+    std::unique_ptr<UnifiedField::PlanetAtmospherePass::Pass> g_PlanetAtmosphere;
+
+    double ComputePlanetCameraAltitudeKm(XMFLOAT3 cameraPos) noexcept
+    {
+        namespace Geo = UnifiedField::PlanetPreviewGeometry;
+        constexpr auto centre = Geo::CentreScene();
+        const double dx = double(cameraPos.x) - centre.x;
+        const double dy = double(cameraPos.y) - centre.y;
+        const double dz = double(cameraPos.z) - centre.z;
+        const double radialKm = std::hypot(dx, dy, dz) * (Geo::MetresPerSceneUnit * 0.001);
+        return (std::max)(0.0, radialKm - Geo::EarthSurfaceWindow.radius * 0.001);
+    }
 
     struct PostProcessConstants
     {
@@ -353,7 +367,11 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
         // 入射散乱なし、透過率1を表す。実際の適用はライティング後に行う。
         // フロクセルが有効でも、その先の高さフォグと遠景の大気のかすみは大気パスが描く
         // （AtmosphereGBufferPS は HeightFogParams4.y でフロクセルの範囲を飛ばす）。
-        if (!AdvancedEffects::IsFroxelFogActive() || HeightFogShader::NeedsDistantMedia(Atmosphere::GetParameters()))
+        const bool planetGlobeActive = ProceduralScene::WantsGpuGlobe();
+        const bool planetAtmosphereActive =
+            planetGlobeActive && UnifiedField::PlanetGlobe::GetSettings().EnableAtmosphere;
+        if (!planetAtmosphereActive &&
+            (!AdvancedEffects::IsFroxelFogActive() || HeightFogShader::NeedsDistantMedia(Atmosphere::GetParameters())))
         {
             RenderProfiler::ScopedEvent profile("Atmosphere", m_CommandList.Get());
             DrawFullscreenPass(atmospherePso, m_GBufferRtvHandles[atmosphereIndex],
@@ -437,12 +455,62 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             Raytracing::EndGlassRead(m_CommandList.Get());
         }
 
-        CloudRenderer::Render(m_CommandList.Get(), m_FrameIndex, m_SceneWidth, m_SceneHeight,
-                              m_GBufferSrvHandles[static_cast<UINT>(GBufferType::DEPTH)],
-                              m_GBufferSrvHandles[static_cast<UINT>(GBufferType::MATERIAL)],
-                              m_PostProcessConstantBuffer->GetGPUVirtualAddress() + GetPostProcessFrameOffset(),
-                              LightingResources::GetCurrentLightConstantBufferAddress(),
-                              GetRenderTargetRtvHandle(RenderTargetType::Scene), m_SceneColorFormat);
+        double planetCameraAltitudeKm = 0.0;
+        if (planetAtmosphereActive)
+        {
+            const EntityID cameraEntity = Camera::GetCameraEntity();
+            if (cameraEntity != g_kINVALID_ENTITY &&
+                ComponentManager::HasComponent<TransformComponent>(cameraEntity) &&
+                ComponentManager::HasComponent<CameraComponent>(cameraEntity) &&
+                !ComponentManager::GetComponentUnchecked<CameraComponent>(cameraEntity).IsOrthographic)
+            {
+                const XMFLOAT3 cameraPos =
+                    ComponentManager::GetComponentUnchecked<TransformComponent>(cameraEntity).Position;
+                planetCameraAltitudeKm = ComputePlanetCameraAltitudeKm(cameraPos);
+
+                if (!g_PlanetAtmosphere)
+                {
+                    auto pass = std::make_unique<UnifiedField::PlanetAtmospherePass::Pass>();
+                    if (pass->Initialize(m_Device.Get()))
+                    {
+                        g_PlanetAtmosphere = std::move(pass);
+                    }
+                    else
+                    {
+                        WriteGraphicsLog("Planet atmosphere pass initialization failed.\n");
+                    }
+                }
+
+                if (g_PlanetAtmosphere)
+                {
+                    RenderProfiler::ScopedEvent planetAtmoProfile("Planet Atmosphere", m_CommandList.Get());
+                    XMMATRIX view = XMMatrixIdentity();
+                    XMMATRIX projection = XMMatrixIdentity();
+                    Camera::GetCameraMatrices(cameraEntity, view, projection);
+                    (void)g_PlanetAtmosphere->Execute(
+                        m_Device.Get(), m_CommandList.Get(), GetRenderTarget(RenderTargetType::Scene).Get(),
+                        GetRenderTargetRtvHandle(RenderTargetType::Scene),
+                        m_GBufferTargets[static_cast<UINT>(GBufferType::DEPTH)].Get(),
+                        m_GBufferTargets[static_cast<UINT>(GBufferType::NORMAL)].Get(),
+                        m_GBufferTargets[static_cast<UINT>(GBufferType::MATERIAL)].Get(),
+                        view, projection, cameraPos, m_Viewport, m_ScissorRect);
+                    RenderFrame::SetDescriptorHeap();
+                }
+            }
+        }
+
+        // Full-planet spherical volumetric clouds in PlanetAtmosphere handle all altitudes
+        // (ground to space), so disable the local flat-world cloud box while in globe mode.
+        const bool drawLocalClouds = !planetAtmosphereActive;
+        if (drawLocalClouds)
+        {
+            CloudRenderer::Render(m_CommandList.Get(), m_FrameIndex, m_SceneWidth, m_SceneHeight,
+                                  m_GBufferSrvHandles[static_cast<UINT>(GBufferType::DEPTH)],
+                                  m_GBufferSrvHandles[static_cast<UINT>(GBufferType::MATERIAL)],
+                                  m_PostProcessConstantBuffer->GetGPUVirtualAddress() + GetPostProcessFrameOffset(),
+                                  LightingResources::GetCurrentLightConstantBufferAddress(),
+                                  GetRenderTargetRtvHandle(RenderTargetType::Scene), m_SceneColorFormat);
+        }
         m_CommandList->RSSetViewports(1, &m_Viewport);
         m_CommandList->RSSetScissorRects(1, &m_ScissorRect);
 
@@ -1135,4 +1203,17 @@ void PostProcessPass::ApplyAntiAliasing()
         m_CommandList->ResourceBarrier(1, &toEditorFinalSrv);
     }
 }
+
+void PostProcessPass::ReleasePlanetAtmosphere(bool gpuDrained)
+{
+    if (gpuDrained)
+    {
+        g_PlanetAtmosphere.reset();
+    }
+    else
+    {
+        (void)g_PlanetAtmosphere.release();
+    }
+}
+
 

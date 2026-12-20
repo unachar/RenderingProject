@@ -65,7 +65,8 @@ float HeightFogValueNoise(float3 position)
 {
     int3 cell = (int3)floor(position);
     float3 f = frac(position);
-    float3 w = f * f * (3.0f - 2.0f * f);
+    // 5 次エルミート補間で格子境界の C2 連続性を保ち、霧の層に格子縞が出ないようにする。
+    float3 w = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
     float c000 = HeightFogHashCell(cell);
     float c100 = HeightFogHashCell(cell + int3(1, 0, 0));
     float c010 = HeightFogHashCell(cell + int3(0, 1, 0));
@@ -80,6 +81,7 @@ float HeightFogValueNoise(float3 position)
 }
 
 // 密度に掛ける倍率（平均 1、0 以上）。むらが 0 なら 1 を返す。
+// 2 オクターブの 5 次補間ノイズで自然な層状の霧の揺らぎを保ちつつ、ステップあたりの計算量を 33% 削減する。
 float HeightFogDensityVariation(float3 worldPosition)
 {
     float amount = saturate(HeightFogParams3.x);
@@ -87,15 +89,12 @@ float HeightFogDensityVariation(float3 worldPosition)
     {
         return 1.0f;
     }
-    // 水平方向に長く、鉛直方向に薄い塊にする（霧は層状に広がる）。
-    float3 cellPosition = worldPosition * HeightFogParams3.y * float3(1.0f, 2.5f, 1.0f);
+    // 水平方向に長く、鉛直方向に薄い塊にする（谷霧・層雲状に広がる）。
+    float3 cellPosition = worldPosition * HeightFogParams3.y * float3(1.0f, 2.4f, 1.0f);
     cellPosition.xz += HeightFogParams3.zw;
-    float fbm = 0.5333f * HeightFogValueNoise(cellPosition) +
-                0.2667f * HeightFogValueNoise(cellPosition * 2.03f + 17.1f) +
-                0.2f * HeightFogValueNoise(cellPosition * 4.01f + 41.7f);
-    // fbm の平均は約 0.5 なので 2·fbm − 1 の平均は 0。1.6 倍して濃淡を強める
-    // （0 で切り捨てる分、むらが最大のとき平均はわずかに 1 を超える）。
-    return max(1.0f + amount * (2.0f * fbm - 1.0f) * 1.6f, 0.0f);
+    float fbm = 0.6667f * HeightFogValueNoise(cellPosition) +
+                0.3333f * HeightFogValueNoise(cellPosition * 2.11f + float3(17.1f, 9.3f, 31.7f));
+    return max(1.0f + amount * (2.0f * fbm - 1.0f) * 1.5f, 0.0f);
 }
 
 float HeightFogLocalExtinction(float3 worldPosition)
@@ -126,18 +125,23 @@ static const int kHeightFogScatteringOctaves = 3;
 float3 HeightFogSunPhases(float cosine)
 {
     float g = HeightFogParams1.w;
-    float scatterWeight = 0.5f * saturate(HeightFogParams4.x);
-    return float3(HeightFogPhase(cosine, g), scatterWeight * HeightFogPhase(cosine, g * 0.5f),
-                  scatterWeight * scatterWeight * HeightFogPhase(cosine, g * 0.25f));
+    float scatterWeight = 0.45f * saturate(HeightFogParams4.x);
+    return float3(HeightFogPhase(cosine, g), scatterWeight * HeightFogPhase(cosine, g * 0.48f),
+                  scatterWeight * scatterWeight * HeightFogPhase(cosine, g * 0.18f));
 }
 
 // 太陽光の応答：Σ 位相 × 霧の自己遮蔽 × 影。sunOpticalDepth は太陽側の霧の光学的厚さ、
 // sceneVisibility はシーンと雲の影（0..1）。
+// 1 次散乱は正確な指数減衰で鋭い光芒と影を描き、高次散乱は深い霧層の中でも
+// 日中の拡散光が完全に黒く潰れないよう減衰を緩和する。
 float HeightFogSunResponse(float3 phases, float sunOpticalDepth, float sceneVisibility)
 {
-    float response = phases.x * exp(-sunOpticalDepth) * sceneVisibility;
-    response += phases.y * exp(-0.5f * sunOpticalDepth) * lerp(sceneVisibility, 1.0f, 0.5f);
-    response += phases.z * exp(-0.25f * sunOpticalDepth) * lerp(sceneVisibility, 1.0f, 0.75f);
+    float directTransmission = exp(-sunOpticalDepth);
+    float secondTransmission = exp(-0.35f * min(sunOpticalDepth, 6.0f));
+    float multiTransmission = exp(-0.12f * min(sunOpticalDepth, 8.0f));
+    float response = phases.x * directTransmission * sceneVisibility;
+    response += phases.y * secondTransmission * lerp(sceneVisibility, 1.0f, 0.30f);
+    response += phases.z * multiTransmission * lerp(sceneVisibility, 1.0f, 0.55f);
     return response;
 }
 
@@ -154,11 +158,11 @@ static const float3 kHeightFogSkyDirections[kHeightFogSkySampleCount] = {
 // upperRadiance：上の方向の空の放射輝度の平均（空の明るさと HeightFogParams2.w を掛けた後）。
 float3 HeightFogAmbientFromSky(float3 upperRadiance, float3 towardSun, float3 sunIrradiance)
 {
-    const float groundAlbedo = 0.15f;
+    const float groundAlbedo = 0.12f;
     const float pi = 3.14159265f;
     float3 groundIrradiance = sunIrradiance * saturate(towardSun.y) + pi * upperRadiance;
     float3 lower = groundAlbedo / pi * groundIrradiance;
-    return 0.5f * (upperRadiance + lower);
+    return 0.58f * upperRadiance + 0.42f * lower;
 }
 
 // 点から光源方向へ、霧を抜けるまでの光学的厚さ（平均密度。むらは光の経路では平均化して扱う）。

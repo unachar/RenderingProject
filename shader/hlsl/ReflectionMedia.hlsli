@@ -62,10 +62,22 @@ float3 ReflectionHeightFogSource(float3 origin, float3 direction, float distance
 
     // 空と地表の照り返し（影を追わない光）と月。
     float3 upperSky = 0.0f;
+#if defined(SHADER_FORWARD_LIGHTING) && defined(SHADER_RAYTRACING)
+    // Sky directions and camera altitude are uniform across the wave. Rank
+    // only active pixels so even a partially covered quad evaluates all five.
+    const uint lanes = max(WaveActiveCountBits(true), 1u);
+    const uint rank = WavePrefixCountBits(true);
+    [loop] for (uint s = rank; s < kHeightFogSkySampleCount; s += lanes)
+    {
+        upperSky += EvaluatePhysicalSkyFast(kHeightFogSkyDirections[s], 0.01f, false);
+    }
+    upperSky = WaveActiveSum(upperSky);
+#else
     [unroll] for (int s = 0; s < kHeightFogSkySampleCount; ++s)
     {
         upperSky += EvaluatePhysicalSkyFast(kHeightFogSkyDirections[s], 0.01f, false);
     }
+#endif
     upperSky *= max(HeightFogParams2.w, 0.0f) / (float)kHeightFogSkySampleCount;
     float3 moonDirection = VirtualMoonDirection();
     float3 moonIrradiance =

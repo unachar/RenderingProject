@@ -6,7 +6,7 @@ SamplerState PointSampler : register(s0);
 
 cbuffer VelocityConstants : register(b4)
 {
-    float4x4 PrevViewProjection;
+    float4x4 PrevViewProjection; // Camera-relative clip-to-previous-clip reprojection matrix
     float2 RcpVelocitySize;
     float2 VelocityPadding;
 };
@@ -20,21 +20,9 @@ float4 EncodeVelocity(float2 velocity)
 float4 main(PSInputPostProcess input) : SV_Target
 {
     float depth = DepthTexture.SampleLevel(PointSampler, input.TexCoord, 0);
-    if (depth <= 0.0f)
-    {
-        // 無限遠の空はカメラの回転と投影ジッターに応答し、平行移動には応答しない。
-        float3 direction = ReconstructPostProcessViewRayCommon(input.TexCoord);
-        float4 previousSky = mul(float4(direction, 0.0f), PrevViewProjection);
-        if (previousSky.w <= 0.00001f)
-        {
-            return EncodeVelocity(0.0f);
-        }
-        float2 previousSkyUv = previousSky.xy / previousSky.w * float2(0.5f, -0.5f) + 0.5f;
-        return EncodeVelocity(input.TexCoord - previousSkyUv);
-    }
-
-    float3 worldPosition = ReconstructPostProcessWorldPositionCommon(input.TexCoord, depth);
-    float4 previousClip = mul(float4(worldPosition, 1.0f), PrevViewProjection);
+    float2 ndc = input.TexCoord * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+    float sampleDepth = max(depth, 0.0f);
+    float4 previousClip = mul(float4(ndc, sampleDepth, 1.0f), PrevViewProjection);
     if (previousClip.w <= 0.00001f)
     {
         return EncodeVelocity(0.0f);

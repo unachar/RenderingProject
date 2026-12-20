@@ -106,7 +106,7 @@ bool SimulationConfiguration::TryLoad(const string& key, const string& value)
         rays.RenderMode = Raytracing::Mode::Full;
         record >> rays.Enabled >> rays.Shadows >> rays.AmbientOcclusion >> rays.Samples;
         rays.Samples = clamp(rays.Samples, 1, 8);
-        rays.ShadowDistance = ReadFloat(record, 1.0f, 2000.0f);
+        rays.ShadowDistance = ReadFloat(record, 1.0f, 50000.0f);
         rays.AmbientRadius = ReadFloat(record, 0.05f, 10.0f);
         rays.NormalBias = ReadFloat(record, 0.001f, 0.1f);
         rays.SunAngularRadius = ReadFloat(record, 0.0f, 0.05f);

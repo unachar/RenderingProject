@@ -205,9 +205,13 @@ float3 TraceTransparentRadiance(float3 origin, float3 direction, float roughness
         float transmission = saturate(mesh.Optical.y);
         float3 normal = dot(hit.Normal, direction) < 0 ? hit.Normal : -hit.Normal;
         float metallic = saturate(mesh.Optical.w);
-        float3 indirect = SampleEnvironmentLatLong(normal, 1.0f) * hit.Color * (1 - metallic);
-        float3 shaded = GlassHitRadiance(hit, direction, true) + indirect;
-        radiance += throughput * hit.Opacity * (1 - transmission) * shaded;
+        // A fully transmitting layer only attenuates the ray to the next hit.
+        [branch] if (hit.Opacity > 0 && transmission < 1)
+        {
+            float3 indirect = SampleEnvironmentLatLong(normal, 1.0f) * hit.Color * (1 - metallic);
+            float3 shaded = GlassHitRadiance(hit, direction, true) + indirect;
+            radiance += throughput * hit.Opacity * (1 - transmission) * shaded;
+        }
         if (hit.Opacity >= 0.999f && transmission <= 0.001f)
             return radiance;
 
@@ -229,8 +233,6 @@ float3 TraceTransparentReflection(float3 position, float3 normal, float3 view, f
     float3 origin = position + N * bias;
     float alpha = roughness * roughness;
     float cone = max(alpha * 0.5f, 1.0f / max(ViewportSize.y, 1.0f));
-    float3 tangent = normalize(cross(abs(R.y) < 0.99f ? float3(0,1,0) : float3(1,0,0), R));
-    float3 bitangent = cross(R, tangent);
     // 光沢面（α < 0.1 ≒ roughness < 0.32）では 3 本のずれは高々 0.1 rad で、空は粗さでぼかした値を返し、
     // 物体への命中も cone で広げて読むので 1 本でほぼ同じ見た目になる。波の法線でレイがばらけると
     // 1 本ごとの追跡が重くなる（水面全体で約 3 倍の負荷）ため、ばらつきが見える粗い面だけ 3 本にする。
@@ -243,23 +245,26 @@ float3 TraceTransparentReflection(float3 position, float3 normal, float3 view, f
     float3 sum = 0;
     [loop] for (uint i = 0; i < count; ++i)
     {
-        float angle = 2.0943951f * i;
-        float3 offset = tangent * cos(angle) + bitangent * sin(angle);
-        float3 rayDir = count == 1u ? R : normalize(R + alpha * offset);
-        if (dot(rayDir, N) <= 0) rayDir = R;
+        float3 rayDir = R;
+        [branch] if (count > 1u)
+        {
+            float3 tangent = normalize(cross(abs(R.y) < 0.99f ? float3(0,1,0) : float3(1,0,0), R));
+            float3 bitangent = cross(R, tangent);
+            const float2 disk[3] = {float2(1, 0), float2(-0.5f, 0.8660254f), float2(-0.5f, -0.8660254f)};
+            rayDir = normalize(R + alpha * (tangent * disk[i].x + bitangent * disk[i].y));
+            if (dot(rayDir, N) <= 0) rayDir = R;
+        }
         float firstDistance;
         float3 radiance = TraceTransparentRadiance(origin, rayDir, roughness, cone, firstDistance);
-        if (firstDistance < 1e29f)
-        {
-            sum += ApplyReflectionMedia(origin, rayDir, firstDistance, cameraDistance, sunIrradiance, radiance);
-        }
-        else
-        {
-            // Only integrate the remaining sky distance after the camera-to-surface leg.
-            radiance = ApplyReflectionHeightFog(origin, rayDir, ReflectionSkyFogDistance(cameraDistance),
-                                               sunIrradiance, radiance, cameraDistance);
-            sum += ApplyReflectionSkyAtmosphere(origin, rayDir, cameraDistance, sunIrradiance, radiance);
-        }
+        // Reconverge sky and geometry rays before the shared fog and sky samples.
+        const bool sky = firstDistance >= 1e29f;
+        [branch] if (!sky)
+            radiance = ApplyReflectionAerialPerspective(origin, rayDir, firstDistance, radiance);
+        float fogDistance = sky ? ReflectionSkyFogDistance(cameraDistance) : firstDistance;
+        radiance = ApplyReflectionHeightFog(origin, rayDir, fogDistance, sunIrradiance, radiance, cameraDistance);
+        float skyRange = HeightFogParams4.y > 0.0f ? HeightFogParams4.z : 100.0f;
+        sum += ApplyReflectionAtmosphereMedium(origin, rayDir, sky ? skyRange : firstDistance,
+                                               cameraDistance, sunIrradiance, radiance, sky);
     }
     return sum / count;
 }

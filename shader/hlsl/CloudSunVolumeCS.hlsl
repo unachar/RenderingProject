@@ -56,10 +56,18 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThread : SV_GroupThreadID)
             float hi = min(upper, layer.Layer.y);
             if (hi > lo && layer.Layer.z > 0 && layer.Layer.w > 0)
             {
-                float y = (lo + hi) * 0.5;
-                float2 xz = base + (y - CloudSunGrid.z) * CloudSunLight.xy;
-                float rho = CloudLayerDensity(float3(xz.x, y, xz.y), layer, index);
-                tau += rho * (hi - lo) * distancePerHeight * CloudShape.w;
+                // A single height slice can span many cloud features at sunset.
+                float bins = clamp(distancePerHeight * 0.25, 1.0, 6.0);
+                float previous = lo;
+                [loop] for (uint j = 0; j < (uint)ceil(bins); ++j)
+                {
+                    float next = lerp(lo, hi, min((j + 1) / bins, 1.0));
+                    float y = (previous + next) * 0.5;
+                    float2 xz = base + (y - CloudSunGrid.z) * CloudSunLight.xy;
+                    float rho = CloudLayerDensity(float3(xz.x, y, xz.y), layer, index);
+                    tau += rho * (next - previous) * distancePerHeight * CloudShape.w;
+                    previous = next;
+                }
             }
         }
         // 消散は非負。保存上限に達した列の残りは密度を読まず、全境界を同じ上限値で埋める。
