@@ -21,6 +21,7 @@
 #include "texturemanager.h"
 #include "modelmanager.h"
 #include "scenefile.h"
+#include "scenejsoninput.h"
 #include "science/presentation/naturalscienceparameters.h"
 #include "science/matter/gasfield.h"
 #include "science/matter/mattersimulation.h"
@@ -3801,7 +3802,7 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
     bool parseOk = false;
     try
     {
-        parseOk = Json::parseFromStream(reader, stream, &root, &parseError);
+        parseOk = SceneFile::ParseJsonInput(stream, reader, root, parseError);
     }
     catch (const Json::Exception& error)
     {

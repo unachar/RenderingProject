@@ -27,7 +27,7 @@ def function(source, signature, indent=""):
     return source[start:end] + "\n"
 
 
-TEST = r"""
+TEST = f'#include "{(root / "source/scene/scenejsoninput.h").as_posix()}"\n' + r"""
 #include <json/json.h>
 #include <algorithm>
 #include <chrono>
