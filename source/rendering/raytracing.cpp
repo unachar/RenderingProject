@@ -2,6 +2,7 @@
 #include "dxccompiler.h"
 #include "gpumemorybudget.h"
 #include "raytracing.h"
+#include "dxrshadowmask.h"
 #include "editorvisibility.h"
 #include "raytracingscene.h"
 #include "rendererstate.h"
@@ -2799,9 +2800,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
             instance.InstanceID = static_cast<UINT>(instances.size());
             // ビット0は影の可視性。ビット1は AO と反射用に残す。
             // ガラスは専用の可視性ビットを使い、既存の AO/GI 判定は不透明物体としての意味を維持する。
-            // ビット3はマテリアル対応の影キャスター（アルファテスト / 透過率）。影レイ（RayShadowMaterial.hlsli）だけが
-            // 0x08 を含めて走査し、候補ごとにマテリアルを評価する。他のレイ（反射 / GI / AO / フォグ）は 0x08 を
-            // 見ないか RAY_FLAG_FORCE_OPAQUE で走査するので、これまでと同じ結果になる。
+            // bit3 は従来のマテリアル影全体。bit4/5 はアルファテスト / 透過率専用で、
+            // 片方だけを必要とする影レイは他方の候補シェーダーを起動しない。
             const bool shadowMaterial = materialShadowCaster(entry);
             if (entry.Transmission > 0.001f)
             {
@@ -2818,7 +2818,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             if (shadowMaterial)
             {
-                instance.InstanceMask |= 8;
+                instance.InstanceMask |= DxrShadowMask::MaterialInstanceBits(entry.ShadowMode);
                 instance.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
                 frame.HasTransmittanceShadowCasters |= entry.ShadowMode == 3u;
             }

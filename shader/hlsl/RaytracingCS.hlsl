@@ -65,12 +65,12 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
     ray.TMin = tMinOverride > 0.0f ? tMinOverride : (Distances.z * 0.25f);
     ray.TMax = distance;
     CountTelemetryRay(telemetryChannel);
-    // 太陽の影（マスク 0x01）：マテリアル対応が有効なら Masked のキャスター（0x08）も走査し、アルファテストで遮る。
+    // 太陽の影（マスク 0x01）：マテリアル対応が有効なら Masked のキャスター（0x10）も走査し、アルファテストで遮る。
     // 半透明（透過率）のキャスターはここでは通す（デノイズする可視性は 0 / 1 のまま。色はライティングで掛ける）
     [branch] if ((visibilityMask & 0x01u) != 0u && Stability.w > 0.5f)
     {
         float hitDistance;
-        RayShadowTraceMaterial(ray, RAY_SHADOW_MASK_OPAQUE | RAY_SHADOW_MASK_MATERIAL, RAY_SHADOW_EVALUATE_ALPHA_TEST,
+        RayShadowTraceMaterial(ray, DxrShadowMask::Opaque | DxrShadowMask::AlphaTest, RAY_SHADOW_EVALUATE_ALPHA_TEST,
                                closest, hitDistance);
         return hitDistance;
     }

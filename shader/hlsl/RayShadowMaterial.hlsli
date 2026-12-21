@@ -3,7 +3,7 @@
 // ============================================================================
 // マテリアル対応の DXR 影レイ
 //  ・Masked（アルファテスト）と半透明 / ガラス（透過率）の影キャスターを、シャドウマップではなく影レイで評価する
-//  ・キャスターは TLAS のインスタンスマスク 0x08 + FORCE_NON_OPAQUE（Raytracing::BuildScene）。
+//  ・キャスターは TLAS の共通マスク 0x08 と種類別の 0x10 / 0x20 + FORCE_NON_OPAQUE（Raytracing::BuildScene）。
 //    候補の三角形ごとに UV とベーステクスチャを読み、ラスターの ShadowMapPS / ShadowTransmissionPS と同じ式で評価する
 //  ・メッシュ情報 / 頂点 / インデックス / テクスチャはガラス表（space12〜14、インスタンス番号 = 表の番号）を使う
 // 使い方：RP_RAY_SHADOW_MATERIALS を定義し、表をルートシグネチャにバインドしたシェーダーだけが include する。
@@ -15,6 +15,7 @@
 #if defined(RP_RAY_SHADOW_MATERIALS) && (defined(SHADER_RAYTRACING) || defined(RSM_INSTANCE_COUNT))
 #include "PhysicalGlass.hlsli"
 #include "ClusterPrimitive.hlsli"
+#include "../../source/rendering/dxrshadowmask.h"
 
 #ifndef RSM_SCENE
 #define RSM_SCENE LightingScene
@@ -23,8 +24,6 @@
 #define RSM_INSTANCE_COUNT ((uint)SceneRayFlags.w)
 #endif
 
-#define RAY_SHADOW_MASK_OPAQUE 0x01u
-#define RAY_SHADOW_MASK_MATERIAL 0x08u
 #define RAY_SHADOW_MODE_ALPHA_TEST 2u
 #define RAY_SHADOW_MODE_TRANSMITTANCE 3u
 #define RAY_SHADOW_EVALUATE_ALPHA_TEST 1u
@@ -241,9 +240,9 @@ float3 RayShadowTraceMaterial(RayDesc ray, uint mask, uint modes, bool closest, 
 float3 RayShadowTraceColor(RayDesc ray, uint modes)
 {
     float hitDistance;
-    // 透過率だけを求めるとき（太陽の色付き透過率）は、マテリアルのキャスターだけを走査する
-    const uint mask = modes == RAY_SHADOW_EVALUATE_TRANSMITTANCE ? RAY_SHADOW_MASK_MATERIAL
-                                                                 : (RAY_SHADOW_MASK_OPAQUE | RAY_SHADOW_MASK_MATERIAL);
+    // 透過率だけを求めるとき（太陽の色付き透過率）は、透過率キャスターだけを走査する
+    const uint mask = modes == RAY_SHADOW_EVALUATE_TRANSMITTANCE ? DxrShadowMask::Transmittance
+                                                                 : (DxrShadowMask::Opaque | DxrShadowMask::Material);
     return RayShadowTraceMaterial(ray, mask, modes, false, hitDistance);
 }
 #endif
