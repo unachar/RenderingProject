@@ -79,6 +79,7 @@ Texture2D<float4> Source1 : register(t1);
 Texture2D<float4> Source2 : register(t2);
 Texture2D<float> SceneDepth : register(t3);
 Texture2D<float4> CloudScatteringTransmittance : register(t4); // RGB = 雲の散乱、A = 視線方向の透過率
+Texture2D<float4> FrameFlareVisibility : register(t5);
 RWTexture2D<float4> Destination : register(u0);
 SamplerState LinearClamp : register(s0);
 
@@ -488,7 +489,7 @@ float3 SourceLensFlare(float2 uv, FlareSource source, float visibility)
     return result * source.Color * (source.Intensity * visibility);
 }
 
-[numthreads(8, 8, 1)] void BloomCombine(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex) {
+float2 ReduceFlareVisibility(uint groupIndex) {
     // 太陽・月の可視度（グループ全体で円盤上の 64 点を分担）。早期 return より前に行う（バリアを全スレッドで通過させる）
     float2 sourceVisibility = 0.0f;
     if ((Flags & (16u | 64u)) != 0)
@@ -507,6 +508,10 @@ float3 SourceLensFlare(float2 uv, FlareSource source, float visibility)
         }
         sourceVisibility = (gs_SourceVisibility[0] / 64.0f) * float2(Sun.Visible, Moon.Visible);
     }
+    return sourceVisibility;
+}
+
+void CombineBloomPixel(uint3 id, float2 sourceVisibility) {
     if (any(id.xy >= DestinationSize))
     {
         return;
@@ -597,3 +602,25 @@ float3 SourceLensFlare(float2 uv, FlareSource source, float visibility)
 }
 
 
+
+// The disc visibility is shared by the entire view, not just an 8x8 tile.
+// The fallback keeps the same reduction and image math without needing a scratch texture.
+[numthreads(8, 8, 1)]
+void BloomCombine(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    CombineBloomPixel(id, ReduceFlareVisibility(groupIndex));
+}
+
+[numthreads(8, 8, 1)]
+void BloomVisibility(uint groupIndex : SV_GroupIndex)
+{
+    float2 visibility = ReduceFlareVisibility(groupIndex);
+    if (groupIndex == 0) Destination[uint2(0, 0)] = float4(visibility, 0, 0);
+}
+
+[numthreads(8, 8, 1)]
+void BloomCombineCached(uint3 id : SV_DispatchThreadID)
+{
+    if (all(id.xy < DestinationSize))
+        CombineBloomPixel(id, FrameFlareVisibility.Load(int3(0, 0, 0)).xy);
+}

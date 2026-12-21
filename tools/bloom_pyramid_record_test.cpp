@@ -12,25 +12,26 @@
 #include <vector>
 
 using UINT = unsigned;
-constexpr UINT kMaxBloomLevels = 8, kBloomTablesPerFrame = 17;
+constexpr UINT kMaxBloomLevels = 8, kBloomTablesPerFrame = 18;
 constexpr UINT kRead = 3, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE = 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS = 4;
 struct ID3D12Resource
 {
     std::array<UINT, 8> states{};
     std::array<std::string, 8> values{};
     UINT mips = 1;
-    ID3D12Resource* Get() { return this; }
+    bool available = true;
+    ID3D12Resource* Get() { return available ? this : nullptr; }
     void reset(UINT n, UINT state)
     {
         mips = n;
         states.fill(state);
         values.fill("");
     }
-} s_PostA, s_PostB, s_BloomDown, s_BloomUp, scene, depth, cloud;
+} s_PostA, s_PostB, s_BloomDown, s_BloomUp, s_FlareVisibility, scene, depth, cloud;
 struct Handle
 {
     Handle* Get() { return this; }
-} s_BloomRoot, s_BloomDownPso, s_BloomUpPso, s_BloomCombinePso, s_BloomHeap;
+} s_BloomRoot, s_BloomDownPso, s_BloomUpPso, s_BloomCombinePso, s_BloomCombineCachedPso, s_BloomVisibilityPso, s_BloomHeap;
 using ID3D12DescriptorHeap = Handle;
 UINT s_Width, s_Height, s_BloomWidth, s_BloomHeight, s_BloomLevels;
 struct Quality
@@ -101,6 +102,14 @@ struct ID3D12GraphicsCommandList
     {
         auto [out, m] = table.target;
         assert(m < out->mips && out->states[m] == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (pso == s_BloomVisibilityPso.Get()) {
+            assert(x == 1 && y == 1 && z == 1 && out == &s_FlareVisibility && m == 0);
+            assert(cb.Flags == flags && (flags & 80) && sample(3) == "depth");
+            if (flags & 128) assert(sample(4) == "C");
+            out->values[m] = "current";
+            ++vis;
+            return;
+        }
         assert(x == (cb.DestinationWidth + 7)/8 && y == (cb.DestinationHeight + 7)/8 && z == 1);
         if (pso == s_BloomDownPso.Get() || pso == s_BloomUpPso.Get()) {
             assert(cb.DestinationWidth == std::max(1u, s_BloomWidth >> m));
@@ -111,7 +120,10 @@ struct ID3D12GraphicsCommandList
             } else { ++down; }
             out->values[m] = node;
         } else {
-            assert(pso == s_BloomCombinePso.Get() && cb.Flags == flags);
+            assert(cb.Flags == flags);
+            assert(pso == s_BloomCombinePso.Get() || pso == s_BloomCombineCachedPso.Get());
+            if (pso == s_BloomCombineCachedPso.Get()) assert(vis == 1 && sample(5) == "current");
+            else assert(!vis && !table.srvs.at(5).first);
             assert(cb.RainIntensity == (quality.WeatherEnabled ? RenderQuality::GetScreenRain() : 0));
             assert(cb.SnowIntensity == (quality.WeatherEnabled ? RenderQuality::GetScreenSnow() : 0));
             assert(cb.WindX == RenderQuality::GetEffectiveWindX());
@@ -126,7 +138,7 @@ struct ID3D12GraphicsCommandList
     BloomConstants cb{};
     Table table;
     Handle* pso{};
-    UINT down{}, up{}, combine{}, flags{};
+    UINT down{}, up{}, combine{}, flags{}, vis{};
 };
 void Barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* r, UINT before, UINT after)
 {
@@ -150,7 +162,13 @@ int main()
         scene.reset(1, kRead); scene.values[0] = "S";
         cloud.reset(1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); cloud.values[0] = "C";
         s_PostA.reset(1, kRead); s_PostB.reset(1, kRead);
+        s_FlareVisibility.reset(1, kRead); depth.reset(1, kRead); depth.values[0] = "depth";
+        for (UINT path = 0; path < 3; ++path)
         for (UINT mode = 0; mode < 4; ++mode) for (UINT mask = 0; mask < 256; ++mask) {
+            s_Width = path == 1 ? 9u : 1919u;
+            s_Height = path == 1 ? 7u : 1079u;
+            s_FlareVisibility.available = path != 2;
+            s_FlareVisibility.values[0] = "stale-previous-view";
             isProcedural = mode != 0;
             simulatedWorldWeather = mode == 2 ? 256u : mode == 3 ? 768u : 0u;
             shelterExposure = mode >= 2 ? 0.0f : 1.0f;
@@ -179,6 +197,8 @@ int main()
             assert(cloud.states[0] == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             for (auto* tex : {&s_BloomDown,&s_BloomUp,&s_PostA,&s_PostB})
                 for (UINT m=0; m < tex->mips; ++m) assert(tex->states[m] == kRead);
+            assert(cmd.vis == ((cmd.flags & 80u) && path == 0 ? 1u : 0u));
+            assert(s_FlareVisibility.states[0] == kRead);
             ++count;
         }
     }

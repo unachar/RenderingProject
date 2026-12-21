@@ -41,7 +41,7 @@ constexpr auto ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 constexpr auto dest = D3D12_RESOURCE_STATE_COPY_DEST;
 constexpr auto src = D3D12_RESOURCE_STATE_COPY_SOURCE;
 ComPtr<ID3D12Device> s_Device;
-ComPtr<ID3D12Resource> cloudTex;
+ComPtr<ID3D12Resource> cloudTex, zeroConstants;
 ComPtr<ID3D12DescriptorHeap> s_EngineHeap;
 ComPtr<ID3D12Resource> s_PostA, s_PostB;
 UINT s_Width, s_Height, s_Increment;
@@ -57,6 +57,9 @@ struct Quality
 namespace RenderQuality
 {
     Quality value;
+    float GetScreenRain() { return value.RainIntensity; }
+    float GetScreenSnow() { return value.SnowFall; }
+    float GetEffectiveWindX() { return value.WindX; }
 
     const Quality& Get()
     {
@@ -101,6 +104,11 @@ struct Effects
 {
     static inline bool s_Available = true;
 #include "production.inl"
+    static UINT BindWeatherBloom(ID3D12GraphicsCommandList* cmd, UINT)
+    {
+        cmd->SetComputeRootConstantBufferView(4, zeroConstants->GetGPUVirtualAddress());
+        return 0;
+    }
 
     static FlareSourceConstants ComputeSunFlare(const Quality& q)
     {
@@ -124,24 +132,27 @@ using E = Effects;
 
 ComPtr<ID3D12RootSignature> root(bool bloom)
 {
-    CD3DX12_ROOT_PARAMETER p[4]{};
-    CD3DX12_DESCRIPTOR_RANGE range[2];
+    CD3DX12_ROOT_PARAMETER p[5]{};
+    CD3DX12_DESCRIPTOR_RANGE range[3];
     if (bloom)
     {
         p[0].InitAsConstants(20, 0);
         p[2].InitAsConstants(16, 1);
         p[3].InitAsConstants(16, 2);
+        p[4].InitAsConstantBufferView(3);
     }
     else
     {
         p[0].InitAsConstantBufferView(0);
+        p[2].InitAsConstantBufferView(9); // CloudMedium (disabled) in Composite.
+        range[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 34, 0, 13);
     }
-    range[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, bloom ? 5 : 7, 0, 0, 0);
-    range[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, bloom ? 1 : 6, 0, 0, bloom ? 5 : 7);
-    p[1].InitAsDescriptorTable(2, range);
+    range[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, bloom ? E::kBloomSrvCount : 7, 0, 0, 0);
+    range[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, bloom ? 1 : 6, 0, 0, bloom ? E::kBloomSrvCount : 7);
+    p[1].InitAsDescriptorTable(bloom ? 2 : 3, range);
     CD3DX12_STATIC_SAMPLER_DESC sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                                         D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-    CD3DX12_ROOT_SIGNATURE_DESC d(bloom ? 4 : 2, p, 1, &sampler);
+    CD3DX12_ROOT_SIGNATURE_DESC d(bloom ? 5 : 3, p, 1, &sampler);
     ComPtr<ID3DBlob> b, err;
     OK(D3D12SerializeRootSignature(&d, D3D_ROOT_SIGNATURE_VERSION_1, &b, &err));
     ComPtr<ID3D12RootSignature> r;
@@ -213,13 +224,22 @@ int main()
     OK(s_Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list)));
     OK(list->Close());
     s_Increment = s_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    s_EngineHeap = heap(13);
+    s_EngineHeap = heap(15);
+    zeroConstants = buffer(4096);
+    void* zero = nullptr;
+    OK(zeroConstants->Map(0, nullptr, &zero));
+    memset(zero, 0, 4096);
+    zeroConstants->Unmap(0, nullptr);
     auto r = root(false);
     auto composite = pipeline(r.Get(), "Composite"), resolve = pipeline(r.Get(), "Resolve");
     E::s_BloomRoot = root(true);
     E::s_BloomDownPso = pipeline(E::s_BloomRoot.Get(), "BloomDownsample");
     E::s_BloomUpPso = pipeline(E::s_BloomRoot.Get(), "BloomUpsample");
     E::s_BloomCombinePso = pipeline(E::s_BloomRoot.Get(), "BloomCombine");
+    E::s_BloomVisibilityPso = pipeline(E::s_BloomRoot.Get(), "BloomVisibility");
+    E::s_BloomCombineCachedPso = pipeline(E::s_BloomRoot.Get(), "BloomCombineCached");
+    CreateTexture(E::s_FlareVisibility,
+                  CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, 1), L"view visibility");
     E::s_BloomHeap = heap(E::kBloomTablesPerFrame * E::kBloomTableSize);
     E::s_BloomAvailable = E::s_BloomRequested = true;
     // The advance constants are zero except the full-resolution extent: disabled
@@ -232,7 +252,7 @@ int main()
         UINT width, height;
         bool singleLevel;
     };
-    const Extent extents[] = {{128, 72, false}, {127, 65, false}, {1, 1, true}, {15, 19, true}, {19, 15, true}};
+    const Extent extents[] = {{192, 96, false}, {128, 72, false}, {127, 65, false}, {1, 1, true}, {15, 19, true}, {19, 15, true}};
     for (bool alias : {false, true})
     {
         for (bool hdr : {false, true})
@@ -308,6 +328,8 @@ int main()
                 srv(4, nullptr);
                 srv(5, nullptr);
                 srv(6, s_PostA.Get());
+                srv(13, nullptr);
+                srv(14, nullptr);
                 for (UINT i = 0; i < 6; i++)
                 {
                     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
@@ -432,6 +454,7 @@ int main()
                             cmd->SetDescriptorHeaps(1, s_EngineHeap.GetAddressOf());
                             cmd->SetComputeRootSignature(r.Get());
                             cmd->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress());
+                            cmd->SetComputeRootConstantBufferView(2, zeroConstants->GetGPUVirtualAddress());
                             cmd->SetComputeRootDescriptorTable(1, s_EngineHeap->GetGPUDescriptorHandleForHeapStart());
                             for (int pass = 0; pass < 2; pass++)
                             {

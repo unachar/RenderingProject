@@ -328,6 +328,9 @@ class AdvancedEffects final
         s_BloomDownPso.Reset();
         s_BloomUpPso.Reset();
         s_BloomCombinePso.Reset();
+        s_BloomVisibilityPso.Reset();
+        s_BloomCombineCachedPso.Reset();
+        s_FlareVisibility.Reset();
         s_BloomHeap.Reset();
         s_WeatherBloomConstants.Reset();
         s_BloomDown.Reset();
@@ -813,13 +816,15 @@ class AdvancedEffects final
     static inline float s_LastExposureShown = 1.0f;
     // --- デュアルフィルターのブルーム / レンズフレア / 天候の重ね合わせ ---
     static constexpr UINT kMaxBloomLevels = 8;
-    static constexpr UINT kBloomTablesPerFrame = kMaxBloomLevels * 2 + 1;
-    static constexpr UINT kBloomSrvCount = 5;                  // 読み取り元レジスター：t0～t4（t4 = 雲の透過率）
+    static constexpr UINT kBloomTablesPerFrame = kMaxBloomLevels * 2 + 2;
+    static constexpr UINT kBloomSrvCount = 6;                  // t4 = cloud transmittance, t5 = per-view flare visibility
     static constexpr UINT kBloomTableSize = kBloomSrvCount + 1; // 書き込み先レジスター：u0
     static inline bool s_BloomAvailable = false;
     static inline bool s_BloomRequested = false;
     static inline ComPtr<ID3D12RootSignature> s_BloomRoot;
     static inline ComPtr<ID3D12PipelineState> s_BloomDownPso, s_BloomUpPso, s_BloomCombinePso;
+    static inline ComPtr<ID3D12PipelineState> s_BloomVisibilityPso, s_BloomCombineCachedPso;
+    static inline ComPtr<ID3D12Resource> s_FlareVisibility;
     static inline ComPtr<ID3D12DescriptorHeap> s_BloomHeap;
     static inline ComPtr<ID3D12Resource> s_BloomDown, s_BloomUp;
     static inline ComPtr<ID3D12Resource> s_WeatherBloomConstants;
@@ -1074,9 +1079,12 @@ class AdvancedEffects final
         {
             const char* Entry;
             ComPtr<ID3D12PipelineState>* Pipeline;
+            bool Optional = false;
         } entries[] = {{"BloomDownsample", &s_BloomDownPso},
                        {"BloomUpsample", &s_BloomUpPso},
-                       {"BloomCombine", &s_BloomCombinePso}};
+                       {"BloomCombine", &s_BloomCombinePso},
+                       {"BloomVisibility", &s_BloomVisibilityPso, true},
+                       {"BloomCombineCached", &s_BloomCombineCachedPso, true}};
 
         for (const auto& entry : entries)
         {
@@ -1089,6 +1097,7 @@ class AdvancedEffects final
             {
                 WriteGraphicsLog("Bloom: %s compile failed: %s\n", entry.Entry,
                                  errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+                if (entry.Optional) continue;
                 return false;
             }
             WriteGraphicsLog("Bloom: %s compiled (%s)\n", entry.Entry, native16 ? "native 16bit" : "32bit");
@@ -1098,8 +1107,15 @@ class AdvancedEffects final
             if (FAILED(
                     PersistentPsoCache::Compute(device, desc, *entry.Pipeline)))
             {
+                if (entry.Optional) continue;
                 return false;
             }
+        }
+        if (s_BloomVisibilityPso && s_BloomCombineCachedPso)
+        {
+            const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, 1);
+            if (!CreateTexture(s_FlareVisibility, desc, L"Bloom per-view flare visibility"))
+                WriteGraphicsLog("Bloom: optional visibility storage unavailable; using per-group reduction");
         }
         D3D12_DESCRIPTOR_HEAP_DESC heap{};
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -1429,21 +1445,16 @@ class AdvancedEffects final
                           (constants.RainIntensity > 0.001f ? 4u : 0u) | (constants.SnowIntensity > 0.001f ? 8u : 0u) |
                           (sunFlare.Visible > 0.0f ? 16u : 0u) | (diffusion ? 32u : 0u) |
                           (moonFlare.Visible > 0.0f ? 64u : 0u) | (cloud ? 128u : 0u) | worldWeatherFlags;
-        commands->SetPipelineState(s_BloomCombinePso.Get());
+        // Avoid an extra dispatch for tiny targets and when neither celestial flare is visible.
+        // Recompute per invocation: current view/depth/cloud and b1/b2 must all match.
+        const bool cachedFlare = (constants.Flags & (16u | 64u)) && s_FlareVisibility.Get() &&
+                                 ((s_Width + 7u) / 8u) * ((s_Height + 7u) / 8u) >= 256u;
+
         commands->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
         commands->SetComputeRoot32BitConstants(2, sizeof(sunFlare) / 4, &sunFlare, 0);
         commands->SetComputeRoot32BitConstants(3, sizeof(moonFlare) / 4, &moonFlare, 0);
-        const UINT flareMip = lensFlareEnabled ? (std::min)(2u, downLevels - 1) : 0u;
-        commands->SetComputeRootDescriptorTable(
-            1, WriteBloomTable(tableBase + 2 * kMaxBloomLevels,
-                               {{input, 0u},
-                                {dualBloom ? BloomResultResource() : nullptr, 0u},
-                                {lensFlareEnabled ? s_BloomDown.Get() : nullptr, flareMip},
-                                {depth, 0u},
-                                {cloud, 0u}},
-                               output, 0));
         {
-            D3D12_RESOURCE_BARRIER combineBegin[2]{};
+            D3D12_RESOURCE_BARRIER combineBegin[3]{};
             UINT combineBeginCount = 0;
             if (cloud)
             {
@@ -1453,8 +1464,32 @@ class AdvancedEffects final
             }
             combineBegin[combineBeginCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
                 output, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (cachedFlare)
+                combineBegin[combineBeginCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    s_FlareVisibility.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->ResourceBarrier(combineBeginCount, combineBegin);
         }
+        if (cachedFlare)
+        {
+            commands->SetPipelineState(s_BloomVisibilityPso.Get());
+            commands->SetComputeRootDescriptorTable(
+                1, WriteBloomTable(tableBase + 2 * kMaxBloomLevels + 1,
+                                   {{nullptr, 0u}, {nullptr, 0u}, {nullptr, 0u}, {depth, 0u}, {cloud, 0u}},
+                                   s_FlareVisibility.Get(), 0u));
+            commands->Dispatch(1, 1, 1);
+            Barrier(commands, s_FlareVisibility.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+        }
+        commands->SetPipelineState(cachedFlare ? s_BloomCombineCachedPso.Get() : s_BloomCombinePso.Get());
+        const UINT flareMip = lensFlareEnabled ? (std::min)(2u, downLevels - 1) : 0u;
+        commands->SetComputeRootDescriptorTable(
+            1, WriteBloomTable(tableBase + 2 * kMaxBloomLevels,
+                               {{input, 0u},
+                                {dualBloom ? BloomResultResource() : nullptr, 0u},
+                                {lensFlareEnabled ? s_BloomDown.Get() : nullptr, flareMip},
+                                {depth, 0u},
+                                {cloud, 0u},
+                                {cachedFlare ? s_FlareVisibility.Get() : nullptr, 0u}},
+                               output, 0));
         commands->Dispatch((s_Width + 7) / 8, (s_Height + 7) / 8, 1);
         {
             D3D12_RESOURCE_BARRIER combineEnd[2]{};

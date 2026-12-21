@@ -28,7 +28,12 @@ struct Quality {
     bool WeatherEnabled, DualBloom, LensFlare, SunFlare, Diffusion;
     float RainIntensity, SnowFall, DiffusionAmount;
 } quality;
-namespace RenderQuality { const Quality& Get() { return quality; } }
+namespace RenderQuality {
+    const Quality& Get() { return quality; }
+    float GetScreenRain() { return quality.RainIntensity; }
+    float GetScreenSnow() { return quality.SnowFall; }
+    UINT GetWeatherWorldFlags() { return 0; }
+}
 namespace RenderProfiler { struct ScopedEvent { ScopedEvent(const char*, void*) {} }; }
 namespace MegaLights { bool IsVolumetricGridActive() { return true; } }
 namespace GasVolumeTexture { bool gas; bool Wanted() { return gas; } }
@@ -110,9 +115,11 @@ def test_warp():
     dxc = root / "packages" / f"Microsoft.Direct3D.DXC.{version}" / "build/native/bin/x64/dxc.exe"
     production = (
         section("    static constexpr D3D12_RESOURCE_STATES kRead =", "    static constexpr UINT kFrames =")
-        + section("    static constexpr UINT kMaxBloomLevels =", "    static constexpr float kSunAngularRadius")
+        + section("    static constexpr UINT kMaxBloomLevels =", "    // b3: per-fence-slot upload")
+        + section("    static inline UINT s_BloomLevels =", "    static constexpr float kSunAngularRadius")
         + section("    static void Barrier(", "    static void UavBarrier(")
-        + section("    static bool EnsureBloomTargets()", "    static D3D12_CPU_DESCRIPTOR_HANDLE Cpu(")
+        + section("    static bool EnsureBloomTargets()", "    static UINT BindWeatherBloom(")
+        + section("    static UINT BloomMipSize(", "    static D3D12_CPU_DESCRIPTOR_HANDLE Cpu(")
         + section("    static bool IsDualBloomActive()", "    static void SetBloomRequested(")
     )
     arena = (root / "source/rendering/transientarena.h").read_text(encoding="utf-8-sig")
@@ -120,7 +127,7 @@ def test_warp():
         folder = Path(tmp)
         (folder / "production.inl").write_text(production, encoding="utf-8")
         (folder / "arena.inl").write_text(arena.replace('#include "pch.h"', ''), encoding="utf-8")
-        for entry in ("Composite", "Resolve", "BloomDownsample", "BloomUpsample", "BloomCombine"):
+        for entry in ("Composite", "Resolve", "BloomDownsample", "BloomUpsample", "BloomCombine", "BloomVisibility", "BloomCombineCached"):
             shader = "BloomCS.hlsl" if entry.startswith("Bloom") else "AdvancedEffectsCS.hlsl"
             subprocess.run([dxc, root / "shader/hlsl" / shader, "-T", "cs_6_5", "-E", entry,
                             "-HV", "2021", "-O3", "-Fo", folder / f"{entry}.dxil"], cwd=root, check=True)
