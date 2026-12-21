@@ -95,6 +95,21 @@ float4 RayShadowLoadTexture(uint instance, float2 uv)
     return RSM_TEXTURES[NonUniformResourceIndex(instance)].Load(int3(texel, mip));
 }
 
+// Match the original normal-length guards, including degenerate normals and transforms.
+float RayShadowIncidence(uint instance, float3 objectNormal, float3 direction)
+{
+    if (dot(objectNormal, objectNormal) > 1e-12f)
+    {
+        const float3 worldNormal = mul(float4(objectNormal, 0.0f), RSM_MESHES[instance].NormalToWorld).xyz;
+        const float lengthSquared = dot(worldNormal, worldNormal);
+        if (lengthSquared > 1e-12f)
+        {
+            return dot(worldNormal * rsqrt(lengthSquared), direction);
+        }
+    }
+    return 1.0f;
+}
+
 // 候補の三角形を評価する。true = 完全に遮る（コミットする）、false = 通す（transmittance に透過率を掛ける）
 // direction：影レイの方向（受光面 → ライト）
 // geometryIndex：候補の GeometryIndex（RT Clusters のクラスター内番号を元の三角形番号に戻すのに使う）
@@ -139,6 +154,8 @@ bool RayShadowEvaluateCandidate(uint instance, uint geometryIndex, uint primitiv
     // アルファテストには法線は不要。テクスチャがなければ UV も使わない。
     const bool needNormal = mode == RAY_SHADOW_MODE_TRANSMITTANCE && layout.x >= 24;
     const bool needUv = flags.y != 0u && layout.x >= 32;
+    const bool classifyBeforeTexture = needNormal && !twoSided && flags.y != 0u;
+    float cosIncident = 1.0f;
     float2 uv = 0.0f;
     float3 objectNormal = 0.0f;
     [branch] if (needNormal || needUv)
@@ -151,6 +168,16 @@ bool RayShadowEvaluateCandidate(uint instance, uint geometryIndex, uint primitiv
             {
                 objectNormal += asfloat(RSM_VERTICES[NonUniformResourceIndex(instance)].Load3(offsets[corner] + 12)) *
                                 weights[corner];
+            }
+        }
+        // A closed sheet's rejected back face contributes nothing regardless of
+        // its opacity. Use the interpolated shading normal, not triangle winding.
+        [branch] if (classifyBeforeTexture)
+        {
+            cosIncident = RayShadowIncidence(instance, objectNormal, direction);
+            if (cosIncident < 0.0f)
+            {
+                return false;
             }
         }
         if (needUv)
@@ -180,19 +207,13 @@ bool RayShadowEvaluateCandidate(uint instance, uint geometryIndex, uint primitiv
     {
         return false;
     }
-    float cosIncident = 1.0f;
-    if (dot(objectNormal, objectNormal) > 1e-12f)
+    // For the remaining cases preserve the original opacity-before-incidence order.
+    if (!classifyBeforeTexture)
     {
-        const float3 worldNormal = mul(float4(objectNormal, 0.0f), RSM_MESHES[instance].NormalToWorld).xyz;
-        const float lengthSquared = dot(worldNormal, worldNormal);
-        if (lengthSquared > 1e-12f)
+        cosIncident = RayShadowIncidence(instance, objectNormal, direction);
+        if (!twoSided && cosIncident < 0.0f)
         {
-            cosIncident = dot(worldNormal * rsqrt(lengthSquared), direction);
-            // 閉じた物体はライト側を向く面だけを数える（裏面まで掛けると二重に減衰する）。両面 / 薄板は両方
-            if (!twoSided && cosIncident < 0.0f)
-            {
-                return false;
-            }
+            return false;
         }
     }
     const float4 optical = RSM_MESHES[instance].Optical;
