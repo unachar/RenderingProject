@@ -1,0 +1,171 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <type_traits>
+#include <vector>
+
+using namespace std;
+using UINT = uint32_t;
+using UINT64 = uint64_t;
+using D3D12_GPU_VIRTUAL_ADDRESS = uintptr_t;
+struct RendererState {
+    static constexpr UINT g_kFRAME_COUNT = 3, g_kMAX_SHADER_LIGHTS = 160, g_kMAX_LIGHT_TILE_COUNT = 129600,
+        g_kMAX_LIGHTS_PER_TILE = 8;
+};
+struct ID3D12GraphicsCommandList;
+struct LightInstanceBuilder {
+    struct Input { array<UINT, 4> TileBounds{}, Metadata{}; bool operator==(const Input&) const = default; };
+    static bool IsAvailable() { return true; }
+    static void BeginFrame(UINT);
+    static void OnFrameExecuted(UINT);
+    static bool Build(ID3D12GraphicsCommandList*, UINT, const vector<Input>&, UINT, UINT, UINT);
+};
+using Input = LightInstanceBuilder::Input;
+struct Resource {
+    array<Input,160> data{};
+    uintptr_t GetGPUVirtualAddress() { return reinterpret_cast<uintptr_t>(this); }
+};
+struct Ptr {
+    Resource res{};
+    Resource* operator->() { return &res; }
+    Resource* Get() { return &res; }
+};
+Ptr g_RootSignature, g_PipelineState, g_Input[3], g_TileIndices[3], g_VolumetricIndices[3], g_Counters[3];
+bool g_OutputInShaderRead[3]{};
+Input* g_MappedInput[3]{g_Input[0]->data.data(),g_Input[1]->data.data(),g_Input[2]->data.data()};
+enum { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+struct D3D12_RESOURCE_BARRIER { Resource* resource; int from, to; };
+struct CD3DX12_RESOURCE_BARRIER {
+    static D3D12_RESOURCE_BARRIER Transition(Resource* r, int from, int to) { return {r,from,to}; }
+};
+struct Packet {
+    UINT w{}, h{}, budget{};
+    vector<Input> lights;
+    bool operator==(const Packet&) const = default;
+};
+// Record the real shader's full read footprint, rather than a hash or an approximation of coverage.
+struct ID3D12GraphicsCommandList {
+    Resource* source{};
+    UINT slot{}, barriers{}, dispatches{}, commands{};
+    uint64_t groups{};
+    array<UINT,8> c{};
+    array<Packet,3> committed{}, recorded{};
+    array<bool,3> dirty{}, submittedRead{}, recordedRead{};
+    void SetComputeRootSignature(Resource*) { ++commands; }
+    void SetPipelineState(Resource*) { ++commands; }
+    void SetComputeRootShaderResourceView(UINT,uintptr_t a) { ++commands; source=reinterpret_cast<Resource*>(a); }
+    void SetComputeRootUnorderedAccessView(UINT root,uintptr_t a) {
+        ++commands;
+        if(root!=1) return;
+        slot=3;
+        for(UINT i=0;i<3;++i) if(a==g_TileIndices[i]->GetGPUVirtualAddress()) slot=i;
+        assert(slot<3);
+    }
+    void SetComputeRoot32BitConstants(UINT root,UINT count,const void* values,UINT offset) {
+        ++commands; assert(root==4 && count==8 && !offset); memcpy(c.data(),values,sizeof(c));
+    }
+    void ResourceBarrier(UINT n,const D3D12_RESOURCE_BARRIER* b) {
+        ++commands; barriers+=n; assert(n==2 && b[0].from!=b[0].to && b[1].from==b[0].from && b[1].to==b[0].to);
+        UINT i=0; while(i<3 && g_TileIndices[i].Get()!=b[0].resource) ++i;
+        assert(i<3 && b[1].resource==g_VolumetricIndices[i].Get());
+        assert(recordedRead[i]==(b[0].from==D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+        recordedRead[i]=(b[0].to==D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+    void Dispatch(UINT x,UINT y,UINT z) {
+        ++commands; ++dispatches; groups+=x;
+        assert(!recordedRead[slot]);
+        assert(source==g_Input[slot].Get() && x==(c[1]*c[2]+63)/64 && y==1 && z==1);
+        assert(c[0]<=160 && c[4]==1 && c[5]==160 && c[6]==8);
+        recorded[slot]={c[1],c[2],c[3],{source->data.begin(),source->data.begin()+c[0]}};
+        dirty[slot]=true;
+    }
+    void Execute(UINT i) {
+        if(dirty[i]) committed[i]=recorded[i];
+        submittedRead[i]=recordedRead[i]; dirty[i]=false; LightInstanceBuilder::OnFrameExecuted(i);
+    }
+    void Abandon(UINT i) { recordedRead[i]=submittedRead[i]; dirty[i]=false; }
+};
+// INSERT SNAPSHOT
+// INSERT BUILD
+
+int main() {
+    ID3D12GraphicsCommandList list;
+    mt19937 rng(572126);
+    vector<Input> lights(160);
+    for(auto& input:lights) {
+        for(auto& word:input.TileBounds) word=static_cast<UINT>(rng());
+        for(auto& word:input.Metadata) word=static_cast<UINT>(rng());
+    }
+    array<Packet,3> oracle;
+    array<bool,3> valid{};
+    unsigned cases=0;
+    auto draw=[&](UINT slot, UINT w, UINT h, UINT budget, const vector<Input>& src, bool execute=true) {
+        LightInstanceBuilder::BeginFrame(slot);
+        const Packet expected{w,h,budget,{src.begin(),src.begin()+min<size_t>(160,src.size())}};
+        const bool hit=valid[slot] && expected==oracle[slot];
+        const auto commands=list.commands;
+        assert(LightInstanceBuilder::Build(&list,slot,src,w,h,budget));
+        assert((list.commands==commands)==hit);
+        if(execute) {
+            list.Execute(slot); assert(list.committed[slot]==expected); oracle[slot]=expected; valid[slot]=true;
+        } else {
+            list.Abandon(slot); if(!hit) valid[slot]=false;
+        }
+        ++cases;
+    };
+    for(UINT f=0;f<300;++f) draw(f%3,120,68,8,lights);
+    assert(list.dispatches==3 && list.groups==384 && list.barriers==6);
+    printf("Static FHD: 300 -> %u dispatches; 38400 -> %llu groups; 1194 -> %u transitions.\n",
+           list.dispatches,static_cast<unsigned long long>(list.groups),list.barriers);
+
+    // Recreate an initially COMMON slot. Its first recorded UAV->read did not execute.
+    g_GridSnapshots[0]=GridSnapshot{}; g_OutputInShaderRead[0]=false;
+    list.recordedRead[0]=list.submittedRead[0]=false; valid[0]=false;
+    draw(0,120,68,8,lights,false);
+    LightInstanceBuilder::BeginFrame(0); list.Execute(0); // empty list may not publish the abandoned write
+    draw(0,120,68,8,lights);
+    // An intermediate external-compute submit publishes the first key before the list resumes.
+    const auto kept=list.commands;
+    assert(LightInstanceBuilder::Build(&list,0,lights,120,68,8));
+    list.Execute(0); // split submit; no re-dispatch needed
+    assert(list.commands==kept);
+    assert(LightInstanceBuilder::Build(&list,0,lights,120,68,3));
+    list.Abandon(0); valid[0]=false;
+    draw(0,120,68,8,lights); // rebuild old submitted contents, with the correct read->UAV barrier
+    for(UINT n:{0u,1u,2u,7u,159u}) for(UINT field=0;field<8;++field) {
+        auto changed=lights; auto& in=changed[n]; (field<4?in.TileBounds[field]:in.Metadata[field-4])^=1;
+        draw(1,120,68,8,changed); draw(1,120,68,8,changed); draw(1,120,68,8,lights);
+    }
+    auto tail=lights;tail.push_back(Input{}); draw(2,120,68,8,tail);tail.back().Metadata[0]=9;draw(2,120,68,8,tail);
+    auto swapped=lights;swap(swapped.front(),swapped.back()); draw(2,120,68,8,swapped);
+    draw(0,68,120,8,lights);draw(0,120,68,7,lights);draw(0,120,67,8,lights);draw(0,120,68,8,lights);
+    draw(0,120,68,8,{},false);draw(0,120,68,8,{});draw(0,120,68,8,{});
+    // A second build in one command list may replace the first result. Only the final one is published.
+    for(bool submit:{false,true}) {
+        LightInstanceBuilder::BeginFrame(0);
+        assert(LightInstanceBuilder::Build(&list,0,lights,120,68,8));
+        assert(LightInstanceBuilder::Build(&list,0,swapped,120,68,8));
+        if(submit) { list.Execute(0); oracle[0]={120,68,8,swapped};valid[0]=true; }
+        else { list.Abandon(0);valid[0]=false; }
+        draw(0,120,68,8,swapped);
+    }
+    // An abandoned build followed by an empty command list must not publish the abandoned snapshot.
+    draw(0,120,68,5,{},false); LightInstanceBuilder::BeginFrame(0); list.Execute(0); draw(0,120,68,5,{});
+    assert(!LightInstanceBuilder::Build(nullptr,0,lights,120,68,8));
+    assert(!LightInstanceBuilder::Build(&list,0,lights,0,68,8));
+    assert(!LightInstanceBuilder::Build(&list,0,lights,120,0,8));
+    assert(!LightInstanceBuilder::Build(&list,0,lights,501,501,8));
+    for(unsigned f=0;f<4096;++f) {
+        unsigned slot=f%3;
+        if(rng()%5 && valid[slot]) {
+            const auto p=oracle[slot];draw(slot,p.w,p.h,p.budget,p.lights);continue;
+        }
+        auto sampled=lights;sampled.resize(rng()%165);unsigned w=1+rng()%120,h=1+rng()%68,b=rng()%9;
+        draw(slot,w,h,b,sampled,rng()%17!=0);
+    }
+    printf("%u recording/retention cases: submitted packets equal full rebuilds; %u real dispatches.\n",cases,list.dispatches);
+}

@@ -10,6 +10,7 @@
 #include "renderconfiguration.h"
 #include "graphicsdevice.h"
 #include "lightingresources.h"
+#include "lightinstancebuilder.h"
 #include "texturemanager.h"
 #include "materialmanager.h"
 #include "materialgraphshader.h"
@@ -49,6 +50,7 @@ void RenderFrame::BeginDraw()
 
     m_CommandAllocator[m_FrameIndex]->Reset();
     m_CommandList->Reset(m_CommandAllocator[m_FrameIndex].Get(), nullptr);
+    LightInstanceBuilder::BeginFrame(m_FrameIndex);
     RenderProfiler::BeginFrame(m_Device.Get(), m_CommandQueue.Get(), m_CommandList.Get(), m_FrameIndex);
     {
         RenderProfiler::ScopedEvent profile("Texture Streaming / Material Updates", m_CommandList.Get());
@@ -209,6 +211,7 @@ void RenderFrame::EndDraw()
 
     ID3D12CommandList* ppCommandLists[] = {m_CommandList.Get()};
     m_CommandQueue->ExecuteCommandLists(_countof(ppCommandLists), ppCommandLists);
+    LightInstanceBuilder::OnFrameExecuted(m_FrameIndex);
     UnifiedField::FieldMeshEditorBake::OnFrameExecuted();
 
     const UINT syncInterval = static_cast<UINT>(World::IsVSyncEnabled());

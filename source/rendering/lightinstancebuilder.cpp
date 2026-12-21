@@ -1,4 +1,7 @@
 #include "pch.h"
+#include <array>
+#include <cstring>
+#include <type_traits>
 #include "lightinstancebuilder.h"
 #include "rendererstate.h"
 #include "renderprofiler.h"
@@ -13,6 +16,44 @@ static ComPtr<ID3D12Resource> g_VolumetricIndices[RendererState::g_kFRAME_COUNT]
 static ComPtr<ID3D12Resource> g_Counters[RendererState::g_kFRAME_COUNT];
 LightInstanceBuilder::Input* g_MappedInput[RendererState::g_kFRAME_COUNT]{};
 static bool g_OutputInShaderRead[RendererState::g_kFRAME_COUNT]{};
+
+namespace
+{
+    // Input is exactly the 8 DWORDs read by LightInstanceBuilderCS. Compare CPU-owned memory,
+    // never the write-combined upload heap; no hash collision may hide a changed tile.
+    using LightInput = LightInstanceBuilder::Input;
+    static_assert(sizeof(LightInput) == 8 * sizeof(uint32_t) && std::is_trivially_copyable_v<LightInput>);
+
+    enum class GridStatus { Empty, Recorded, Submitted };
+
+    struct GridSnapshot
+    {
+        GridStatus Status = GridStatus::Empty;
+        bool SubmittedInShaderRead = false;
+        UINT Width = 0, Height = 0, Slots = 0, Count = 0;
+        std::array<LightInput, RendererState::g_kMAX_SHADER_LIGHTS> Lights{};
+
+        bool Matches(UINT width, UINT height, UINT slots, UINT count, const LightInput* lights) const
+        {
+            return Status == GridStatus::Submitted && Width == width && Height == height && Slots == slots &&
+                   Count == count && (count == 0 || std::memcmp(Lights.data(), lights, count * sizeof(*lights)) == 0);
+        }
+
+        void Record(UINT width, UINT height, UINT slots, UINT count, const LightInput* lights)
+        {
+            Width = width;
+            Height = height;
+            Slots = slots;
+            Count = count;
+            if (count)
+            {
+                std::memcpy(Lights.data(), lights, count * sizeof(*lights));
+            }
+            Status = GridStatus::Recorded;
+        }
+    };
+    GridSnapshot g_GridSnapshots[RendererState::g_kFRAME_COUNT];
+}
 
 bool CreateBuffer(UINT64 size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
                   ComPtr<ID3D12Resource>& output)
@@ -99,6 +140,8 @@ void LightInstanceBuilder::Shutdown()
         g_VolumetricIndices[frame].Reset();
         g_Counters[frame].Reset();
         g_OutputInShaderRead[frame] = false;
+        g_GridSnapshots[frame].Status = GridStatus::Empty;
+        g_GridSnapshots[frame].SubmittedInShaderRead = false;
     }
     g_PipelineState.Reset();
     g_RootSignature.Reset();
@@ -108,6 +151,28 @@ void LightInstanceBuilder::Shutdown()
 bool LightInstanceBuilder::IsAvailable()
 {
     return g_Device && g_RootSignature && g_PipelineState;
+}
+
+void LightInstanceBuilder::BeginFrame(UINT frameIndex)
+{
+    // If a command list was abandoned before execution, its upload key is not a GPU result.
+    frameIndex %= RendererState::g_kFRAME_COUNT;
+    auto& snapshot = g_GridSnapshots[frameIndex];
+    if (snapshot.Status == GridStatus::Recorded)
+    {
+        g_OutputInShaderRead[frameIndex] = snapshot.SubmittedInShaderRead;
+        snapshot.Status = GridStatus::Empty;
+    }
+}
+
+void LightInstanceBuilder::OnFrameExecuted(UINT frameIndex)
+{
+    auto& snapshot = g_GridSnapshots[frameIndex % RendererState::g_kFRAME_COUNT];
+    if (snapshot.Status == GridStatus::Recorded)
+    {
+        snapshot.SubmittedInShaderRead = true;
+        snapshot.Status = GridStatus::Submitted;
+    }
 }
 
 bool LightInstanceBuilder::Build(ID3D12GraphicsCommandList* commandList, UINT frameIndex, const vector<Input>& inputs,
@@ -120,6 +185,13 @@ bool LightInstanceBuilder::Build(ID3D12GraphicsCommandList* commandList, UINT fr
     }
     frameIndex %= RendererState::g_kFRAME_COUNT;
     const UINT lightCount = min(static_cast<UINT>(inputs.size()), RendererState::g_kMAX_SHADER_LIGHTS);
+    // Tile and fog indices depend on this packet alone, not on lighting colour or animation.
+    // Each swap-chain slot owns its outputs and is fenced by RenderFrame before reuse.
+    auto& snapshot = g_GridSnapshots[frameIndex];
+    if (snapshot.Matches(tileCountX, tileCountY, slotsPerTile, lightCount, inputs.data()))
+    {
+        return true;
+    }
     if (lightCount > 0)
     {
         memcpy(g_MappedInput[frameIndex], inputs.data(), lightCount * sizeof(Input));
@@ -164,6 +236,7 @@ bool LightInstanceBuilder::Build(ID3D12GraphicsCommandList* commandList, UINT fr
                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
     commandList->ResourceBarrier(2, toRead);
     g_OutputInShaderRead[frameIndex] = true;
+    snapshot.Record(tileCountX, tileCountY, slotsPerTile, lightCount, inputs.data());
     return true;
 }
 

@@ -1204,6 +1204,7 @@ void GraphicsDevice::SubmitForExternalCompute()
     }
     ID3D12CommandList* lists[] = {m_CommandList.Get()};
     m_CommandQueue->ExecuteCommandLists(1, lists);
+    LightInstanceBuilder::OnFrameExecuted(m_FrameIndex);
     if (!CheckDeviceHealth(m_CommandList->Reset(m_CommandAllocator[m_FrameIndex].Get(), nullptr),
                            "OptiX command list reset"))
     {
