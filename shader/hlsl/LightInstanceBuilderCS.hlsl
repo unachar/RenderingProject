@@ -23,6 +23,42 @@ cbuffer BuilderConstants : register(b0)
 
 groupshared LightInstanceInput g_Instances[160];
 
+void TryTileLight(uint light, uint2 tile, uint maxSlots, uint tileBase,
+                  inout uint written, inout uint physicalCount, inout uint decalCount)
+{
+    LightInstanceInput instance = g_Instances[light];
+    uint slotBegin = instance.Metadata.y;
+    uint slotEnd = min(instance.Metadata.z, maxSlots);
+    if (slotBegin >= slotEnd)
+    {
+        return;
+    }
+    if (any(tile < instance.TileBounds.xy) || any(tile > instance.TileBounds.zw))
+    {
+        return;
+    }
+    uint categoryBudget = slotEnd - slotBegin;
+    if (slotBegin == 0u)
+    {
+        if (physicalCount >= categoryBudget)
+        {
+            return;
+        }
+        ++physicalCount;
+    }
+    else
+    {
+        if (decalCount >= categoryBudget)
+        {
+            return;
+        }
+        ++decalCount;
+    }
+    // 各スレッドは自身のタイルだけを書く。選択順のまま出力して一時配列と再走査を省く。
+    TileLightIndices[tileBase + written] = instance.Metadata.x;
+    ++written;
+}
+
 [numthreads(64, 1, 1)] void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_GroupID) {
     uint index = dispatchThreadId.x;
     uint tileElementCount = TileCountX * TileCountY * TileStride;
@@ -100,44 +136,30 @@ groupshared LightInstanceInput g_Instances[160];
     uint decalCount = 0u;
     // 物理ライトとデカールライトをそれぞれ予算上限まで先頭から連続配置し、空き先頭に番兵 0xffffffffu を書く。
     // これによりシェーダー側は番兵で即 break でき、不要スロットへの VRAM 書き込みも省ける。
+#if defined(LIGHT_GRID_BANDS)
+    // Two conservative bitsets, in the same 32-byte layout as Instances. Intersect
+    // them and visit set bits in ascending order: priority and category budgets stay exact.
+    const LightInstanceInput xBand = Instances[160u + tile.x * 32u / TileCountX];
+    const LightInstanceInput yBand = Instances[192u + tile.y * 32u / TileCountY];
+    const uint4 candidates = xBand.TileBounds & yBand.TileBounds;
+    const uint lastWord = xBand.Metadata.x & yBand.Metadata.x;
+    [loop] for (uint word = 0u; word < (lightCount + 31u) / 32u && written < writeLimit; ++word)
+    {
+        uint mask = word == 4u ? lastWord : candidates[word & 3u];
+        [loop] while (mask != 0u && written < writeLimit)
+        {
+            uint light = word * 32u + (uint)firstbitlow(mask);
+            mask &= mask - 1u;
+            TryTileLight(light, tile, maxSlots, tileBase, written, physicalCount, decalCount);
+        }
+    }
+#else
     [loop] for (uint light = 0u; light < lightCount; ++light)
     {
-        if (written >= writeLimit)
-        {
-            break;
-        }
-        LightInstanceInput instance = g_Instances[light];
-        uint slotBegin = instance.Metadata.y;
-        uint slotEnd = min(instance.Metadata.z, maxSlots);
-        if (slotBegin >= slotEnd)
-        {
-            continue;
-        }
-        if (any(tile < instance.TileBounds.xy) || any(tile > instance.TileBounds.zw))
-        {
-            continue;
-        }
-        uint categoryBudget = slotEnd - slotBegin;
-        if (slotBegin == 0u)
-        {
-            if (physicalCount >= categoryBudget)
-            {
-                continue;
-            }
-            ++physicalCount;
-        }
-        else
-        {
-            if (decalCount >= categoryBudget)
-            {
-                continue;
-            }
-            ++decalCount;
-        }
-        // 各スレッドは自身のタイルだけを書く。選択順のまま出力して一時配列と再走査を省く。
-        TileLightIndices[tileBase + written] = instance.Metadata.x;
-        ++written;
+        if (written >= writeLimit) break;
+        TryTileLight(light, tile, maxSlots, tileBase, written, physicalCount, decalCount);
     }
+#endif
     if (written < TileStride)
     {
         TileLightIndices[tileBase + written] = 0xffffffffu;

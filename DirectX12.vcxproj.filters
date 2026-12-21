@@ -836,6 +836,9 @@
     <ClInclude Include="source\rendering\lightinstancebuilder.h">
       <Filter>rendering</Filter>
     </ClInclude>
+    <ClInclude Include="source\rendering\lightgridbands.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
     <ClInclude Include="External\FidelityFX-FSR\ffx_a.h">
       <Filter>External\FidelityFX-FSR</Filter>
     </ClInclude>

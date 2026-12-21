@@ -3,19 +3,21 @@
 #include <cstring>
 #include <type_traits>
 #include "lightinstancebuilder.h"
+#include "lightgridbands.h"
 #include "rendererstate.h"
 #include "renderprofiler.h"
 #include "persistentpsocache.h"
 
 static ComPtr<ID3D12Device> g_Device;
 static ComPtr<ID3D12RootSignature> g_RootSignature;
-static ComPtr<ID3D12PipelineState> g_PipelineState;
+static ComPtr<ID3D12PipelineState> g_PipelineState, g_SparsePipelineState;
 static ComPtr<ID3D12Resource> g_Input[RendererState::g_kFRAME_COUNT];
 static ComPtr<ID3D12Resource> g_TileIndices[RendererState::g_kFRAME_COUNT];
 static ComPtr<ID3D12Resource> g_VolumetricIndices[RendererState::g_kFRAME_COUNT];
 static ComPtr<ID3D12Resource> g_Counters[RendererState::g_kFRAME_COUNT];
 LightInstanceBuilder::Input* g_MappedInput[RendererState::g_kFRAME_COUNT]{};
 static bool g_OutputInShaderRead[RendererState::g_kFRAME_COUNT]{};
+static bool g_SparseUploadUsed[RendererState::g_kFRAME_COUNT]{};
 
 namespace
 {
@@ -100,7 +102,18 @@ bool LightInstanceBuilder::Initialize(ID3D12Device* device)
         return false;
     }
 
-    const UINT64 inputSize = sizeof(Input) * RendererState::g_kMAX_SHADER_LIGHTS;
+    // Optional acceleration: old shader caches and devices without this PSO retain the exact base path.
+    ComPtr<ID3DBlob> sparseShader;
+    if (SUCCEEDED(D3DReadFileToBlob(L"shader/hlsl/build/LightInstanceSparseBuilderCS.cso", &sparseShader)))
+    {
+        pso.CS = CD3DX12_SHADER_BYTECODE(sparseShader.Get());
+        PersistentPsoCache::Compute(device, pso, g_SparsePipelineState);
+    }
+
+    static_assert(RendererState::g_kMAX_SHADER_LIGHTS == LightGridBands::MaxLights);
+    static_assert(RendererState::g_kMAX_LIGHTS_PER_TILE == LightGridBands::MaxSlots);
+    const UINT64 linearBytes = sizeof(Input) * RendererState::g_kMAX_SHADER_LIGHTS;
+    const UINT64 inputSize = linearBytes + (g_SparsePipelineState ? linearBytes + sizeof(LightGridBands::Bands) : 0);
     const UINT64 tileSize = static_cast<UINT64>(RendererState::g_kMAX_LIGHT_TILE_COUNT) *
                             RendererState::g_kMAX_LIGHTS_PER_TILE * sizeof(uint32_t);
     const UINT64 volumetricSize = RendererState::g_kMAX_SHADER_LIGHTS * sizeof(uint32_t);
@@ -140,9 +153,11 @@ void LightInstanceBuilder::Shutdown()
         g_VolumetricIndices[frame].Reset();
         g_Counters[frame].Reset();
         g_OutputInShaderRead[frame] = false;
+        g_SparseUploadUsed[frame] = false;
         g_GridSnapshots[frame].Status = GridStatus::Empty;
         g_GridSnapshots[frame].SubmittedInShaderRead = false;
     }
+    g_SparsePipelineState.Reset();
     g_PipelineState.Reset();
     g_RootSignature.Reset();
     g_Device.Reset();
@@ -157,6 +172,7 @@ void LightInstanceBuilder::BeginFrame(UINT frameIndex)
 {
     // If a command list was abandoned before execution, its upload key is not a GPU result.
     frameIndex %= RendererState::g_kFRAME_COUNT;
+    g_SparseUploadUsed[frameIndex] = false;
     auto& snapshot = g_GridSnapshots[frameIndex];
     if (snapshot.Status == GridStatus::Recorded)
     {
@@ -179,7 +195,7 @@ bool LightInstanceBuilder::Build(ID3D12GraphicsCommandList* commandList, UINT fr
                                  UINT tileCountX, UINT tileCountY, UINT slotsPerTile)
 {
     if (!commandList || !IsAvailable() || tileCountX == 0 || tileCountY == 0 ||
-        tileCountX * tileCountY > RendererState::g_kMAX_LIGHT_TILE_COUNT)
+        static_cast<UINT64>(tileCountX) * tileCountY > RendererState::g_kMAX_LIGHT_TILE_COUNT)
     {
         return false;
     }
@@ -192,9 +208,25 @@ bool LightInstanceBuilder::Build(ID3D12GraphicsCommandList* commandList, UINT fr
     {
         return true;
     }
+    // Reserve a private range until this fenced slot is reused. If another grid has
+    // to be recorded in this frame (also after an OptiX split), use the linear range;
+    // it cannot overwrite the masks/lights referenced by the earlier sparse dispatch.
+    const bool sparse = g_SparsePipelineState && !g_SparseUploadUsed[frameIndex] &&
+                        LightGridBands::Useful(inputs.data(), lightCount, tileCountX, tileCountY, slotsPerTile,
+                                               RendererState::g_kMAX_LIGHTS_PER_TILE);
+    const UINT64 uploadOffset = sparse ? sizeof(Input) * LightGridBands::MaxLights : 0;
+    auto* packet = reinterpret_cast<std::uint8_t*>(g_MappedInput[frameIndex]) + uploadOffset;
     if (lightCount > 0)
     {
-        memcpy(g_MappedInput[frameIndex], inputs.data(), lightCount * sizeof(Input));
+        std::memcpy(packet, inputs.data(), lightCount * sizeof(Input));
+    }
+    if (sparse)
+    {
+        LightGridBands::Bands bands;
+        LightGridBands::Build(inputs.data(), lightCount, tileCountX, tileCountY, RendererState::g_kMAX_LIGHTS_PER_TILE,
+                              bands);
+        std::memcpy(packet + sizeof(Input) * LightGridBands::MaxLights, bands.data(), sizeof(bands));
+        g_SparseUploadUsed[frameIndex] = true;
     }
     if (g_OutputInShaderRead[frameIndex])
     {
@@ -208,8 +240,8 @@ bool LightInstanceBuilder::Build(ID3D12GraphicsCommandList* commandList, UINT fr
         commandList->ResourceBarrier(2, barriers);
     }
     commandList->SetComputeRootSignature(g_RootSignature.Get());
-    commandList->SetPipelineState(g_PipelineState.Get());
-    commandList->SetComputeRootShaderResourceView(0, g_Input[frameIndex]->GetGPUVirtualAddress());
+    commandList->SetPipelineState(sparse ? g_SparsePipelineState.Get() : g_PipelineState.Get());
+    commandList->SetComputeRootShaderResourceView(0, g_Input[frameIndex]->GetGPUVirtualAddress() + uploadOffset);
     commandList->SetComputeRootUnorderedAccessView(1, g_TileIndices[frameIndex]->GetGPUVirtualAddress());
     commandList->SetComputeRootUnorderedAccessView(2, g_VolumetricIndices[frameIndex]->GetGPUVirtualAddress());
     commandList->SetComputeRootUnorderedAccessView(3, g_Counters[frameIndex]->GetGPUVirtualAddress());

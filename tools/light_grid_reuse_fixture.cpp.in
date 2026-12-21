@@ -7,6 +7,7 @@
 #include <random>
 #include <type_traits>
 #include <vector>
+#include "lightgridbands.h"
 
 using namespace std;
 using UINT = uint32_t;
@@ -26,16 +27,18 @@ struct LightInstanceBuilder {
 };
 using Input = LightInstanceBuilder::Input;
 struct Resource {
-    array<Input,160> data{};
+    array<Input,384> data{};
     uintptr_t GetGPUVirtualAddress() { return reinterpret_cast<uintptr_t>(this); }
 };
 struct Ptr {
     Resource res{};
+    bool available=true;
+    explicit operator bool() const { return available; }
     Resource* operator->() { return &res; }
     Resource* Get() { return &res; }
 };
-Ptr g_RootSignature, g_PipelineState, g_Input[3], g_TileIndices[3], g_VolumetricIndices[3], g_Counters[3];
-bool g_OutputInShaderRead[3]{};
+Ptr g_RootSignature, g_PipelineState, g_SparsePipelineState, g_Input[3], g_TileIndices[3], g_VolumetricIndices[3], g_Counters[3];
+bool g_OutputInShaderRead[3]{}, g_SparseUploadUsed[3]{};
 Input* g_MappedInput[3]{g_Input[0]->data.data(),g_Input[1]->data.data(),g_Input[2]->data.data()};
 enum { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
 struct D3D12_RESOURCE_BARRIER { Resource* resource; int from, to; };
@@ -49,15 +52,16 @@ struct Packet {
 };
 // Record the real shader's full read footprint, rather than a hash or an approximation of coverage.
 struct ID3D12GraphicsCommandList {
-    Resource* source{};
+    uintptr_t source{};
     UINT slot{}, barriers{}, dispatches{}, commands{};
     uint64_t groups{};
     array<UINT,8> c{};
     array<Packet,3> committed{}, recorded{};
     array<bool,3> dirty{}, submittedRead{}, recordedRead{};
     void SetComputeRootSignature(Resource*) { ++commands; }
-    void SetPipelineState(Resource*) { ++commands; }
-    void SetComputeRootShaderResourceView(UINT,uintptr_t a) { ++commands; source=reinterpret_cast<Resource*>(a); }
+    bool usingBands=false;
+    void SetPipelineState(Resource* pso) { ++commands; usingBands=(pso==g_SparsePipelineState.Get()); }
+    void SetComputeRootShaderResourceView(UINT,uintptr_t a) { ++commands; source=a; }
     void SetComputeRootUnorderedAccessView(UINT root,uintptr_t a) {
         ++commands;
         if(root!=1) return;
@@ -78,9 +82,10 @@ struct ID3D12GraphicsCommandList {
     void Dispatch(UINT x,UINT y,UINT z) {
         ++commands; ++dispatches; groups+=x;
         assert(!recordedRead[slot]);
-        assert(source==g_Input[slot].Get() && x==(c[1]*c[2]+63)/64 && y==1 && z==1);
+        assert(source==g_Input[slot]->GetGPUVirtualAddress()+(usingBands ? 160*sizeof(Input) : 0) && x==(c[1]*c[2]+63)/64 && y==1 && z==1);
         assert(c[0]<=160 && c[4]==1 && c[5]==160 && c[6]==8);
-        recorded[slot]={c[1],c[2],c[3],{source->data.begin(),source->data.begin()+c[0]}};
+        const Input* packet=reinterpret_cast<const Input*>(source);
+        recorded[slot]={c[1],c[2],c[3],{packet,packet+c[0]}};
         dirty[slot]=true;
     }
     void Execute(UINT i) {
@@ -159,6 +164,31 @@ int main() {
     assert(!LightInstanceBuilder::Build(&list,0,lights,0,68,8));
     assert(!LightInstanceBuilder::Build(&list,0,lights,120,0,8));
     assert(!LightInstanceBuilder::Build(&list,0,lights,501,501,8));
+    assert(!LightInstanceBuilder::Build(&list,0,lights,0x80000000u,2,8));
+    // Check selection, exact 64-record packing, and fallback when the optional PSO is unavailable.
+    vector<Input> sparse(160);
+    for(UINT i=0;i<160;++i) {
+        const UINT xx=i*7%120, yy=i*11%68;
+        sparse[i]={{xx,yy,xx+2,yy+1},{i,0,8,i&1}};
+    }
+    draw(0,120,68,8,sparse); assert(list.usingBands);
+    LightGridBands::Bands expectedBands;
+    LightGridBands::Build(sparse.data(),160,120,68,8,expectedBands);
+    assert(memcmp(g_MappedInput[0]+320,expectedBands.data(),sizeof(expectedBands))==0);
+    // Do not reset a sparse upload on a mid-frame submit. Re-recording another eligible
+    // input must keep both the original packet and its uploaded masks immutable.
+    auto sparse2=sparse; sparse2[159].Metadata[0]++;
+    assert(LightInstanceBuilder::Build(&list,0,sparse2,120,68,8) && !list.usingBands);
+    list.Execute(0); oracle[0]={120,68,8,sparse2};
+    assert(memcmp(g_MappedInput[0]+160,sparse.data(),sparse.size()*sizeof(Input))==0);
+    assert(memcmp(g_MappedInput[0]+320,expectedBands.data(),sizeof(expectedBands))==0);
+    // A new frame on this fenced slot may reuse its private upload range.
+    draw(0,120,68,8,sparse); assert(list.usingBands);
+    g_SparsePipelineState.available=false;
+    draw(1,120,68,8,sparse); assert(!list.usingBands);
+    g_SparsePipelineState.available=true;
+    for (auto& in:sparse) in.TileBounds={0,0,119,67};
+    draw(2,120,68,8,sparse); assert(!list.usingBands);
     for(unsigned f=0;f<4096;++f) {
         unsigned slot=f%3;
         if(rng()%5 && valid[slot]) {

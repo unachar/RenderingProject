@@ -406,6 +406,11 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <DxcShader Include="shader\hlsl\LightInstanceBuilderCS.hlsl">
       <ShaderType>Compute</ShaderType>
     </DxcShader>
+    <DxcShader Include="shader\hlsl\LightInstanceBuilderCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <PreprocessorDefinitions>LIGHT_GRID_BANDS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <OutputName>LightInstanceSparseBuilderCS</OutputName>
+    </DxcShader>
     <DxcShader Include="shader\hlsl\HiZCopyCS.hlsl">
       <ShaderType>Compute</ShaderType>
     </DxcShader>
@@ -794,6 +799,7 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\rendering\meshshaderpipeline.h" />
     <ClInclude Include="source\rendering\terraindetailsettings.h" />
     <ClInclude Include="source\rendering\lightinstancebuilder.h" />
+    <ClInclude Include="source\rendering\lightgridbands.h" />
     <ClInclude Include="External\FidelityFX-FSR\ffx_a.h" />
     <ClInclude Include="External\FidelityFX-FSR\ffx_fsr1.h" />
     <ClInclude Include="External\NVIDIAImageScaling\NIS_Config.h" />

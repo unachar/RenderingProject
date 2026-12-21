@@ -29,10 +29,10 @@ def test_reuse():
         src.write_text(fixture.replace("// INSERT SNAPSHOT", snapshot).replace("// INSERT BUILD", build))
         if os.name == "nt":
             exe = Path(tmp) / "grid.exe"
-            args = [os.getenv("CXX", "cl"), "/nologo", "/EHsc", "/std:c++20", "/O2", "/utf-8", str(src), f"/Fe:{exe}"]
+            args = [os.getenv("CXX", "cl"), "/nologo", "/EHsc", "/std:c++20", "/O2", "/utf-8", f"/I{ROOT / 'source/rendering'}", str(src), f"/Fe:{exe}"]
         else:
             exe = Path(tmp) / "grid"
-            args = [os.getenv("CXX", "c++"), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)]
+            args = [os.getenv("CXX", "c++"), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'source/rendering'}", str(src), "-o", str(exe)]
             if os.getenv("GRID_SANITIZE"):
                 args.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
         subprocess.run(args, cwd=tmp, check=True)

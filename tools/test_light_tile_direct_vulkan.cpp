@@ -17,12 +17,16 @@ src="$root/shader/hlsl/LightInstanceBuilderCS.hlsl"
 compile_spv() { "$compiler" -E main -T cs_6_0 -WX -O3 -spirv -fspv-target-env=vulkan1.2 -fvk-b-shift 0 0 -fvk-t-shift 1 0 -fvk-u-shift 2 0 "$1" -Fo "$2"; }
 "$compiler" -E main -T cs_6_0 -WX -O3 "$src" -Fo shader.dxil -Fc shader.ll
 compile_spv "$src" candidate.spv
+"$compiler" -E main -T cs_6_0 -WX -O3 -DLIGHT_GRID_BANDS=1 "$src" -Fo sparse.dxil
+"$compiler" -E main -T cs_6_0 -WX -O3 -DLIGHT_GRID_BANDS=1 -spirv -fspv-target-env=vulkan1.2 -fvk-b-shift 0 0 -fvk-t-shift 1 0 -fvk-u-shift 2 0 "$src" -Fo sparse.spv
 if [ -n "${LIGHT_TILE_REFERENCE:-}" ]; then compile_spv "$LIGHT_TILE_REFERENCE" reference.spv; fi
 ./test
 */
 
 #include "software_harness.inc"
+#include "rendering/lightgridbands.h"
 #include <random>
+#include <cassert>
 #include <chrono>
 #include <cstdlib>
 
@@ -48,17 +52,18 @@ int main() {
         Harness h; h.Init();
         Buffer cb, input, tiles, volumes, count;
         h.Alloc(cb, sizeof(Params));
-        h.Alloc(input, sizeof(Light) * 160);
+        h.Alloc(input, sizeof(Light) * 160 + sizeof(LightGridBands::Bands));
         h.Alloc(tiles, sizeof(U) * (Tiles * 8 + 16));
         h.Alloc(volumes, sizeof(U) * (VolumeCapacity + 16));
         h.Alloc(count, sizeof(U) * 16);
         h.Bind(0, cb); h.Bind(1, input); h.Bind(2, tiles); h.Bind(3, volumes); h.Bind(4, count);
         std::vector<VkPipeline> programs{h.Compile("candidate.spv", "main")};
+        if (std::ifstream("sparse.spv").good()) programs.push_back(h.Compile("sparse.spv", "main"));
         if (std::ifstream("reference.spv").good()) programs.push_back(h.Compile("reference.spv", "main"));
         std::mt19937 rng(721334);
         const auto pick = [&](U limit) { return U(rng() % limit); };
         size_t cases = 0, outputWords = 0;
-        const auto run = [&](const Params& p, bool dense) {
+        const auto run = [&](const Params& p, bool dense, bool bandEdges=false) {
             *cb.As<Params>() = p;
             auto* lights = input.As<Light>();
             for (U i=0; i<160; ++i) {
@@ -71,7 +76,22 @@ int main() {
                 if (dense || i % 14 == 0) {
                     lights[i].x0=lights[i].y0=0; lights[i].x1=p.w-1; lights[i].y1=p.h-1;
                 }
+                if(bandEdges) {
+                    // Inclusive bin edges, long thin strips, zero-area tiles, offscreen
+                    // and inverted rectangles; last word can be only partly populated.
+                    const U x=std::min(p.w-1,(i%32*p.w+31)/32), y=std::min(p.h-1,(i%32*p.h+31)/32);
+                    lights[i].x0=x;lights[i].y0=y;lights[i].x1=x;lights[i].y1=y;
+                    if(i%6==0) { lights[i].x0=0; lights[i].x1=~0u; }
+                    if(i%6==1) { lights[i].y0=0; lights[i].y1=~0u; }
+                    if(i%6==2) { lights[i].x0=p.w; lights[i].x1=~0u; }
+                    if(i%6==3) { lights[i].y0=y+1; }
+                    if(i%6==4) { lights[i].x1=std::min(p.w-1,x+1); lights[i].y1=std::min(p.h-1,y+1); }
+                }
             }
+            // Use the actual host packer even for tiny/dense cases that would normally never select the sparse PSO.
+            LightGridBands::Bands bins;
+            LightGridBands::Build(lights,p.n,p.w,p.h,p.stride,bins);
+            std::memcpy(static_cast<void*>(lights+160),bins.data(),sizeof(bins));
             U tileWords=p.w*p.h*p.stride;
             Vec tileOut(tileWords + 16, Guard), volOut(VolumeCapacity + 16, Guard), counts(16, Guard);
             // In clear mode the host dispatch must cover both output ranges. In build mode it covers tiles.
@@ -119,11 +139,52 @@ int main() {
         for(U i=0;i<75;++i)
             run({pick(188),1+pick(120),1+pick(12),pick(12),1,pick(161),pick(9),0}, false);
         for(U budget:{0u,8u}) run({160,120,68,budget,1,160,8,0},false);
-        std::printf("%zu light-list cases; %zu output words matched for %zu shader(s).\n",cases,outputWords,programs.size());
         // Optional software-dispatch diagnostic; not a native GPU timing or a frame-time estimate.
-        if(std::getenv("LIGHT_TILE_BENCH") && programs.size()==2) {
+        if(std::getenv("LIGHT_TILE_BENCH") && programs.size()>=2 && std::ifstream("sparse.spv").good()) {
             for(U fixture=0;fixture<3;++fixture) {
                 run({160,120,68,fixture?8u:0u,1,160,8,0},fixture==1);
+                auto* lights=input.As<Light>();
+                LightGridBands::Bands hostBands;
+                std::memcpy(hostBands.data(),lights+160,sizeof(hostBands));
+                bool use=LightGridBands::Useful(lights,160,120,68,fixture?8u:0u,8);
+                assert(use==(fixture==2));
+                // Count candidate visits up to the first saturated tile, not theoretical lightCount*tileCount.
+                std::uint64_t baselineVisits=0,bandVisits=0;
+                for (U y=0;y<68;++y) for(U x=0;x<120;++x) {
+                    const auto& xb=hostBands[x*32/120];
+                    const auto& yb=hostBands[32+y*32/68];
+                    U written=0, physical=0, decal=0;
+                    for(U i=0;i<160 && written<(fixture?8u:0u);++i) {
+                        ++baselineVisits;
+                        if ((xb[i/32]&yb[i/32]) & (1u<<(i%32))) ++bandVisits;
+                        const Light& l=lights[i];
+                        const U end=std::min(l.end,8u);
+                        if(l.begin>=end || x<l.x0 || x>l.x1 || y<l.y0 || y>l.y1) continue;
+                        U& count=l.begin==0?physical:decal;
+                        if (count<end-l.begin) { ++count; ++written; }
+                    }
+                }
+                std::printf("fixture=%u selected=%d ordered light visits %llu -> %llu\n",fixture,int(use),
+                        static_cast<unsigned long long>(baselineVisits),static_cast<unsigned long long>(use?bandVisits:baselineVisits));
+                // Time the extra host classifier and packer together. Perturb one input
+                // per sample, and consume the packed masks so this measures actual work.
+                const Light saved=lights[2];
+                U digest=0; std::vector<double> cpu;
+                for (U round=0;round<21;++round) {
+                    auto t=std::chrono::steady_clock::now();
+                    for(U sample=0;sample<96;++sample) {
+                        lights[2].x0=(saved.x0+sample)%120;
+                        if(LightGridBands::Useful(lights,160,120,68,fixture?8u:0u,8)) {
+                            LightGridBands::Build(lights,160,120,68,8,hostBands);
+                            digest+=hostBands[(sample+round)%64][round%5];
+                        }
+                    }
+                    auto elapsed=std::chrono::steady_clock::now()-t;
+                    cpu.push_back(std::chrono::duration<double,std::micro>(elapsed).count()/96.);
+                }
+                lights[2]=saved;
+                std::sort(cpu.begin(),cpu.end());
+                std::printf("CPU classify+conditional-pack median %.3f us, digest %u\n",cpu[10],digest);
                 std::array<std::vector<double>,2> times;
                 for(U i=0;i<12;++i) for(U j=0;j<2;++j) {
                     const U which=(i+j)%2;
@@ -133,9 +194,12 @@ int main() {
                     if(i>=2) times[which].push_back(std::chrono::duration<double,std::micro>(end-start).count());
                 }
                 for(auto& v:times)std::sort(v.begin(),v.end());
-                std::printf("software fixture=%u, median submit+wait us: reference %.1f, candidate %.1f\n",fixture,times[1][5],times[0][5]);
+                std::printf("software fixture=%u, median submit+wait us: linear %.1f, bands (forced) %.1f\n",fixture,times[0][5],times[1][5]);
             }
         }
+        for(U n:{31u,32u,33u,47u,48u,63u,64u,65u,95u,96u,97u,127u,128u,129u,159u,160u,200u})
+            for(U w:{31u,32u,33u,75u,120u}) run({n,w,43,8,1,159,8,0},false,true);
+        std::printf("%zu light-list cases; %zu output words matched for %zu shader(s).\n",cases,outputWords,programs.size());
     } catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }
     return 0;
 }
