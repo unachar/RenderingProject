@@ -10,11 +10,48 @@
 #include <cstdlib>
 #include <limits>
 #include <iterator>
+#include <memory>
 
 namespace
 {
     using Type = MaterialGraphType;
     using Kind = MaterialNodeKind;
+    constexpr size_t MaxGraphDocumentBytes = 8 * 1024 * 1024;
+
+    bool ParseGraphDocument(const std::string& contents, Json::Value& document, std::string& error)
+    {
+        if (contents.size() > MaxGraphDocumentBytes)
+            return false;
+        Json::CharReaderBuilder factory;
+        const std::unique_ptr<Json::CharReader> reader(factory.newCharReader());
+        return reader->parse(contents.data(), contents.data() + contents.size(), &document, &error);
+    }
+
+    enum class GraphReadResult { Ready, IoFailure, TooLarge };
+
+    // file_size is a sizing hint: preserve a concurrent truncate/append, but never parse a prefix
+    // of an over-limit graph. The ordinary regular file needs just one document-sized buffer.
+    GraphReadResult ReadGraphDocument(std::istream& input, size_t expected, std::string& contents)
+    {
+        contents.resize(expected);
+        input.read(contents.data(), static_cast<std::streamsize>(expected));
+        if (input.bad() || (input.fail() && !input.eof()))
+            return GraphReadResult::IoFailure;
+        contents.resize(static_cast<size_t>(input.gcount()));
+        if (input.eof() || input.peek() == std::char_traits<char>::eof())
+            return input.bad() ? GraphReadResult::IoFailure : GraphReadResult::Ready;
+
+        char tail[4096];
+        while (input)
+        {
+            input.read(tail, sizeof(tail));
+            const auto count = static_cast<size_t>(input.gcount());
+            if (count > MaxGraphDocumentBytes - contents.size())
+                return GraphReadResult::TooLarge;
+            contents.append(tail, count);
+        }
+        return input.eof() && !input.bad() ? GraphReadResult::Ready : GraphReadResult::IoFailure;
+    }
     constexpr size_t MaxNodes = 2048;
     constexpr size_t MaxLinks = 8192;
     constexpr uint64_t MaxIdentity = (uint64_t{1} << 53) - 1;
@@ -4501,13 +4538,7 @@ std::string MaterialGraph::Serialize() const
 bool MaterialGraph::Deserialize(const std::string& contents, MaterialGraph& graph, std::string& error)
 {
     Json::Value document;
-    Json::CharReaderBuilder reader;
-    std::istringstream input(contents);
-    if (contents.size() > 8 * 1024 * 1024 || !Json::parseFromStream(reader, input, &document, &error))
-    {
-        return false;
-    }
-    return FromJson(document, graph, error, 0);
+    return ParseGraphDocument(contents, document, error) && FromJson(document, graph, error, 0);
 }
 
 bool MaterialGraph::FromJson(const Json::Value& document, MaterialGraph& graph, std::string& error, int depth)
@@ -4962,20 +4993,28 @@ bool MaterialGraph::Load(const std::filesystem::path& path, MaterialGraph& graph
 {
     std::error_code filesystemError;
     const auto size = std::filesystem::file_size(path, filesystemError);
-    if (filesystemError || size > 8 * 1024 * 1024)
+    if (filesystemError || size > MaxGraphDocumentBytes)
     {
         error = "Cannot read material graph: " + path.generic_string();
         return false;
     }
-    std::ifstream input(path, std::ios::binary);
-    std::ostringstream contents;
-    contents << input.rdbuf();
-    if (!input)
+    Json::Value document;
     {
-        error = "Failed to read material graph: " + path.generic_string();
-        return false;
+        std::ifstream input(path, std::ios::binary);
+        std::string contents;
+        const auto result = input ? ReadGraphDocument(input, static_cast<size_t>(size), contents)
+                                  : GraphReadResult::IoFailure;
+        if (result == GraphReadResult::TooLarge)
+            return false; // Deserialize also leaves the caller's diagnostic untouched for an oversized buffer.
+        if (result == GraphReadResult::IoFailure)
+        {
+            error = "Failed to read material graph: " + path.generic_string();
+            return false;
+        }
+        if (!ParseGraphDocument(contents, document, error))
+            return false;
     }
-    return Deserialize(contents.str(), graph, error);
+    return FromJson(document, graph, error, 0);
 }
 
 
