@@ -1,0 +1,42 @@
+// Compile the actual renderer predicate, dispatch decision and clear command
+// against a narrow recorder. The software image test exercises the reference shaders.
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <initializer_list>
+struct ID3D12DescriptorHeap{unsigned handle;unsigned GetCPUDescriptorHandleForHeapStart(){return handle;}};
+template<class T>struct Ref{T* p;explicit operator bool() const{return p!=nullptr;}T* Get(){return p;}T* operator->(){return p;}};
+struct{unsigned X;}g_RayGroups;
+enum State{kShaderReadState,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};struct Res{State state;};Res gi{kShaderReadState};
+ID3D12DescriptorHeap visible{21},cpu{37};Ref<ID3D12DescriptorHeap>g_Heap{&visible},g_GiClearHeap;Ref<Res>g_Gi{&gi};
+bool enableAo,enableGi,g_HistoryValid;float strength;
+namespace RendererSettings{bool GetSsaoEnabled(){return enableAo;}bool GetSsgiEnabled(){return enableGi;}float GetSsgiIntensity(){return strength;}}
+namespace RendererState{enum {g_kSSGI_UAV_INDEX=23};}unsigned Gpu(unsigned x){return x+100;}
+struct ID3D12GraphicsCommandList{
+    bool bound{};unsigned transitions{},clears{},ao{},trace{};
+    void SetDescriptorHeaps(unsigned n,ID3D12DescriptorHeap** p){assert(n==1&&*p==&visible);bound=true;}
+    void ClearUnorderedAccessViewFloat(unsigned gpu,unsigned c,Res* r,const float* v,unsigned rects,void* rect){
+        assert(bound&&gpu==123&&c==cpu.handle&&r==&gi&&r->state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        assert(!rects&&!rect&&v[0]==0&&v[1]==0&&v[2]==0&&v[3]==1);++clears;}
+};
+void Transition(ID3D12GraphicsCommandList* c,Res* r,State a,State b){assert(r==&gi&&r->state==a&&a!=b);r->state=b;++c->transitions;}
+namespace RenderProfiler{struct ScopedEvent{ScopedEvent(const char*,ID3D12GraphicsCommandList*){}};}
+@CLEAR@
+void Run(ID3D12GraphicsCommandList* commandList){
+@CHOOSE@
+  if(runAo)++commandList->ao;
+  if(runGi&&!clearGi)++commandList->trace;
+}
+int main(){unsigned cases=0;for(unsigned bits=0;bits<32;++bits){
+  enableAo=(bits&1)!=0;enableGi=(bits&2)!=0;g_HistoryValid=(bits&4)!=0;
+  g_GiClearHeap.p=bits&8?&cpu:nullptr;g_RayGroups.X=bits&16?7u:0u;
+  for(float value:{0.f,-0.f,.45f,1.f,3.f,-1.f,std::numeric_limits<float>::denorm_min(),std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::infinity()}){
+    strength=value;bool black=value==0.f||(!g_HistoryValid&&(value>0.f&&value<=std::numeric_limits<float>::max()));
+    bool active=enableGi&&g_RayGroups.X;bool clear=black&&active&&g_GiClearHeap;
+    ID3D12GraphicsCommandList c;Run(&c);
+    assert(c.clears==unsigned(clear)&&c.transitions==2u*clear&&gi.state==kShaderReadState);
+    assert(c.ao==unsigned(enableAo)&&c.trace==unsigned(active&&!clear));++cases;
+  }
+}std::printf("%u renderer predicate and clear-binding/transition cases passed.\n",cases);}

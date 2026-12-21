@@ -13,6 +13,8 @@ constexpr D3D12_RESOURCE_STATES kShaderReadState =
 
 static ComPtr<ID3D12Device> g_Device;
 static ComPtr<ID3D12DescriptorHeap> g_Heap;
+// ClearUnorderedAccessViewFloat needs a second, non-shader-visible copy of the view.
+static ComPtr<ID3D12DescriptorHeap> g_GiClearHeap;
 static UINT g_DescriptorIncrement = 0;
 static ComPtr<ID3D12RootSignature> g_RootSignature;
 static ComPtr<ID3D12PipelineState> g_DeinterleavePso;
@@ -190,6 +192,11 @@ bool CreateTexture(UINT width, UINT height, UINT16 arraySize, DXGI_FORMAT format
         uav.Texture2DArray.ArraySize = arraySize;
     }
     g_Device->CreateUnorderedAccessView(resource.Get(), nullptr, &uav, Cpu(uavIndex));
+    if (g_GiClearHeap && uavIndex == RendererState::g_kSSGI_UAV_INDEX)
+    {
+        g_Device->CreateUnorderedAccessView(resource.Get(), nullptr, &uav,
+                                             g_GiClearHeap->GetCPUDescriptorHandleForHeapStart());
+    }
     return true;
 }
 
@@ -246,6 +253,16 @@ bool ScreenSpaceEffects::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* 
     g_Device = device;
     g_Heap = heap;
     g_DescriptorIncrement = descriptorIncrement;
+
+    D3D12_DESCRIPTOR_HEAP_DESC clearHeap{};
+    clearHeap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    clearHeap.NumDescriptors = 1;
+    clearHeap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    // An optional fast path: failure must not disable SSGI or SSAO.
+    if (FAILED(device->CreateDescriptorHeap(&clearHeap, IID_PPV_ARGS(&g_GiClearHeap))))
+    {
+        g_GiClearHeap.Reset();
+    }
 
     CD3DX12_DESCRIPTOR_RANGE ranges[8];
     for (UINT i = 0; i < 4; ++i)
@@ -339,6 +356,7 @@ void ScreenSpaceEffects::Shutdown()
     g_GeometryPso.Reset();
     g_LightHistoryPso.Reset();
     g_RootSignature.Reset();
+    g_GiClearHeap.Reset();
     g_Heap.Reset();
     g_Device.Reset();
     g_Width = g_Height = g_DeWidth = g_DeHeight = 0;
@@ -477,12 +495,43 @@ bool ScreenSpaceEffects::IsAvailable()
            (g_LightHistoryPso || g_History);
 }
 
+// Both the direct trace and legacy array+resolve produce opaque black at zero
+// strength. With no previous lighting, every history tap is zero as well.
+static bool SsgiHasOnlyBlackOutput(float strength, bool validHistory)
+{
+    return strength == 0.0f || (!validHistory && strength >= 0.0f && std::isfinite(strength));
+}
+
+static void ClearSsgiOutput(ID3D12GraphicsCommandList* commandList)
+{
+    constexpr float opaqueBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    ID3D12DescriptorHeap* heaps[] = {g_Heap.Get()};
+    commandList->SetDescriptorHeaps(1, heaps);
+    Transition(commandList, g_Gi.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    commandList->ClearUnorderedAccessViewFloat(Gpu(RendererState::g_kSSGI_UAV_INDEX),
+                                               g_GiClearHeap->GetCPUDescriptorHandleForHeapStart(), g_Gi.Get(),
+                                               opaqueBlack, 0, nullptr);
+    Transition(commandList, g_Gi.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
+}
+
 void ScreenSpaceEffects::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource* depth, ID3D12Resource* normal,
                                  D3D12_GPU_DESCRIPTOR_HANDLE depthSrv, D3D12_GPU_DESCRIPTOR_HANDLE normalSrv,
                                  UINT frameIndex)
 {
-    if (!commandList || !depth || !normal || !IsAvailable() ||
-        (!RendererSettings::GetSsaoEnabled() && !RendererSettings::GetSsgiEnabled()))
+    if (!commandList || !depth || !normal || !IsAvailable())
+    {
+        return;
+    }
+    const bool runAo = RendererSettings::GetSsaoEnabled();
+    const bool runGi = g_RayGroups.X && RendererSettings::GetSsgiEnabled();
+    const float giStrength = RendererSettings::GetSsgiIntensity();
+    const bool clearGi = runGi && g_GiClearHeap && SsgiHasOnlyBlackOutput(giStrength, g_HistoryValid);
+    if (clearGi)
+    {
+        RenderProfiler::ScopedEvent profile("SSGI Opaque Black", commandList);
+        ClearSsgiOutput(commandList);
+    }
+    if (!runAo && (!runGi || clearGi))
     {
         return;
     }
@@ -495,7 +544,7 @@ void ScreenSpaceEffects::Execute(ID3D12GraphicsCommandList* commandList, ID3D12R
     constants.FullExtent = XMUINT2(g_Width, g_Height);
     constants.DeinterleavedExtent = XMUINT2(g_DeWidth, g_DeHeight);
     constants.EffectParams = XMFLOAT4(RendererSettings::GetSsaoRadius(), RendererSettings::GetSsaoPower(),
-                                      RendererSettings::GetSsgiIntensity(), static_cast<float>(g_HistoryValid));
+                                      giStrength, static_cast<float>(g_HistoryValid));
     constants.FeatureFlags = XMUINT4(static_cast<UINT>(RendererSettings::GetRayBinningEnabled()), 0u, 0u, 0u);
     memcpy(g_MappedConstants + frameIndex * kConstantStride, &constants, sizeof(constants));
 
@@ -515,7 +564,7 @@ void ScreenSpaceEffects::Execute(ID3D12GraphicsCommandList* commandList, ID3D12R
     const auto deLightUav = Gpu(RendererState::g_kSS_DEINTERLEAVED_LIGHT_UAV_INDEX);
     const auto deGiUav = Gpu(RendererState::g_kSS_DEINTERLEAVED_GI_UAV_INDEX);
 
-    if (RendererSettings::GetSsaoEnabled())
+    if (runAo)
     {
         RenderProfiler::ScopedEvent profile("SSAO Visibility Bitmask", commandList);
         Transition(commandList, g_Ao.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -526,7 +575,7 @@ void ScreenSpaceEffects::Execute(ID3D12GraphicsCommandList* commandList, ID3D12R
         Transition(commandList, g_Ao.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
     }
 
-    if (g_RayGroups.X && RendererSettings::GetSsgiEnabled())
+    if (runGi && !clearGi)
     {
         RenderProfiler::ScopedEvent profile("SSGI Deinterleaved + Ray Binning", commandList);
         Transition(commandList, g_DeDepth.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
