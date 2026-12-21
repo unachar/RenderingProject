@@ -28,9 +28,21 @@ float RainShaftBandIntegral(float a, float b, float fullSpan, uint2 identity)
         float t = saturate((left.x - abs((lo+.5*span-li)-left.y))/(.70*left.x));
         return saturate(t*t*(3-2*t)*lerp(1,.26/left.x,coarse));
     }
-    float l = RainShaftPrimitive(lo-li,left);
     if (li == ri)
-        return saturate((RainShaftPrimitive(hi-ri,left)-l)*lerp(1,.26/left.x,coarse)/span);
+    {
+        // Its integral is flat outside the compact support, linear inside the
+        // plateau. Keep boundary rounding and partially covered receivers on
+        // the original Hermite path. No sample grid or optical width changes.
+        float x0 = (lo-li)-left.y, x1 = (hi-ri)-left.y;
+        if (x0 > left.x + 2e-7 || x1 < -left.x - 2e-7) return 0;
+        float core = .30*left.x;
+        float area;
+        [branch] if (x0 > -core && x1 < core) area = x1-x0;
+        else area = RainShaftPrimitive(hi-ri,left)-RainShaftPrimitive(lo-li,left);
+        return saturate(area*lerp(1,.26/left.x,coarse)/span);
+    }
+
+    float l = RainShaftPrimitive(lo-li,left);
 
     float2 right = WeatherRainBandShape(identity.y + asuint(ri),identity.x);
     float r = RainShaftPrimitive(hi-ri,right);
