@@ -1,7 +1,9 @@
 Texture2DArray<float> DeinterleavedDepth : register(t0);
 Texture2DArray<float4> DeinterleavedNormal : register(t1);
 Texture2DArray<float4> DeinterleavedLighting : register(t2);
+#if !defined(RP_SSGI_LOCAL_ORDER)
 StructuredBuffer<uint> RayOrder : register(t3);
+#endif
 #if defined(RP_SSGI_DIRECT)
 RWTexture2D<float4> OutIndirect : register(u0);
 #else
@@ -18,6 +20,10 @@ cbuffer ScreenSpaceConstants : register(b0)
     float4 EffectParams;
     uint4 FeatureFlags;
 };
+
+#if defined(RP_SSGI_LOCAL_ORDER) && !defined(RP_SSGI_IDENTITY_ORDER)
+#include "RayBinningCS.hlsl"
+#endif
 
 float3 DecodeNormal(float3 value)
 {
@@ -39,6 +45,22 @@ void StoreIndirect(uint2 pixel, uint2 dePixel, uint slice, float4 color)
 #else
 #define SSGI_ENTRY main
 #endif
+#if defined(RP_SSGI_LOCAL_ORDER)
+[numthreads(64, 1, 1)] void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    uint sourceLane = lane;
+#if !defined(RP_SSGI_IDENTITY_ORDER)
+    // Padding participates in all collective operations. The identity PSO
+    // needs neither a global index stream nor any group memory or barriers.
+    BuildLocalRayOrder(group.xy, lane);
+    GroupMemoryBarrierWithGroupSync();
+    sourceLane = LocalRayOrder[lane];
+    if (sourceLane == 0xffffffffu)
+    {
+        return;
+    }
+#endif
+    uint2 pixel = group.xy * 8u + uint2(sourceLane & 7u, sourceLane >> 3u);
+#else
 [numthreads(64, 1, 1)] void SSGI_ENTRY(uint3 dispatchThreadId : SV_DispatchThreadID) {
     uint tilesX = (FullExtent.x + 7u) / 8u;
     uint linearIndex = RayOrder[dispatchThreadId.y * (tilesX * 64u) + dispatchThreadId.x];
@@ -47,6 +69,7 @@ void StoreIndirect(uint2 pixel, uint2 dePixel, uint slice, float4 color)
         return;
     }
     uint2 pixel = uint2(linearIndex % FullExtent.x, linearIndex / FullExtent.x);
+#endif
     if (any(pixel >= FullExtent))
     {
         return;

@@ -1,0 +1,54 @@
+// Replay the actual PSO selection and GPU command slice; detect missing state transitions on size changes.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <cwchar>
+#include <vector>
+using UINT=unsigned;
+using D3D12_RESOURCE_STATES=int;
+constexpr int D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE=1,D3D12_RESOURCE_STATE_UNORDERED_ACCESS=2,
+              D3D12_RESOURCE_STATE_COMMON=0,kShaderReadState=3;
+struct Ref{int id=0;explicit operator bool()const{return id!=0;}int Get()const{return id;}void Reset(){id=0;}};
+namespace RendererState{enum{g_kSS_RAY_ORDER_UAV_INDEX=5,g_kSSGI_UAV_INDEX=6};}
+struct { struct { unsigned x=0; } FeatureFlags; } constants;
+Ref g_IdentityTracePso;
+Ref g_RayBinningPso{30},g_SsgiPso{31},g_ResolvePso{32},g_SsgiDirectPso{},g_LocalTracePso{};
+Ref g_Gi{1},g_DeGi{2},g_RayOrder{};bool g_TiledRayOrder=false,g_RayOrderInitialized=false,installed=false,identityInstalled=false;
+unsigned loads=0,checks=0;int allocState[4]{};bool storedOrder=false;
+bool LoadPipeline(const wchar_t* path,Ref& out,bool optional){assert(optional);++loads;
+ if(!wcscmp(path,L"shader/hlsl/build/SsgiLocalTraceCS.cso")){if(installed)out.id=34;return installed;}
+ assert(!wcscmp(path,L"shader/hlsl/build/SsgiIdentityTraceCS.cso"));if(identityInstalled)out.id=35;return identityInstalled;}
+struct {UINT X,Y;}g_RayGroups;
+UINT g_Width,g_Height,frameIndex;
+constexpr int deDepthSrv=8,deNormalSrv=9,deLightSrv=10,deGiSrv=11,raySrv=12,deDepthUav=13,deNormalUav=14,deLightUav=15,deGiUav=16;
+int Gpu(int i){return i;}
+struct Cmd{int pso=0,uav=0,srv=0;std::vector<int> passes;UINT gx=0,gy=0;
+ void SetPipelineState(int p){pso=p;}
+ void Dispatch(UINT x,UINT y,UINT z){
+  assert((pso==32?(x==(g_Width+7)/8&&y==(g_Height+7)/8):(x==gx&&y==gy))&&z==1);
+  if(pso==30){assert(uav==5&&g_RayOrder&&allocState[3]==2);storedOrder=true;}
+  else if(pso==34||pso==35){assert(g_TiledRayOrder&&!g_RayOrder&&!storedOrder&&srv==raySrv&&uav==6&&allocState[1]==2);}
+  else if(pso==31||pso==33){assert(storedOrder&&g_RayOrder&&srv==raySrv&&allocState[3]==1);
+     assert(pso==31?(uav==16&&allocState[2]==2):(uav==6&&allocState[1]==2));}
+  else {assert(pso==32&&srv==raySrv&&uav==6&&allocState[1]==2&&allocState[2]==kShaderReadState);}
+  passes.push_back(pso);
+ }};
+void Transition(Cmd*,int resource,int from,int to){assert(resource>0&&resource<4&&allocState[resource]==from);allocState[resource]=to;}
+void BindCommon(Cmd* c,int,int,int,int srv,int uav,int,int,int,UINT){c->srv=srv;c->uav=uav;}
+void select(){@SELECT@}
+void record(Cmd* commandList){@COMMANDS@}
+int main(){for(unsigned tiled=0;tiled<2;++tiled)for(unsigned direct=0;direct<2;++direct)for(unsigned blob=0;blob<4;++blob){
+ g_TiledRayOrder=tiled;g_SsgiDirectPso.id=direct?33:0;installed=bool(blob&1);identityInstalled=bool(blob&2);g_LocalTracePso.Reset();g_IdentityTracePso.Reset();loads=0;select();
+ bool local=tiled&&direct&&blob==3;assert(loads==(tiled&&direct?(installed?2u:1u):0u)&&bool(g_LocalTracePso)==local&&bool(g_IdentityTracePso)==local);
+ for(auto wh:{std::array<UINT,2>{1,1},{17,9},{160,90},{1920,1080},{9,9}}){
+   g_Width=wh[0];g_Height=wh[1];UINT x=(g_Width+7)/8,y=(g_Height+7)/8;g_RayGroups={tiled?x:x*y,tiled?y:1u};
+   g_RayOrderInitialized=false;g_RayOrder.id=local?0:3;storedOrder=false;
+   allocState[1]=allocState[2]=kShaderReadState;allocState[3]=0;
+   for(unsigned frame=0;frame<6;++frame){constants.FeatureFlags.x=frame%2;Cmd c;c.gx=g_RayGroups.X;c.gy=g_RayGroups.Y;record(&c);
+     auto expected=local?std::vector<int>{constants.FeatureFlags.x?34:35}:direct?std::vector<int>{30,33}:std::vector<int>{30,31,32};
+     assert(c.passes==expected&&allocState[1]==kShaderReadState&&allocState[2]==kShaderReadState);
+     assert(g_RayOrderInitialized==!local&&storedOrder==!local);++checks;}
+ }}
+ std::printf("%u recorded frames: fallback and fused PSOs, order-resource states, transitions and output bindings exact.\n",checks);
+}

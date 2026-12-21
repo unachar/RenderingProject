@@ -1192,6 +1192,12 @@
     <DxcShader Include="shader\hlsl\RayBinningCS.hlsl">
       <Filter>shader\hlsl</Filter>
     </DxcShader>
+    <DxcShader Include="shader\hlsl\SsgiLocalTraceCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\SsgiIdentityTraceCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
     <DxcShader Include="shader\hlsl\SsgiDeinterleavedCS.hlsl">
       <Filter>shader\hlsl</Filter>
     </DxcShader>

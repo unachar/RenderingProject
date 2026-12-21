@@ -1,3 +1,4 @@
+#if !defined(RP_SSGI_LOCAL_ORDER)
 Texture2DArray<float> DeinterleavedDepth : register(t0);
 Texture2DArray<float4> DeinterleavedNormal : register(t1);
 RWStructuredBuffer<uint> RayOrder : register(u0);
@@ -10,6 +11,11 @@ cbuffer ScreenSpaceConstants : register(b0)
     float4 EffectParams;
     uint4 FeatureFlags;
 };
+
+#else
+// The group consumes its own sorted lane IDs before it exits.
+groupshared uint LocalRayOrder[64];
+#endif
 
 groupshared uint BinCounts[16];
 groupshared uint BinOffsets[16];
@@ -46,18 +52,25 @@ float2 OctEncode(float3 n)
 #else
 #define RAY_BINNING_ENTRY main
 #endif
+#if defined(RP_SSGI_LOCAL_ORDER)
+void BuildLocalRayOrder(uint2 tile, uint lane)
+{
+#else
 [numthreads(64, 1, 1)] void RAY_BINNING_ENTRY(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
     uint tilesX = (FullExtent.x + 7u) / 8u;
     uint tileIndex = groupId.y * tilesX + groupId.x;
     uint2 tile = uint2(tileIndex % tilesX, tileIndex / tilesX);
+#endif
     uint2 local = uint2(lane & 7u, lane >> 3u);
     uint2 pixel = tile * 8u + local;
 
+#if !defined(RP_SSGI_LOCAL_ORDER)
     if (FeatureFlags.x == 0u)
     {
         RayOrder[tileIndex * 64u + lane] = all(pixel < FullExtent) ? (pixel.y * FullExtent.x + pixel.x) : 0xffffffffu;
         return;
     }
+#endif
 
     if (lane < 16u)
     {
@@ -145,5 +158,9 @@ float2 OctEncode(float3 n)
         uint validBefore = min(local.y, live.y) * live.x + (local.y < live.y ? min(local.x, live.x) : 0u);
         destination = live.x * live.y + lane - validBefore;
     }
+#if defined(RP_SSGI_LOCAL_ORDER)
+    LocalRayOrder[destination] = valid ? lane : 0xffffffffu;
+#else
     RayOrder[tileIndex * 64u + destination] = valid ? (pixel.y * FullExtent.x + pixel.x) : 0xffffffffu;
+#endif
 }

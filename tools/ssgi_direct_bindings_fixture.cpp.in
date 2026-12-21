@@ -13,7 +13,8 @@ struct Ref {
     void Reset() { Id = 0; }
 };
 template<class T> using ComPtr = Ref;
-Ref g_SsgiDirectPso, g_SsgiPso, g_ResolvePso, g_DeGi, g_Gi{10};
+struct { struct { unsigned x=0; } FeatureFlags; } constants;
+Ref g_IdentityTracePso, g_LocalTracePso, g_SsgiDirectPso, g_SsgiPso, g_ResolvePso, g_DeGi, g_Gi{10};
 UINT g_DeWidth = 5, g_DeHeight = 3, g_Width = 17, g_Height = 9, frameIndex = 0;
 struct { UINT X, Y; } g_RayGroups{3, 2};
 bool directReady, traceReady, resolveReady;

@@ -22,6 +22,8 @@ static ComPtr<ID3D12PipelineState> g_GeometryPso;
 static ComPtr<ID3D12PipelineState> g_LightHistoryPso;
 static ComPtr<ID3D12PipelineState> g_RayBinningPso;
 static ComPtr<ID3D12PipelineState> g_SsgiDirectPso;
+static ComPtr<ID3D12PipelineState> g_LocalTracePso;
+static ComPtr<ID3D12PipelineState> g_IdentityTracePso;
 static ComPtr<ID3D12PipelineState> g_SsgiPso;
 static ComPtr<ID3D12PipelineState> g_ResolvePso;
 static ComPtr<ID3D12PipelineState> g_SsaoPso;
@@ -311,6 +313,18 @@ bool ScreenSpaceEffects::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* 
         return false;
     }
 
+    // This entry uses one 8x8 tile per 2D group, with a full-resolution output.
+    // Old, partially upgraded, and rejected packages retain their original paths.
+    if (g_TiledRayOrder && g_SsgiDirectPso)
+    {
+        if (!LoadPipeline(L"shader/hlsl/build/SsgiLocalTraceCS.cso", g_LocalTracePso, true) ||
+            !LoadPipeline(L"shader/hlsl/build/SsgiIdentityTraceCS.cso", g_IdentityTracePso, true))
+        {
+            g_LocalTracePso.Reset();
+            g_IdentityTracePso.Reset();
+        }
+    }
+
     // Older installations can lack either shader. Select the two as a pair;
     // the legacy path still owns its full-resolution CopyResource history.
     if (!LoadPipeline(L"shader/hlsl/build/ScreenSpaceGeometryCS.cso", g_GeometryPso, true) ||
@@ -351,6 +365,8 @@ void ScreenSpaceEffects::Shutdown()
     g_ResolvePso.Reset();
     g_SsgiPso.Reset();
     g_SsgiDirectPso.Reset();
+    g_LocalTracePso.Reset();
+    g_IdentityTracePso.Reset();
     g_RayBinningPso.Reset();
     g_DeinterleavePso.Reset();
     g_GeometryPso.Reset();
@@ -465,7 +481,11 @@ bool ScreenSpaceEffects::Resize(UINT width, UINT height, DXGI_FORMAT lightingFor
     const UINT rayCount = g_RayGroups.X * g_RayGroups.Y * 64u;
     auto rayDesc = CD3DX12_RESOURCE_DESC::Buffer(static_cast<UINT64>(rayCount) * sizeof(uint32_t),
                                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (FAILED(g_Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rayDesc,
+    // The local trace does not bind the ordering buffer. Supply typed null
+    // views to keep the common descriptor layout stable.
+    g_RayOrder.Reset();
+    if (!g_LocalTracePso &&
+        FAILED(g_Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rayDesc,
                                                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_RayOrder))))
     {
         return false;
@@ -599,28 +619,36 @@ void ScreenSpaceEffects::Execute(ID3D12GraphicsCommandList* commandList, ID3D12R
         }
 
         D3D12_RESOURCE_STATES previousState;
-        if (g_RayOrderInitialized)
+        if (!g_LocalTracePso)
         {
-            previousState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (g_RayOrderInitialized)
+            {
+                previousState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            }
+            else
+            {
+                previousState = D3D12_RESOURCE_STATE_COMMON;
+            }
+            Transition(commandList, g_RayOrder.Get(), previousState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            g_RayOrderInitialized = true;
+            commandList->SetPipelineState(g_RayBinningPso.Get());
+            BindCommon(commandList, deDepthSrv, deNormalSrv, deLightSrv, deGiSrv,
+                       Gpu(RendererState::g_kSS_RAY_ORDER_UAV_INDEX), deNormalUav, deLightUav, deGiUav, frameIndex);
+            commandList->Dispatch(g_RayGroups.X, g_RayGroups.Y, 1);
+            Transition(commandList, g_RayOrder.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
-        else
-        {
-            previousState = D3D12_RESOURCE_STATE_COMMON;
-        }
-        Transition(commandList, g_RayOrder.Get(), previousState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        g_RayOrderInitialized = true;
-        commandList->SetPipelineState(g_RayBinningPso.Get());
-        BindCommon(commandList, deDepthSrv, deNormalSrv, deLightSrv, deGiSrv,
-                   Gpu(RendererState::g_kSS_RAY_ORDER_UAV_INDEX), deNormalUav, deLightUav, deGiUav, frameIndex);
-        commandList->Dispatch(g_RayGroups.X, g_RayGroups.Y, 1);
-        Transition(commandList, g_RayOrder.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
         const auto giUav = Gpu(RendererState::g_kSSGI_UAV_INDEX);
         if (g_SsgiDirectPso)
         {
             Transition(commandList, g_Gi.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            commandList->SetPipelineState(g_SsgiDirectPso.Get());
+            auto tracePso = g_SsgiDirectPso.Get();
+            if (g_LocalTracePso)
+            {
+                tracePso = constants.FeatureFlags.x ? g_LocalTracePso.Get() : g_IdentityTracePso.Get();
+            }
+            commandList->SetPipelineState(tracePso);
             BindCommon(commandList, deDepthSrv, deNormalSrv, deLightSrv, raySrv, giUav, deNormalUav, deLightUav,
                        deGiUav, frameIndex);
             commandList->Dispatch(g_RayGroups.X, g_RayGroups.Y, 1);

@@ -403,6 +403,12 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <ShaderType>Compute</ShaderType>
       <OutputName>%(Filename).2d</OutputName>
     </DxcShader>
+    <DxcShader Include="shader\hlsl\SsgiLocalTraceCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\SsgiIdentityTraceCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
     <DxcShader Include="shader\hlsl\SsgiResolveCS.hlsl">
       <ShaderType>Compute</ShaderType>
     </DxcShader>
