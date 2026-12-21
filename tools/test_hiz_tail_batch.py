@@ -1,6 +1,7 @@
 """Execute the production Hi-Z copy and reduce shaders on real Vulkan textures.
 Compare every mip texel in both batching schedules with an independent rational
-footprint oracle. HIZ_REFERENCE_SHADER can supply a pre-change HiZReduceCS.hlsl.
+footprint oracle. HIZ_REFERENCE_SHADER / HIZ_REFERENCE_COPY supply pre-change
+HiZReduceCS.hlsl / HiZCopyCS.hlsl; HIZ_BENCH_COPY=1 times the two copy shaders.
 DXC, VULKAN_INCLUDE and VK_DRIVER_FILES select the toolchain.
 """
 import os
@@ -20,6 +21,9 @@ def main():
         dxc = os.getenv('DXC', 'dxc')
         shaders = {name: HLSL/(name+'.hlsl') for name in ['HiZCopyCS', 'HiZReduceCS']}
         shaders['reference'] = os.getenv('HIZ_REFERENCE_SHADER', shaders['HiZReduceCS'])
+        shaders['referenceCopy'] = os.getenv('HIZ_REFERENCE_COPY', shaders['HiZCopyCS'])
+        if os.getenv('HIZ_BENCH_COPY') == '1' and not os.getenv('HIZ_REFERENCE_COPY'):
+            raise RuntimeError('HIZ_BENCH_COPY requires an explicit HIZ_REFERENCE_COPY')
         for name, shader in shaders.items():
             args = [dxc, '-T', 'cs_6_0', '-E', 'main', '-O3', '-WX', '-Ges', shader]
             run(*args, '-Fo', name+'.dxil')

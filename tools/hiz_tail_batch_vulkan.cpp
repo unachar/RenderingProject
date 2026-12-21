@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "harness.inc"
 #include "rendering/hizreductionbatch.h"
 
@@ -161,15 +162,78 @@ static Stats Test(Harness& h, VkPipeline copy, VkPipeline reduce, Size size, U s
     Require(!std::memcmp(stage.data,expected.data(),expected.size()*4),"Hi-Z pyramid differs from CPU rational oracle");
     return s;
 }
+// Optional ABBA timestamp experiment for isolated copy-plus-reduce dispatches.
+// Kept out of correctness gating: on this harness all times are software Vulkan.
+static void BenchmarkCopy(Harness& h, VkPipeline before, VkPipeline after, Size n, U mips)
+{
+    Image input(h,n,1), dst(h,n,mips);
+    Buffer params;
+    h.Alloc(params,32); h.Bind(0,params);
+    const U cb[]={n[0],n[1],n[0],n[1],0u,1u,mips,0u}; std::memcpy(params.data,cb,sizeof(cb));
+    input.Bind(1,0);
+    for(U i=0;i<4;++i) dst.Bind(2+i,std::min(i,mips-1));
+    Submit(h,[&](auto cmd){
+        input.Prepare(cmd); dst.Prepare(cmd);
+        VkClearColorValue clear{}; clear.float32[0]=.432f;
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+        vkCmdClearColorImage(cmd,input.image,VK_IMAGE_LAYOUT_GENERAL,&clear,1,&range);
+        Barrier(cmd,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
+    });
+    U count{}; vkGetPhysicalDeviceQueueFamilyProperties(h.physical,&count,nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(h.physical,&count,families.data());
+    const auto family=std::find_if(families.begin(),families.end(),[](auto f){return f.queueFlags&VK_QUEUE_COMPUTE_BIT;});
+    Require(family!=families.end() && family->timestampValidBits,"compute timestamps unavailable");
+    const uint64_t mask=UINT64_MAX>>(64-family->timestampValidBits);
+    VkPhysicalDeviceProperties props{}; vkGetPhysicalDeviceProperties(h.physical,&props);
+    auto info=Struct<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+    info.queryType=VK_QUERY_TYPE_TIMESTAMP; info.queryCount=2;
+    VkQueryPool queries{}; CALL(vkCreateQueryPool(h.device,&info,nullptr,&queries));
+    constexpr U repeats=4;
+    std::array<std::vector<double>,2> times;
+    for(U turn=0;turn<20;++turn){
+        const U i=std::array<U,4>{0,1,1,0}[turn%4];
+        Submit(h,[&](auto cmd){
+            vkCmdResetQueryPool(cmd,queries,0,2);
+            vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,h.pipelineLayout,0,1,&h.descriptorSet,0,nullptr);
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,i?after:before);
+            vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries,0);
+            for(U j=0;j<repeats;++j){
+                vkCmdDispatch(cmd,(n[0]+15)/16,(n[1]+15)/16,1);
+                Barrier(cmd,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_WRITE_BIT);
+            }
+            vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,1);
+        });
+        uint64_t ticks[2]{};
+        CALL(vkGetQueryPoolResults(h.device,queries,0,2,sizeof(ticks),ticks,sizeof(ticks[0]),VK_QUERY_RESULT_64_BIT));
+        if(turn>=4) times[i].push_back(double((ticks[1]-ticks[0])&mask)*double(props.limits.timestampPeriod)/(1000.0*repeats));
+    }
+    vkDestroyQueryPool(h.device,queries,nullptr);
+    double median[2]={};
+    for(int i=0;i<2;++i) {
+        auto& v=times[i]; std::sort(v.begin(),v.end()); median[i]=(v[3]+v[4])*.5;
+    }
+    std::printf("Software copy %ux%u, %u mips: %.1f -> %.1f us, ratio %.3f (ABBA median)\n",
+                n[0],n[1],mips,median[0],median[1],median[1]/median[0]);
+}
+
 int main()
 {
     try {
         Harness h; h.Init();
         auto copy=h.Compile("HiZCopyCS.spv","main"),reduce=h.Compile("HiZReduceCS.spv","main");
         auto reference=h.Compile("reference.spv","main");
+        auto oldCopy=h.Compile("referenceCopy.spv","main");
+        const char* const benchmark=std::getenv("HIZ_BENCH_COPY");
+        if(benchmark && std::string(benchmark)=="1"){
+            for(auto n:{Size{1920,1080},{1280,720},{960,540},{959,539},{600,300},{602,302}}) {
+                std::vector<Size> dims{n}; for(U i=1;i<4;++i) dims.push_back(Next(dims.back()));
+                BenchmarkCopy(h,oldCopy,copy,n,OldBatch(dims,0));
+            }
+        }
         uint64_t words=0; U cases=0, saved=0,used=0;
         auto compare=[&](Size n,U seed,U limit) {
-            const auto a=Test(h,copy,reference,n,seed,false,limit),b=Test(h,copy,reduce,n,seed,true,limit);
+            const auto a=Test(h,oldCopy,reference,n,seed,false,limit),b=Test(h,copy,reduce,n,seed,true,limit);
             Require(b.dispatches<=a.dispatches && b.groupCount<=a.groupCount && b.srvReads<=a.srvReads,"work grew");
             if(n[0]>=500) std::printf("%ux%u: %u -> %u dispatches, %llu -> %llu source depth reads\n",
                 n[0],n[1],a.dispatches,b.dispatches,(unsigned long long)a.srvReads,(unsigned long long)b.srvReads);
@@ -179,6 +243,10 @@ int main()
         for (Size n:{Size{1,257},{257,1},{31,127},{131,67},{256,256},{600,300},{960,540},{1280,720},{1920,1080}})
             compare(n,73,16);
         for(U limit=1;limit<=8;++limit)compare({71,33},91,limit);
+        for(U limit=1;limit<=4;++limit) {
+            compare({64,32},limit,limit); // cap each copy-batch length on exact halves
+            compare({46,32},limit+7,limit); // partially populated group and odd intermediate
+        }
         Require(saved>0 && used>0,"tail path not exercised");
         std::printf("PASS: %u cases, %llu depth texels (every mip) bit-identical to oracle on both schedules; "
                     "%u dispatches avoided.\n",cases,(unsigned long long)words,saved);

@@ -14,101 +14,57 @@ cbuffer HiZConstants : register(b0)
     uint Padding;
 };
 
-groupshared float s_DepthTile[16][16];
-// Ping-pong reductions: another wave may still be reading the source tile.
-groupshared float s_HalfTile[8][8];
+// One lane owns a 2x2 source quad. The copy and first reduction never spill
+// through group memory; higher levels still use a barrier between each writer
+// and reader. Dispatch footprint is unchanged at 16x16 source pixels.
+groupshared float s_Mip1[8][8];
+groupshared float s_Mip2[4][4];
 
-// Copies full-resolution depth into mip 0 and optionally generates up to 3 additional
-// exact 2x2-reduced mips in groupshared memory to avoid intermediate VRAM round-trips.
-[numthreads(16, 16, 1)]
-void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, uint3 dispatchThreadId : SV_DispatchThreadID)
+float CopyPixel(uint2 p)
 {
-    const uint2 pixel = dispatchThreadId.xy;
-    float depth = 1.0f;
-
-    if (all(pixel < DestinationExtent))
+    if (all(p < DestinationExtent))
     {
-        depth = SourceDepth.Load(int3(pixel, 0));
-        Destination0[pixel] = depth;
+        float d = SourceDepth.Load(int3(p, 0));
+        Destination0[p] = d;
+        return d;
     }
+    return 1.0f;
+}
 
-    if (BatchMips <= 1u)
-    {
-        return;
-    }
+[numthreads(8, 8, 1)]
+void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint3 tid : SV_DispatchThreadID)
+{
+    const uint2 pixel = tid.xy * 2u;
+    const float d00 = CopyPixel(pixel);
+    const float d10 = CopyPixel(pixel + uint2(1u, 0u));
+    const float d01 = CopyPixel(pixel + uint2(0u, 1u));
+    const float d11 = CopyPixel(pixel + uint2(1u, 1u));
+    if (BatchMips <= 1u) return;
 
-    const uint localX = groupThreadId.x;
-    const uint localY = groupThreadId.y;
-    s_DepthTile[localY][localX] = depth;
+    const float mip1 = min(min(d00, d10), min(d01, d11));
+    if (all(tid.xy < (DestinationExtent >> 1u))) Destination1[tid.xy] = mip1;
+    if (BatchMips <= 2u) return;
+    s_Mip1[local.y][local.x] = mip1;
     GroupMemoryBarrierWithGroupSync();
 
-    if (localX < 8u && localY < 8u)
+    if (all(local.xy < 4u))
     {
-        const uint childX = localX * 2u;
-        const uint childY = localY * 2u;
-        const float d00 = s_DepthTile[childY][childX];
-        const float d10 = s_DepthTile[childY][childX + 1u];
-        const float d01 = s_DepthTile[childY + 1u][childX];
-        const float d11 = s_DepthTile[childY + 1u][childX + 1u];
-        const float reduced = min(min(d00, d10), min(d01, d11));
-        const uint2 mip1Pixel = groupId.xy * 8u + uint2(localX, localY);
-        const uint2 mip1Extent = DestinationExtent >> 1u;
-
-        if (all(mip1Pixel < mip1Extent))
-        {
-            Destination1[mip1Pixel] = reduced;
-        }
-        s_HalfTile[localY][localX] = reduced;
+        const uint2 p = local.xy * 2u;
+        const float mip2 = min(min(s_Mip1[p.y][p.x], s_Mip1[p.y][p.x+1u]),
+                               min(s_Mip1[p.y+1u][p.x], s_Mip1[p.y+1u][p.x+1u]));
+        const uint2 outPixel = group.xy*4u + local.xy;
+        if (all(outPixel < (DestinationExtent >> 2u))) Destination2[outPixel] = mip2;
+        s_Mip2[local.y][local.x] = mip2;
     }
-
-    if (BatchMips <= 2u)
-    {
-        return;
-    }
-
+    if (BatchMips <= 3u) return;
     GroupMemoryBarrierWithGroupSync();
 
-    if (localX < 4u && localY < 4u)
+    if (all(local.xy < 2u))
     {
-        const uint childX = localX * 2u;
-        const uint childY = localY * 2u;
-        const float d00 = s_HalfTile[childY][childX];
-        const float d10 = s_HalfTile[childY][childX + 1u];
-        const float d01 = s_HalfTile[childY + 1u][childX];
-        const float d11 = s_HalfTile[childY + 1u][childX + 1u];
-        const float reduced = min(min(d00, d10), min(d01, d11));
-        const uint2 mip2Pixel = groupId.xy * 4u + uint2(localX, localY);
-        const uint2 mip2Extent = DestinationExtent >> 2u;
-
-        if (all(mip2Pixel < mip2Extent))
-        {
-            Destination2[mip2Pixel] = reduced;
-        }
-        s_DepthTile[localY][localX] = reduced;
-    }
-
-    if (BatchMips <= 3u)
-    {
-        return;
-    }
-
-    GroupMemoryBarrierWithGroupSync();
-
-    if (localX < 2u && localY < 2u)
-    {
-        const uint childX = localX * 2u;
-        const uint childY = localY * 2u;
-        const float d00 = s_DepthTile[childY][childX];
-        const float d10 = s_DepthTile[childY][childX + 1u];
-        const float d01 = s_DepthTile[childY + 1u][childX];
-        const float d11 = s_DepthTile[childY + 1u][childX + 1u];
-        const float reduced = min(min(d00, d10), min(d01, d11));
-        const uint2 mip3Pixel = groupId.xy * 2u + uint2(localX, localY);
-        const uint2 mip3Extent = DestinationExtent >> 3u;
-
-        if (all(mip3Pixel < mip3Extent))
-        {
-            Destination3[mip3Pixel] = reduced;
-        }
+        const uint2 p = local.xy * 2u;
+        const float mip3 = min(min(s_Mip2[p.y][p.x], s_Mip2[p.y][p.x+1u]),
+                               min(s_Mip2[p.y+1u][p.x], s_Mip2[p.y+1u][p.x+1u]));
+        const uint2 outPixel = group.xy*2u + local.xy;
+        if (all(outPixel < (DestinationExtent >> 3u))) Destination3[outPixel] = mip3;
     }
 }
