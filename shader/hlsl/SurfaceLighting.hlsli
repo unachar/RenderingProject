@@ -1061,6 +1061,7 @@ float3 MLRectTextureMean(uint textureIndex)
 // ---------------------------------------------------------------------------------------------
 struct SurfaceLightAccumulator
 {
+    SurfaceAtmosphereReceiver Atmosphere; // Draw-local, fixed for this receiver; not accumulated.
     float3 PbrDirect;
     float3 DirSum;
     float3 ColorSum;
@@ -1248,7 +1249,7 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
     float3 singleColor = authoredLightColor * lightIntensityValue * singleAttenuation * shadowVisibility;
     if (!decalLight)
     {
-        singleColor = ApplyAtmosphereToLightCommon(worldPos, singleDir, singleColor, singleVolume);
+        singleColor = ApplySurfaceAtmosphereReceiver(acc.Atmosphere, singleDir, singleColor, singleVolume);
     }
 
     if (evaluatePbr)
@@ -1306,7 +1307,7 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
         if (!decalLight)
         {
             float toonVolume = 0.0f;
-            toonRadiance = ApplyAtmosphereToLightCommon(worldPos, singleDir, toonRadiance, toonVolume);
+            toonRadiance = ApplySurfaceAtmosphereReceiver(acc.Atmosphere, singleDir, toonRadiance, toonVolume);
         }
         acc.PbrDirect += sampleWeight * EvaluateLiveToonLightStyled(
             albedo, normal, viewDir, singleDir, toonRadiance, shadowVisibility, decalLight ? 1.0f : lightPositionType.w,
@@ -1492,6 +1493,7 @@ float2 ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, 
 
     int count = min((int)round(LightCount.x), MAX_SHADER_LIGHTS);
     SurfaceLightAccumulator acc = (SurfaceLightAccumulator)0;
+    acc.Atmosphere = PrepareSurfaceAtmosphereReceiver(worldPos);
     PbrSurfacePrecomputed pbrPrecomputed = (PbrSurfacePrecomputed)0;
     if (evaluatePbr)
     {
@@ -1642,7 +1644,7 @@ float2 ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, 
         float legacyVolume = 0.0f;
         ResolveLightCommon(worldPos, lightDir, attenuation, legacyVolume);
         lightColor = max(LightColor.rgb, float3(0.0f, 0.0f, 0.0f)) * max(LightColor.a, 0.0f) * attenuation;
-        lightColor = ApplyAtmosphereToLightCommon(worldPos, lightDir, lightColor, legacyVolume);
+        lightColor = ApplySurfaceAtmosphereReceiver(acc.Atmosphere, lightDir, lightColor, legacyVolume);
         if (evaluatePbr)
         {
             pbrDirectLight = EvaluatePbrDirectLightPrecomputed(normal, viewDir, lightDir, lightColor, pbrPrecomputed);

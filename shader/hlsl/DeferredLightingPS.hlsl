@@ -733,6 +733,7 @@ float4 MegaLightsShadePS(PSInputPostProcess input) : SV_Target
         PbrSurfacePrecomputed pbrPrecomputed =
             BuildPbrSurfacePrecomputed(surfaceNormal, viewDir, baseColor.rgb, material.rgb, shadowSoftness);
         SurfaceLightAccumulator acc = (SurfaceLightAccumulator)0;
+        acc.Atmosphere = PrepareSurfaceAtmosphereReceiver(position);
         // a = 1 + ヒット距離（最も近いサンプルのライトまで）。サンプル走査と同時に集計して二重読み込みを避ける。
         float hitDistance = 1.0e4f;
         MLAccumulateStochasticSamples(position, 0.0f, 0.0f, surfaceNormal, input.Position.xy, 1, viewDir, baseColor.rgb,
