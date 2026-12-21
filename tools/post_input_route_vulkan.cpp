@@ -11,7 +11,7 @@ int main(){
         CALL(vkAllocateDescriptorSets(h.device,&da,&direct));
         constexpr U w=257, ht=67,n=w*ht;
         Buffer cb,hist,exp;h.Alloc(cb,1312);h.Alloc(hist,64*4);h.Alloc(exp,(4+((w+31)/32)*((ht+31)/32))*4);
-        uint64_t words=0,cases=0,nans=0;
+        uint64_t words=0,cases=0,nans=0,identityWords=0;
         for(bool hdr:{false,true}) {
             const auto fmt=hdr?VK_FORMAT_R16G16B16A16_SFLOAT:VK_FORMAT_R8G8B8A8_UNORM;
             Image scene,depth,vel,postA,postB;scene.Init(h,w,ht,fmt,false);postA.Init(h,w,ht,fmt,true);
@@ -89,6 +89,13 @@ int main(){
                     Sync(h,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
                     End(h);
                     const auto out=(mode&8u?postA:postB).Read();
+                    // At this point PostA is a typed UAV product, just as after fog
+                    // Composite. Check bypassing identity Resolve on that product:
+                    // compare the entire stored image, including alpha and NaN payloads.
+                    if(!fast && !(mode & (2u|4u|8u))){
+                        Require(postA.Read()==out,"identity Resolve changes post UAV storage");
+                        identityWords+=n*4;
+                    }
                     if(!fast){reference=out;refHist.assign(hist.As<U>(),hist.As<U>()+64);refExp.assign(exp.As<U>(),exp.As<U>()+exp.size/4);}
                     else{
                         if(out!=reference && !mode&&hdr){
@@ -108,7 +115,7 @@ int main(){
                 }
             }
         }
-        std::printf("%llu typed HDR/SDR post chains, %llu channels; nonfinite payload-only differences %llu.\n",
-           (unsigned long long)cases,(unsigned long long)words,(unsigned long long)nans);
+        std::printf("%llu typed HDR/SDR post chains, %llu channels; nonfinite payload-only differences %llu; retained UAV %llu exact channels.\n",
+           (unsigned long long)cases,(unsigned long long)words,(unsigned long long)nans,(unsigned long long)identityWords);
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

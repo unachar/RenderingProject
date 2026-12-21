@@ -21,14 +21,16 @@ def main():
         def run(*args):
             subprocess.run([str(x) for x in args],cwd=wd,check=True,
                            env={**os.environ,'XDG_CACHE_HOME':str(wd/'cache')})
-        route=section(prod,'        const bool needComposite =','        ID3D12DescriptorHeap* heaps[]')
+        route=section(prod,'        const bool knownPostFormat =','        ID3D12DescriptorHeap* heaps[]')
         (wd/'route.inl').write_text(route)
         # The former graph unconditionally wrote PostA before the histogram/lens reads.
         force=route.replace('const bool needComposite = fog ||','const bool needComposite = reference || fog ||')
         assert force!=route
         (wd/'route.inl').write_text(force)
-        (wd/'record.inl').write_text(section(prod,'        BeginEffectRead(commands, scene, depth, velocity);',
-                                              '\n    }\n\n  private:'))
+        record=section(prod,'        BeginEffectRead(commands, scene, depth, velocity);','\n    }\n\n  private:')
+        assert record.count('const bool fogOnlyResolve = fog &&')==1
+        (wd/'record.inl').write_text(record.replace('const bool fogOnlyResolve = fog &&',
+                                                    'const bool fogOnlyResolve = !reference && fog &&'))
         (wd/'helpers.inl').write_text(section(prod, '    static void BeginEffectRead(', '    static constexpr UINT kFrames ='))
         assert prod.count('srv2D(postInput, 6);')==1 and prod.count('uavTexture(s_PostA.Get(), 2, false);')==1
         run(os.environ.get('CXX','c++'),'-std=c++17','-O2','-Wall','-Wextra','-Werror','-pedantic','-I'+tmp,

@@ -483,8 +483,9 @@ class AdvancedEffects final
         // With no medium, Composite only round-trips the scene through an identical
         // post format. Meter/resolve from the immutable scene SRV instead. Keep PostA
         // as a distinct *writable* destination for DOF and downstream ping-pong.
-        const bool needComposite = fog || (sceneDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT &&
-                                           sceneDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM);
+        const bool knownPostFormat = sceneDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                                     sceneDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+        const bool needComposite = fog || !knownPostFormat;
         WriteDescriptors(slot, scene, depth, velocity ? velocity : depth, current, shadowMap,
                          needComposite ? s_PostA.Get() : scene);
 
@@ -624,7 +625,15 @@ class AdvancedEffects final
             s_Transient.Activate(1, commands);
         }
         ID3D12Resource* result = s_PostB.Get();
-        if (halfLens)
+        // Composite has already produced the fogged image. With no lens/exposure
+        // work Resolve is an identity, and local exposure cannot be active alone.
+        // Bloom picks the other post target from its actual input.
+        const bool fogOnlyResolve = fog && knownPostFormat && !exposure && !motionBlur && !dof;
+        if (fogOnlyResolve)
+        {
+            result = s_PostA.Get();
+        }
+        else if (halfLens)
         {
             RenderProfiler::ScopedEvent profile("Half resolution MB / DOF", commands);
             const UINT parameters[] = {s_HalfWidth, s_HalfHeight, dof ? 1u : 0u, 0};

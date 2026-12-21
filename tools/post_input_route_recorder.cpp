@@ -32,7 +32,7 @@ struct {UINT x,y,z;} s_FroxelExtent{23,12,16};
 bool s_FogHistoryValid,s_ExposureReset,s_AliasActive;
 ID3D12Resource* t6{};
 struct Commands {
-    Handle* pso{}; bool fog,effectExposure,dof,half;
+    Handle* pso{}; bool fog,effectExposure,motion,dof,half;
     UINT composite=0,transitions=0,alias=~0u; std::vector<Handle*> dispatches;
     void SetDescriptorHeaps(UINT,Handle**) {}
     void SetComputeRoot32BitConstants(UINT,UINT,const void*,UINT){}
@@ -56,7 +56,7 @@ struct Commands {
         if(pso==&s_ExposureAdapt)s_Exposure.value=s_Histogram.value;
         if(pso==&s_Resolve||pso==&s_ResolveHalf){
             if(pso==&s_Resolve)assert(!s_AliasActive||alias==1);
-            write(half?s_HalfLens[0]:s_PostB,read(*t6)+(effectExposure?s_Exposure.value:0)+100u);
+            write(half?s_HalfLens[0]:s_PostB,read(*t6)+(effectExposure?s_Exposure.value:0)+(motion?100u:0u));
         }
         if(pso==&s_DofHalf)write(s_HalfLens[1],read(s_HalfLens[0])+200u);
         if(pso==&s_UpsampleLens) {
@@ -85,6 +85,8 @@ struct Result {uint64_t value;UINT composite,transitions;std::vector<Handle*> ca
 Result Run(UINT mask,UINT fmt,bool reference){
     bool fog=mask&1u,exposure=mask&2u,dof=mask&4u,halfLens=mask&8u,dualBloom=mask&16u,bloomPass=mask&32u;
     bool postProcessEnabled=mask&64u,bloomOnly=mask&128u;
+    bool motionBlur=mask&8192u;
+    halfLens = halfLens && (motionBlur || dof); // production EnsureHalfLens precondition
     s_AliasActive=mask&256u;
     auto* scene=&realScene; auto* depth=&depthTex;auto* velocity=mask&512u?&vel:nullptr;
     auto* cloud=(fog&&(mask&1024u))?&cld:nullptr;auto* cloudDepth=cloud?&cldDepth:nullptr;
@@ -95,7 +97,7 @@ Result Run(UINT mask,UINT fmt,bool reference){
     for(auto* t:{&s_PostA,&s_PostB,&s_Integrated,&s_Froxels[0],&s_Froxels[1],&s_HalfLens[0],&s_HalfLens[1]})*t={kRead,123};
     for(auto* t:{scene,depth,&vel,&cld,&cldDepth,&shad})*t={D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,mask+532u};
     for(auto* t:{&s_Histogram,&s_Exposure})*t={D3D12_RESOURCE_STATE_UNORDERED_ACCESS,17};
-    Commands cmd{}; cmd.fog=fog;cmd.effectExposure=exposure;cmd.dof=dof;cmd.half=halfLens;
+    Commands cmd{}; cmd.fog=fog;cmd.effectExposure=exposure;cmd.dof=dof;cmd.half=halfLens;cmd.motion=motionBlur;
     Commands* commands=&cmd;
 #include "route.inl"
 #include "record.inl"
@@ -104,15 +106,17 @@ Result Run(UINT mask,UINT fmt,bool reference){
     return {scene->value,cmd.composite,cmd.transitions,std::move(cmd.dispatches)};
 }
 int main(){
-    UINT tests=0,skipped=0;
-    for(UINT format:{10u,28u,999u})for(UINT mask=0;mask<8192;++mask){
+    UINT tests=0,skipped=0,skipResolve=0;
+    for(UINT format:{10u,28u,999u})for(UINT mask=0;mask<16384;++mask){
         auto ref=Run(mask,format,true),opt=Run(mask,format,false);
         assert(ref.value==opt.value && ref.composite==1);
         bool bypass=(mask&1u)==0&&format!=999u;
         auto exp=ref.calls;
         if(bypass){auto i=std::find(exp.begin(),exp.end(),&s_Composite);assert(i!=exp.end());exp.erase(i);++skipped;}
-        assert(opt.composite==!bypass && ref.transitions-opt.transitions==(bypass?2u:0u) && opt.calls==exp);
+        bool keepFog=(mask&1u) && !(mask&(2u|4u|8192u)) && format!=999u;
+        if(keepFog){auto i=std::find(exp.begin(),exp.end(),&s_Resolve);assert(i!=exp.end());exp.erase(i);++skipResolve;}
+        assert(opt.composite==!bypass && ref.transitions-opt.transitions==((bypass||keepFog)?2u:0u) && opt.calls==exp);
         ++tests;
     }
-    std::printf("%u post-chain graph pairs, %u direct scene routes; payload, alias ordering and final states identical.\n",tests,skipped);
+    std::printf("%u post-chain graph pairs, %u direct scene + %u direct fog-output routes; payload, alias ordering and final states identical.\n",tests,skipped,skipResolve);
 }
