@@ -6,6 +6,7 @@
 #include "physicssystem.h"
 #include "transformmath.h"
 #include "../audio/xaudiomusicplayer.h"
+#include <algorithm>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
@@ -536,34 +537,71 @@ namespace Una::GameServices
         s_PendingDestroys.push_back({target, (std::max)(delaySeconds, 0.0f)});
     }
 
+    template <typename Visitor>
+    static void ForEachDirectChild(EntityID parent, Visitor&& visit)
+    {
+        if (!SceneHierarchy::HasTransform(parent))
+        {
+            return;
+        }
+        // The visitor only reads scene state. The parent's validity cannot change mid-query.
+        ComponentManager::ForEachComponent<TransformComponent>([&](EntityID entity, const TransformComponent& transform) {
+            if (transform.Parent == parent && SceneHierarchy::HasTransform(entity))
+            {
+                visit(entity);
+            }
+        });
+    }
+
     std::vector<EntityID> GetChildren(EntityID parent)
     {
         std::vector<EntityID> children;
-        if (!SceneHierarchy::HasTransform(parent))
-        {
-            return children;
-        }
-        for (EntityID entity : SceneHierarchy::Entities())
-        {
-            if (SceneHierarchy::Parent(entity) == parent)
-            {
-                children.push_back(entity);
-            }
-        }
+        ForEachDirectChild(parent, [&](EntityID entity) { children.push_back(entity); });
         std::sort(children.begin(), children.end());
         return children;
     }
 
+    int32_t GetChildCount(EntityID parent)
+    {
+        int32_t count = 0;
+        ForEachDirectChild(parent, [&](EntityID) { ++count; });
+        return count;
+    }
+
+    EntityID GetChild(EntityID parent, int32_t index)
+    {
+        if (index < 0 || static_cast<size_t>(index) >= ComponentManager::GetDenseEntities<TransformComponent>().size())
+        {
+            return g_kINVALID_ENTITY;
+        }
+        if (index == 0)
+        {
+            EntityID first = g_kINVALID_ENTITY;
+            ForEachDirectChild(parent, [&](EntityID entity) { first = (std::min)(first, entity); });
+            return first;
+        }
+        std::vector<EntityID> children;
+        ForEachDirectChild(parent, [&](EntityID entity) { children.push_back(entity); });
+        if (static_cast<size_t>(index) >= children.size())
+        {
+            return g_kINVALID_ENTITY;
+        }
+        auto nth = children.begin() + index;
+        std::nth_element(children.begin(), nth, children.end());
+        return *nth;
+    }
+
     EntityID FindChildByName(EntityID parent, const std::string& name)
     {
-        for (EntityID child : GetChildren(parent))
-        {
-            if (World::GetEntityName(child) == name)
+        // Keep the lowest matching ID, just as a name query over sorted children would.
+        EntityID match = g_kINVALID_ENTITY;
+        ForEachDirectChild(parent, [&](EntityID entity) {
+            if (entity < match && World::GetEntityName(entity) == name)
             {
-                return child;
+                match = entity;
             }
-        }
-        return g_kINVALID_ENTITY;
+        });
+        return match;
     }
 
     // ============================================================================

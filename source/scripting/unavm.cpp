@@ -2836,23 +2836,14 @@ namespace Una
                         }
 
                         case BuiltinMethodId::Entity_GetChildCount:
-                            ret = Value::MakeInt(
-                                static_cast<int32_t>(GameServices::GetChildren(receiver.EntityValue).size()));
+                            ret = Value::MakeInt(GameServices::GetChildCount(receiver.EntityValue));
                             hasRet = true;
                             break;
 
-                        case BuiltinMethodId::Entity_GetChild: {
-                            const std::vector<EntityID> children = GameServices::GetChildren(receiver.EntityValue);
-                            const int32_t index = stack[argBase].IntValue;
-                            EntityID child = g_kINVALID_ENTITY;
-                            if (index >= 0 && static_cast<size_t>(index) < children.size())
-                            {
-                                child = children[static_cast<size_t>(index)];
-                            }
-                            ret = Value::MakeEntity(child);
+                        case BuiltinMethodId::Entity_GetChild:
+                            ret = Value::MakeEntity(GameServices::GetChild(receiver.EntityValue, stack[argBase].IntValue));
                             hasRet = true;
                             break;
-                        }
 
                         case BuiltinMethodId::Entity_FindChild:
                             ret = Value::MakeEntity(GameServices::FindChildByName(

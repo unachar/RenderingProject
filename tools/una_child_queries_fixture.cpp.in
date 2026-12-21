@@ -1,0 +1,111 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <new>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+using EntityID = uint32_t;
+constexpr EntityID g_kINVALID_ENTITY = UINT32_MAX;
+constexpr size_t Cap = 4608;
+struct Counts { size_t alloc{}, bytes{}, sparse{}, valid{}; } calls;
+[[gnu::noinline]] void* operator new(size_t n) {
+    ++calls.alloc; calls.bytes+=n;
+    if(void* p=std::malloc(std::max<size_t>(n,1))) return p;
+    throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p,size_t) noexcept { std::free(p); }
+struct TransformComponent { float pad[57]{}; EntityID Parent=g_kINVALID_ENTITY; };
+std::vector<EntityID> ids;
+std::vector<TransformComponent> transforms;
+std::array<size_t,Cap> slot;
+std::array<bool,Cap> live,mask;
+std::array<std::string,Cap> names;
+namespace Registry { bool IsAlive(EntityID e){++calls.valid;return e<Cap && live[e];} }
+namespace ComponentManager {
+template<class T> bool HasComponent(EntityID e){return e<Cap && mask[e];}
+template<class T> const std::vector<EntityID>& GetDenseEntities(){return ids;}
+template<class T> T& GetComponentUnchecked(EntityID e){++calls.sparse;return transforms.at(slot.at(e));}
+template<class T, class F> void ForEachComponent(F&& fn){
+    for(size_t i=0;i<ids.size();++i) fn(ids[i],transforms[i]);
+}
+}
+namespace World { std::string GetEntityName(EntityID e){return names[e];} }
+namespace SceneHierarchy { @SCENE@ }
+enum class BuiltinMethodId { Entity_GetChildCount, Entity_GetChild, Entity_FindChild };
+struct Value { EntityID EntityValue{}; int32_t IntValue{};
+    static Value MakeInt(int32_t n){return {0,n};} static Value MakeEntity(EntityID id){return {id,0};}
+};
+const std::string& GetStringFromPool(const std::string& name,int){return name;}
+namespace Legacy { @OLD@ }
+namespace Current { @NEW@ }
+using B=BuiltinMethodId;
+size_t checks=0;
+void scenario(EntityID p){
+    auto a=Legacy::GameServices::GetChildren(p), b=Current::GameServices::GetChildren(p);
+    assert(a==b); ++checks;
+    for(B op:{B::Entity_GetChildCount,B::Entity_GetChild,B::Entity_FindChild}){
+        const int indices[]={INT32_MIN,-1,0,1,4,static_cast<int>(a.size()/2),
+            static_cast<int>(a.size())-1,static_cast<int>(a.size()),INT32_MAX};
+        for(int i:indices){
+            const std::string name=i<0?"":("name"+std::to_string(i%13));
+            assert(Legacy::Dispatch(op,p,i,name)==Current::Dispatch(op,p,i,name));++checks;
+        }
+    }
+}
+void scene(size_t n,unsigned seed,bool stress){
+    std::mt19937 rng(seed); live.fill(false);mask.fill(false);slot.fill(Cap);
+    ids.resize(n);std::iota(ids.begin(),ids.end(),0u);std::shuffle(ids.begin(),ids.end(),rng);
+    transforms.assign(n,{});
+    for(size_t i=0;i<n;++i){auto id=ids[i];live[id]=true;mask[id]=true;slot[id]=i;
+        EntityID parent=stress?0:rng()%static_cast<EntityID>(n+6);
+        if(!stress && rng()%9==0) parent=g_kINVALID_ENTITY;
+        transforms[i].Parent=id==0?g_kINVALID_ENTITY:parent;
+        names[id]=rng()%7?("name"+std::to_string(rng()%13)):"";
+        // Include briefly retained transform slots with dead or unregistered owners.
+        if(!stress && id%29==13) live[id]=false;
+        if(!stress && id%17==9) mask[id]=false;
+    }
+}
+using DispatchFn=int64_t(*)(B,EntityID,int,const std::string&);
+double timing(DispatchFn f,B op,int index){
+    std::vector<double> ts; double sum=0;
+    for(int k=0;k<21;++k){
+        auto b=std::chrono::steady_clock::now();
+        for(int j=0;j<12;++j)sum+=f(op,0,index,"name5");
+        ts.push_back(std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-b).count()/12);
+    }
+    static volatile double sink; sink=sum; (void)sink;
+    std::sort(ts.begin(),ts.end());return ts[10];
+}
+int main(int argc,char**){
+    scenario(g_kINVALID_ENTITY);scenario(0);
+    for(unsigned s=1;s<130;++s){
+        size_t n=3+s%79;scene(n,s,false);
+        for(EntityID p:{0u, 2u, static_cast<EntityID>(s%n), static_cast<EntityID>(n+3),g_kINVALID_ENTITY}) scenario(p);
+        for(size_t i=0;i<n/3;++i)transforms[i].Parent=1;
+        scenario(1);scenario(2);
+    }
+    scene(4096,4952,true);scenario(0);scenario(1);
+    struct Query{const char* name;B op;int index;};
+    for(auto q:{ Query{"count",B::Entity_GetChildCount,0}, Query{"negative",B::Entity_GetChild,-2},
+        Query{"first",B::Entity_GetChild,0},Query{"median",B::Entity_GetChild,2047},
+        Query{"out-of-range",B::Entity_GetChild,9000}, Query{"name",B::Entity_FindChild,0} }){
+        calls={};auto a=Legacy::Dispatch(q.op,0,q.index,"name5");auto old=calls;
+        calls={};auto b=Current::Dispatch(q.op,0,q.index,"name5");auto now=calls;assert(a==b);
+        std::printf("%s alloc %zu->%zu bytes %zu->%zu sparse %zu->%zu valid %zu->%zu",q.name,old.alloc,now.alloc,old.bytes,now.bytes,old.sparse,now.sparse,old.valid,now.valid);
+        if(argc>1)std::printf(" median us %.2f->%.2f",timing(Legacy::Dispatch,q.op,q.index),timing(Current::Dispatch,q.op,q.index));
+        std::puts("");
+        bool noAlloc=q.op==B::Entity_GetChildCount || (q.op==B::Entity_GetChild && q.index<=0);
+        if(noAlloc)assert(now.alloc==0);
+        assert(now.sparse==0);
+    }
+    std::printf("%zu differential checks passed\n",checks);
+}

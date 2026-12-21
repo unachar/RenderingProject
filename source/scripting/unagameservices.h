@@ -40,6 +40,8 @@ namespace Una::GameServices
     void DestroyEntityAfter(EntityID entity, float delaySeconds);
     // 親が parent の Entity を ID 順で返す
     std::vector<EntityID> GetChildren(EntityID parent);
+    int32_t GetChildCount(EntityID parent);
+    EntityID GetChild(EntityID parent, int32_t index);
     EntityID FindChildByName(EntityID parent, const std::string& name);
 
     // ---- Physics ----
