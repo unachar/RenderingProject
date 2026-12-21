@@ -24,7 +24,7 @@ cbuffer AaConstants : register(b4)
     float BlendFactor;
     float2 RcpFrame;
     float HistoryValid;
-    float HasMaterialAnimationMask;
+    float TaaAuxMode; // -1: 補助入力なし、0: 従来の速度のみ、1: Deferredの速度＋マスク
 };
 
 float3 RgbToYCoCg(float3 c)
@@ -112,7 +112,7 @@ float4 main(PSInputPostProcess input) : SV_TARGET
     const float3 currentRgb = CurrentColor.Load(int3(pixel, 0)).rgb;
     // マテリアルの色や法線の変化は、メッシュの速度ベクトルには現れない。
     uint2 velocityExtent = uint2(maxPixel + 1);
-    if (HasMaterialAnimationMask > 0.5f)
+    if (TaaAuxMode > 0.5f)
     {
         uint2 materialExtent;
         GBufferBaseColor.GetDimensions(materialExtent.x, materialExtent.y);
@@ -124,36 +124,49 @@ float4 main(PSInputPostProcess input) : SV_TARGET
             return float4(currentRgb, 1.0f);
         }
     }
+    // Forward+ の速度SRVは常にnull。最前面の深度を探しても参照先の速度は必ず0。
+    float2 velocity = 0;
+    [branch] if (TaaAuxMode >= 0.0f)
+    {
+        float closestDepth = -1.0f;
+        int2 closestPixel = pixel;
+        [unroll] for (int y = -1; y <= 1; ++y)
+        {
+            [unroll] for (int x = -1; x <= 1; ++x)
+            {
+                int2 neighbor = clamp(pixel + int2(x, y), int2(0, 0), maxPixel);
+                float depth = DepthBuffer.Load(int3(neighbor, 0));
+                if (depth > closestDepth)
+                {
+                    closestDepth = depth;
+                    closestPixel = neighbor;
+                }
+            }
+        }
+        int2 velocityPixel = TaaVelocityPixel(closestPixel, uint2(maxPixel + 1), velocityExtent);
+        velocity = VelocityBuffer.Load(int3(velocityPixel, 0)).ba;
+    }
+
     const float3 current = RgbToYCoCg(currentRgb);
     float3 moment1 = 0.0f;
     float3 moment2 = 0.0f;
-    float closestDepth = -1.0f;
-    int2 closestPixel = pixel;
     [unroll] for (int y = -1; y <= 1; ++y)
     {
         [unroll] for (int x = -1; x <= 1; ++x)
         {
             const int2 neighbor = clamp(pixel + int2(x, y), int2(0, 0), maxPixel);
-            // Unrolling folds this choice; preserve tap order and still test center depth.
+            // Unrolling folds this choice; preserve the original color tap order.
             const float3 sampleColor = (x == 0 && y == 0)
                                            ? current
                                            : RgbToYCoCg(CurrentColor.Load(int3(neighbor, 0)).rgb);
             moment1 += sampleColor;
             moment2 += sampleColor * sampleColor;
-            const float depth = DepthBuffer.Load(int3(neighbor, 0));
-            if (depth > closestDepth)
-            {
-                closestDepth = depth;
-                closestPixel = neighbor;
-            }
         }
     }
     const float3 mean = moment1 / 9.0f;
     const float3 sigma = sqrt(max(moment2 / 9.0f - mean * mean, 0.0f));
 
     // ---- 履歴
-    const int2 velocityPixel = TaaVelocityPixel(closestPixel, uint2(maxPixel + 1), velocityExtent);
-    const float2 velocity = VelocityBuffer.Load(int3(velocityPixel, 0)).ba;
     const float2 historyUv = uv - velocity;
     const bool historyInBounds = all(historyUv >= 0.0f) && all(historyUv <= 1.0f);
     float3 history = RgbToYCoCg(SampleHistoryCatmullRom(historyUv, textureSize));

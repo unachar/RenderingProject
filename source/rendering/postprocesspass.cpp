@@ -696,7 +696,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                 constants[17] = 1.0f / max(static_cast<float>(m_SceneWidth), 1.0f);
                 constants[18] = 1.0f / max(static_cast<float>(m_SceneHeight), 1.0f);
                 constants[19] = static_cast<float>(historyValid);
-                constants[20] = static_cast<float>(m_RenderMode == RenderMode::DEFERRED);
+                constants[20] = deferred ? 1.0f : -1.0f; // mask + motion, or typed-null auxiliaries
                 m_CommandList->SetGraphicsRoot32BitConstants(4, _countof(constants), constants, 0);
             }
             else
@@ -1156,7 +1156,7 @@ void PostProcessPass::ApplyAntiAliasing()
         cbData[17] = 1.0f / static_cast<float>(outputWidth);
         cbData[18] = 1.0f / static_cast<float>(outputHeight);
         cbData[19] = static_cast<float>(historyValid);
-        cbData[20] = static_cast<float>(m_RenderMode == RenderMode::DEFERRED);
+        cbData[20] = deferred ? 1.0f : -1.0f; // mask + motion, or typed-null auxiliaries
         m_CommandList->SetGraphicsRoot32BitConstants(4, _countof(cbData), cbData, 0);
     }
 
