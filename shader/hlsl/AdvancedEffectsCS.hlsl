@@ -974,6 +974,33 @@ float CurrentExposure(uint2 pixel, float3 color)
 // ---------------------------------------------------------------------------------------------
 // 5. 解決：モーションブラーと露出、PostA → PostB。
 // ---------------------------------------------------------------------------------------------
+struct MotionTap
+{
+    float3 color;
+    float reach;
+    bool behind;
+};
+MotionTap ReadMotionTap(int2 pixel, float centerDepth)
+{
+    MotionTap result;
+    result.color = PostA[pixel].rgb;
+    result.behind = SceneDepth[pixel] <= centerDepth + 0.00002f;
+    result.reach = 0;
+    [branch] if (!result.behind)
+    {
+        float2 sampleVelocity = SceneVelocity[pixel].zw * Extent.xy * MotionBlurParams.x;
+        result.reach = sqrt(dot(sampleVelocity, sampleVelocity)) * 0.5f;
+    }
+    return result;
+}
+// 同じテクセルを共有しても、前景の重みは元の距離 t ごとに計算する。
+void AccumulateMotionTap(MotionTap tap, float t, float velocityLength, inout float3 sum, inout float weightSum)
+{
+    float weight = tap.behind ? 1 : saturate(tap.reach - abs(t) * velocityLength + 1);
+    sum += tap.color * weight;
+    weightSum += weight;
+}
+
 float4 ResolvePixel(uint3 id)
 {
     if (any(id.xy >= Extent.xy))
@@ -994,24 +1021,31 @@ float4 ResolvePixel(uint3 id)
             float offset = Hash(id.x * 3u + id.y * 7919u + Extent.z) - 0.5f;
             float3 sum = color;
             float weightSum = 1;
-            [loop] for (uint index = 0; index < samples; ++index)
+            // 既定の8タップでは低速時に同じテクセルを何度も読む。隣接ペアの読み取りだけを
+            // 共有し、連続距離による重みと加算順は変えない。
+            [branch] if (samples == 8u)
             {
-                float t = ((index + 0.5f + offset) / samples) - 0.5f;
-                int2 samplePixel = clamp(int2(id.xy + velocity * t), 0, int2(Extent.xy) - 1);
-                float sampleDepth = SceneDepth[samplePixel];
-                // 背景のサンプルは常に加算する。前景のサンプルはこのピクセルに届くほど
-                // 移動した場合だけ加算し、静止した前景が引き伸ばされるのを防ぐ。
-                bool behind = sampleDepth <= centerDepth + 0.00002f;
-                float weight = 1;
-                [branch] if (!behind)
+                [unroll] for (uint index = 0; index < 8u; index += 2u)
                 {
-                    float2 sampleVelocity = SceneVelocity[samplePixel].zw * Extent.xy * MotionBlurParams.x;
-                    float reach = sqrt(dot(sampleVelocity, sampleVelocity)) * 0.5f;
-                    float dist = abs(t) * velocityLength;
-                    weight = saturate(reach - dist + 1);
+                    float t0 = ((index + 0.5f + offset) / 8.0f) - 0.5f;
+                    float t1 = ((index + 1u + 0.5f + offset) / 8.0f) - 0.5f;
+                    int2 p0 = clamp(int2(id.xy + velocity * t0), 0, int2(Extent.xy) - 1);
+                    int2 p1 = clamp(int2(id.xy + velocity * t1), 0, int2(Extent.xy) - 1);
+                    MotionTap tap = ReadMotionTap(p0, centerDepth);
+                    AccumulateMotionTap(tap, t0, velocityLength, sum, weightSum);
+                    [branch] if (any(p1 != p0))
+                        tap = ReadMotionTap(p1, centerDepth);
+                    AccumulateMotionTap(tap, t1, velocityLength, sum, weightSum);
                 }
-                sum += PostA[samplePixel].rgb * weight;
-                weightSum += weight;
+            }
+            else
+            {
+                [loop] for (uint index = 0; index < samples; ++index)
+                {
+                    float t = ((index + 0.5f + offset) / samples) - 0.5f;
+                    int2 samplePixel = clamp(int2(id.xy + velocity * t), 0, int2(Extent.xy) - 1);
+                    AccumulateMotionTap(ReadMotionTap(samplePixel, centerDepth), t, velocityLength, sum, weightSum);
+                }
             }
             color = sum / weightSum;
         }
