@@ -21,7 +21,7 @@ int main(){
   for(U scen=0;scen<18;++scen)for(U cn:{1u,4u,12u,32u,65u,128u,256u}){
     Params p{};for(U k=0;k<4;++k) p.vp[k][k]=p.old[k][k]=1;
     p.camera={0,0,-1,1};p.sizes={MaxCand,N,4,2};p.flags={1,1,1,1};p.w=p.h=64;p.mips=1;
-    bool multi=scen==2,mixed=scen==3||scen==6||scen==7,useNative=scen==4||scen==5||scen==9,fullNative=scen==9,small=scen>=8 && scen<=11;
+    bool multi=scen==2,mixed=scen==3||scen==6||scen==7,useNative=scen==4||scen==5||scen==9,fullNative=scen==9,small=scen>=8 && scen<=11 && !fullNative;
     U used=small?1:N;
     if(cn>32) used=std::min(used,(MaxCand/4)/cn);
     if(scen==12||scen==13) { used=std::min(used,128u); p.flags={0,0,0,0}; }
@@ -47,8 +47,8 @@ int main(){
         in.world[3][1]=float(int(i%17)-8)*.06f;in.prev[3]=in.world[3];
         if(i%11==3) in.prev[3][2]=-.3f;
         in.id={0,i%2,(i%13==3)?8u:0u,i};b[2].As<U4>()[i]={i,(scen==6 && i%7==0)?4u:i%4,0,0};
-        for(U q=0;q<6;++q)b[6].As<U>()[6*i+q]=q==1?1:i*6+q;
-        b[8].As<U>()[i]=useNative&&(fullNative||i%2);
+        for(U q=0;q<6;++q)b[6].As<U>()[6*i+q]=q==1?(i%5):i*6+q;
+        b[8].As<U>()[i]=useNative&&(fullNative||i%2)?(i%9+1):0;
     }
     struct Out{std::vector<U4> cand;std::vector<U> cmd,stats;};
     auto capture=[&](unsigned prog){
@@ -89,7 +89,7 @@ int main(){
         // Simultaneous capacity pressure: which groups win is unspecified even between two baseline runs.
         Require(a.stats==z.stats && z.stats[0]==p.sizes[0] && z.stats[9]==used-used/3,"capacity winners");
     } else Require(a.cand==z.cand&&a.cmd==z.cmd&&a.stats==z.stats,"candidate tuples, fallback or stats");++cases;totalRecords+=z.cand.size();
-    if(std::getenv("CLUSTER_LANE_BENCH") && (scen<=5||scen==9||scen==15) && (cn==1||cn==32)){
+    if((std::getenv("CLUSTER_LANE_BENCH") || std::getenv("CLUSTER_NATIVE_BENCH")) && (scen<=5||scen==9||scen==15) && (cn==1||cn==32)){
       std::array<std::vector<double>,2> times;
       for(U rep=0;rep<15;++rep)for(U j=0;j<2;++j){
           auto ix=(rep+j)%2;std::memset(b[10].data,0,64);

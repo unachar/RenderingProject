@@ -48,7 +48,9 @@ def test_meshlet_cluster_dispatch():
     run = section(renderer, "            [maxPossibleObjects](ID3D12GraphicsCommandList* list) {",
                   ");\n        graph.AddPass(").lstrip()
     launch = section(builder, "    std::array<uint32_t, 3> DispatchDimensions(", "} // 名前空間 Meshlets")
-    mapping = section(cluster, "    uint object = group", "    if (lane == 0)").replace("return;", "return UINT32_MAX;")
+    map_start = cluster.index("    uint object = group")
+    map_end = cluster.index(";", cluster.index("uint commandOffset = ", map_start)) + 1
+    mapping = cluster[map_start:map_end].replace("return;", "return UINT32_MAX;")
     reservation = section(compact, "    if (groupIndex == 0u && s_GroupVisibleCount", "\n    GroupMemoryBarrier")
     code = r"""
 #include <algorithm>

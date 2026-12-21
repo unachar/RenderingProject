@@ -24,7 +24,27 @@ def test_cluster_lane_demand():
     src = (SH/'ClusterCullingCS.hlsl').read_text()
     marker = 'if (lane >= range.w)'
     assert src.count(marker) == 1 and src.count('GroupMemoryBarrierWithGroupSync();') == 1
-    serial = remove_if(src,marker)
+    # Reconstruct the previous prefix, retaining the actual production allocator.
+    # The native shortcut must neither allocate nor leave a stale fallback instance count.
+    start = src.index('\n', src.index('uint commandOffset = '))+1
+    end = src.index('    GroupMemoryBarrierWithGroupSync();',start)
+    allocator = src[src.index('            uint first',start):src.index('\n        }\n        WriteFallbackCommand',start)]
+    old_prefix = '''    if (lane == 0) {
+        Accepted = 0;
+        FallbackCommands.Store4(commandOffset, OriginalCommands.Load4(commandOffset));
+        FallbackCommands.Store2(commandOffset + 16, OriginalCommands.Load2(commandOffset + 16));
+        if (NativeSuccess[object] != 0) FallbackCommands.Store(commandOffset + 4, 0);
+    }
+    uint4 selected = Objects[object];
+    uint4 range = selected.y < MeshCount ? Ranges[selected.y] : uint4(0, 0, 0, 0);
+    if (lane == 0 && NativeSuccess[object] == 0 && range.y != 0 && range.w != 0) {
+''' + allocator + '''
+        if (Accepted != 0) FallbackCommands.Store(commandOffset + 4, 0);
+    }
+'''
+    serial = src[:start]+old_prefix+src[end:]
+    if not os.getenv('CLUSTER_NATIVE_BENCH'):
+        serial = remove_if(serial, marker)
     harness = (TOOLS/'test_unified_field_software_vulkan.cpp').read_text().split('using V3 =')[0]
     for a,b in [('class Harness {','struct Harness {'),('VkDescriptorSetLayoutBinding, 7','VkDescriptorSetLayoutBinding, 13'),
                 ('VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;',

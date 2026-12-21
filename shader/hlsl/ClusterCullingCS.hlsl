@@ -1,6 +1,15 @@
 #include "MeshletCullingCommon.hlsli"
 groupshared uint Allocation;
 groupshared uint Accepted;
+
+void WriteFallbackCommand(uint offset, bool disabled)
+{
+    uint4 args = OriginalCommands.Load4(offset);
+    args.y = disabled ? 0u : args.y;
+    FallbackCommands.Store4(offset, args);
+    FallbackCommands.Store2(offset + 16, OriginalCommands.Load2(offset + 16));
+}
+
 [numthreads(64, 1, 1)] void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     uint object = group.x + group.y * 65535u;
     if (object >= min(ObjectCount.Load(0), ObjectCapacity))
@@ -8,43 +17,42 @@ groupshared uint Accepted;
         return;
     }
     uint commandOffset = object * 24;
-    if (lane == 0)
+    // 先行する仮想ジオメトリの結果は、このグループ全体で同じ。採用済みなら
+    // フォールバックの描画数だけをゼロにし、範囲の読み出しや同期を行わない。
+    if (NativeSuccess[object] != 0)
     {
-        Accepted = 0;
-        FallbackCommands.Store4(commandOffset, OriginalCommands.Load4(commandOffset));
-        FallbackCommands.Store2(commandOffset + 16, OriginalCommands.Load2(commandOffset + 16));
-        if (NativeSuccess[object] != 0)
+        if (lane == 0)
         {
-            FallbackCommands.Store(commandOffset + 4, 0);
+            WriteFallbackCommand(commandOffset, true);
         }
+        return;
     }
     uint4 selected = Objects[object];
     uint4 range = selected.y < MeshCount ? Ranges[selected.y] : uint4(0, 0, 0, 0);
-    if (lane == 0 && NativeSuccess[object] == 0 && range.y != 0 && range.w != 0)
+    if (lane == 0)
     {
-        uint first = Statistics.Load(0), observed;
-        [allow_uav_condition] while (true)
+        Accepted = 0;
+        if (range.y != 0 && range.w != 0)
         {
-            if (range.y > Capacity || first > Capacity - range.y)
+            uint first = Statistics.Load(0), observed;
+            [allow_uav_condition] while (true)
             {
-                Stat(36);
-                break;
+                if (range.y > Capacity || first > Capacity - range.y)
+                {
+                    Stat(36);
+                    break;
+                }
+                Statistics.InterlockedCompareExchange(0, first, first + range.y, observed);
+                if (first == observed)
+                {
+                    Accepted = 1;
+                    Allocation = first;
+                    break;
+                }
+                first = observed;
             }
-            Statistics.InterlockedCompareExchange(0, first, first + range.y, observed);
-            if (first == observed)
-            {
-                Accepted = 1;
-                Allocation = first;
-                break;
-            }
-            first = observed;
         }
-        // オブジェクト全体の割り当てに成功した。Hi-Z 用の元のコマンドは保持し、
-        // メインの不透明フォールバックリストだけがこのオブジェクトを飛ばす。
-        if (Accepted != 0)
-        {
-            FallbackCommands.Store(commandOffset + 4, 0);
-        }
+        WriteFallbackCommand(commandOffset, Accepted != 0);
     }
     GroupMemoryBarrierWithGroupSync();
     if (Accepted == 0)
