@@ -51,6 +51,12 @@ groupshared uint Accepted;
     {
         return;
     }
+    // Allocation was shared above. These lanes own no cluster and would contribute
+    // only zeroes to the statistics (there is no later group barrier).
+    if (lane >= range.w)
+    {
+        return;
+    }
     GPUInstanceData instance = Instances[selected.x];
     // 1 グループ = 1 インスタンスのため、カリング用の不変属性をループ前に 1 回だけ計算する。
     InstanceCullCache cullCache = BuildInstanceCullCache(instance);
