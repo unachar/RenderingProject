@@ -152,6 +152,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
     g_CanReuseTaaHistory = TemporalHistory::Evaluate(g_PreviousTaaState, g_CurrentTaaState, g_TaaHistoryValid).CanReuse;
     UpdateCameraConstants();
     UINT nextConstantSlot = 1; // スロット0は速度と AA が使うフレームのカメラデータを保持する。
+    bool deferredAtmosphereWasCleared = false; // このフレームで全体を中立値にクリアした場合のみ真。
     auto DrawFullscreenPass = [&](ID3D12PipelineState* pso, D3D12_CPU_DESCRIPTOR_HANDLE targetRtv,
                                   D3D12_GPU_DESCRIPTOR_HANDLE sourceHandle, float intensity, float renderModeFlag,
                                   float deferredLightStrength,
@@ -198,6 +199,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
         {
             PostProcessConstants params{};
             memcpy(&params, m_pPostProcessCbvDataBegin + GetPostProcessFrameOffset(), sizeof(params));
+            params.Quality[6].z = deferredAtmosphereWasCleared && atmosphereHandle.ptr != 0 ? 1.0f : 0.0f;
             params.Flags = XMFLOAT4(ImGuiManager::GetExposure(), intensity, renderModeFlag, m_ResolutionScale);
             params.HdrFlags = XMFLOAT4(
                 static_cast<float>(ImGuiManager::IsHdrEnabled()),
@@ -386,6 +388,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
         {
             const float atmosphereClear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
             m_CommandList->ClearRenderTargetView(m_GBufferRtvHandles[atmosphereIndex], atmosphereClear, 0, nullptr);
+            deferredAtmosphereWasCleared = true;
         }
         D3D12_RESOURCE_BARRIER atmosphereToSrv = CD3DX12_RESOURCE_BARRIER::Transition(
             m_GBufferTargets[atmosphereIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,

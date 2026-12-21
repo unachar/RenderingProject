@@ -162,6 +162,11 @@ float4 FindLiveToonScreenRim(float2 uv, int2 pixel, float depth, float3 position
 // 少ないレイマーチステップ数でも境目（縞）・ちかちか・輪郭ハローをすべて抑える。
 float4 SampleAtmosphereMediaBilateral(float2 uv, int2 fullPixel, float centerDepth, bool isBackground)
 {
+    // 書き込み側が全域をクリアした場合は、どの近傍・深度でも再構成結果は同じ。
+    [branch] if (LensParams1.z > 0.5f)
+    {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
     uint atmoWidth = 1u;
     uint atmoHeight = 1u;
     AtmosphereTexture.GetDimensions(atmoWidth, atmoHeight);

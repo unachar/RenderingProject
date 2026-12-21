@@ -1381,7 +1381,7 @@ cbuffer PostProcessParams : register(b0)
     float4 GradeGamma;
     float4 GradeGain;
     float4 LensParams0;    // ビネット、ビネットの滑らかさ、色収差（px）、フィルムグレイン
-    float4 LensParams1;    // 時刻、フレーム、未使用、未使用
+    float4 LensParams1;    // 時刻、フレーム、ディファード大気の全域中立フラグ、未使用
     float4 WeatherParams0; // 濡れ、水たまり、雪、雨
     float4 WeatherParams1; // 降雪、風の x、風の z、未使用
     float4 QualityFlags;   // エネルギー補償、面光源、OIT の有効フラグ、RT 屈折
