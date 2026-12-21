@@ -46,7 +46,7 @@ def test_meshlet_cluster_dispatch():
     caller = section(driver, "        MeshShaderRenderer::Prepare(", "\n    }")
     bounds = section(driver, "    const uint32_t maxPossibleCommands = ", "\n    graph.AddPass(")
     run = section(renderer, "            [maxPossibleObjects](ID3D12GraphicsCommandList* list) {",
-                  ");\n        graph.AddPass(").lstrip()
+                  ");\n        const bool indirectCull").lstrip()
     launch = section(builder, "    std::array<uint32_t, 3> DispatchDimensions(", "} // 名前空間 Meshlets")
     map_start = cluster.index("    uint object = group")
     map_end = cluster.index(";", cluster.index("uint commandOffset = ", map_start)) + 1

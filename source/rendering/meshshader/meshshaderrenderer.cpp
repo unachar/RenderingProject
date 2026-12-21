@@ -67,6 +67,10 @@ namespace MeshShaderRenderer
         };
 
         static_assert(sizeof(Constants) == 192);
+        // 小さい上限なら引数生成とバリアを追加するより直接起動を優先する。
+        constexpr uint32_t CullIndirectMinCapacity = 128u * 1024u;
+        constexpr uint32_t CullIndirectOffset = sizeof(D3D12_DISPATCH_ARGUMENTS);
+        static_assert(CullIndirectOffset == 12);
 
         struct Frame
         {
@@ -82,6 +86,8 @@ namespace MeshShaderRenderer
             string Reason = "Not initialized";
             ComPtr<ID3D12RootSignature> ComputeRoot, OpaqueRoot;
             ComPtr<ID3D12PipelineState> ResetPSO, ClusterPSO, CullPSO, DispatchPSO, OpaquePSO, FallbackPSO;
+            ComPtr<ID3D12PipelineState> CullArgsPSO;
+            ComPtr<ID3D12CommandSignature> CullSignature;
             ComPtr<ID3D12PipelineState> VelocityPSO, VelocityFallbackPSO;
             ComPtr<ID3D12PipelineState> NativeOpaquePSO, NativeVelocityPSO;
             ComPtr<ID3D12PipelineState> NativeBinnedOpaquePSO, NativeBinnedVelocityPSO;
@@ -476,6 +482,20 @@ namespace MeshShaderRenderer
             meshArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
             D3D12_COMMAND_SIGNATURE_DESC signature{12, 1, &meshArg, 0};
             Check(device->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&state.MeshSignature)));
+            try
+            {
+                D3D12_INDIRECT_ARGUMENT_DESC cullArg{};
+                cullArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+                D3D12_COMMAND_SIGNATURE_DESC cullSignature{sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &cullArg, 0};
+                Check(device->CreateCommandSignature(&cullSignature, nullptr, IID_PPV_ARGS(&state.CullSignature)));
+                cs("shader/hlsl/build/BuildMeshletCullDispatchCS.cso", state.CullArgsPSO);
+            }
+            catch (const std::exception& error)
+            {
+                state.CullSignature.Reset();
+                state.CullArgsPSO.Reset();
+                WriteGraphicsLog("Indirect meshlet culling unavailable, using direct dispatch: %s\n", error.what());
+            }
             D3D12_INDIRECT_ARGUMENT_DESC binArgs[2]{};
             binArgs[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
             binArgs[0].Constant.RootParameterIndex = 16;
@@ -605,7 +625,7 @@ namespace MeshShaderRenderer
             return graph.ImportResource(input);
         }
 
-        void BindCompute(ID3D12GraphicsCommandList* list)
+        void BindCompute(ID3D12GraphicsCommandList* list, bool indirectCull = false)
         {
             auto& s = Data();
             auto& f = Current();
@@ -625,7 +645,10 @@ namespace MeshShaderRenderer
             {
                 list->SetComputeRootShaderResourceView(i, resources[i]->GetGPUVirtualAddress());
             }
-            GpuSceneBuffer* outputs[] = {&f.Candidates, &f.Visible, &f.Counters, &f.Arguments, &f.Fallback};
+            // u3 is unused by MeshletCullingCS. Bind a valid UAV instead of aliasing
+            // the argument buffer while ExecuteIndirect consumes it as INDIRECT_ARGUMENT.
+            GpuSceneBuffer* outputs[] = {&f.Candidates, &f.Visible, &f.Counters,
+                                         indirectCull ? &f.Candidates : &f.Arguments, &f.Fallback};
             for (uint32_t i = 0; i < 5; ++i)
             {
                 list->SetComputeRootUnorderedAccessView(9 + i, outputs[i]->Resource()->GetGPUVirtualAddress());
@@ -787,7 +810,7 @@ namespace MeshShaderRenderer
             prepare(f.Candidates, s.Parameters.Capacity, 16);
             prepare(f.Visible, s.Parameters.Capacity, 8);
             prepare(f.Counters, 16, 4);
-            prepare(f.Arguments, 1, 12);
+            prepare(f.Arguments, 2, 12); // +0: メッシュ描画、+12: メッシュレットのカリング。
             prepare(f.Fallback, capacity, 24);
             VirtualGeometryTraversal::Prepare(graph,
                                               {instances, objects, count, objectResource, countResource, capacity});
@@ -941,9 +964,29 @@ namespace MeshShaderRenderer
                 const auto groups = Meshlets::DispatchDimensions(maxPossibleObjects);
                 list->Dispatch(groups[0], groups[1], groups[2]);
             });
+        const bool indirectCull = s.Parameters.Capacity >= CullIndirectMinCapacity && s.CullArgsPSO && s.CullSignature;
+        if (indirectCull)
+        {
+            graph.AddPass(
+                "Build Meshlet Cull Dispatch",
+                [=](RenderGraph::PassBuilder& b) {
+                    b.Read(stats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                        .Write(args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                },
+                [](ID3D12GraphicsCommandList* list) {
+                    RenderProfiler::ScopedEvent profile("Meshlet Cull Dispatch Generation", list);
+                    BindCompute(list);
+                    list->SetPipelineState(Data().CullArgsPSO.Get());
+                    list->Dispatch(1, 1, 1);
+                });
+        }
         graph.AddPass(
             "Meshlet Culling",
             [=](RenderGraph::PassBuilder& b) {
+                if (indirectCull)
+                {
+                    b.Read(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                }
                 b.Read(instances, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
                     .Read(materials, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 for (auto handle : asset)
@@ -958,11 +1001,19 @@ namespace MeshShaderRenderer
                     .ReadWrite(stats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                     .Write(visible, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             },
-            [](ID3D12GraphicsCommandList* list) {
+            [indirectCull](ID3D12GraphicsCommandList* list) {
                 RenderProfiler::ScopedEvent profile("Meshlet Culling", list);
-                BindCompute(list);
+                BindCompute(list, indirectCull);
                 list->SetPipelineState(Data().CullPSO.Get());
-                list->Dispatch((Data().Parameters.Capacity + 63) / 64, 1, 1);
+                if (indirectCull)
+                {
+                    list->ExecuteIndirect(Data().CullSignature.Get(), 1, Current().Arguments.Resource(),
+                                          CullIndirectOffset, nullptr, 0);
+                }
+                else
+                {
+                    list->Dispatch((Data().Parameters.Capacity + 63) / 64, 1, 1);
+                }
             });
         // メッシュレットの mesh nodes が使えるときは、DispatchMesh 引数の作成パスを省く（可視件数は GPU が直接読む）
         const bool meshletNodesReady =
