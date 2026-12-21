@@ -164,6 +164,8 @@ namespace
         ComPtr<ID3D12Resource> Clusters;
         UINT64 LastSeen = 0;
         UINT64 LastBuilt = 0;
+        // Last GPU build/refit/compact affecting this BLAS, including in-place updates.
+        UINT64 Revision = 0;
         // コンパクション前の結果サイズ（統計用）。
         UINT64 UncompactedBytes = 0;
         // 最後のフルビルドからのリフィット回数（変形 BLAS の定期再構築判定）。
@@ -610,10 +612,10 @@ XMFLOAT4 g_PreviousShadowDistances{};
             }
         }
 
-        void CompleteBuild(ID3D12Resource* result)
+        void CompleteBuild(BottomLevel& level)
         {
-            ++g_BlasRevision;
-            m_FinishBarriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(result));
+            level.Revision = ++g_BlasRevision;
+            m_FinishBarriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(level.Result.Get()));
         }
 
         void Finish()
@@ -801,7 +803,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             {
                 continue;
             }
-            ++g_BlasRevision;
+            level.Revision = ++g_BlasRevision;
             commandList->CopyRaytracingAccelerationStructure(compacted->GetGPUVirtualAddress(),
                                                              level.Result->GetGPUVirtualAddress(),
                                                              D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
@@ -1789,7 +1791,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                     BuildStandardClusteredBottomLevel(commandList, *geometry.ClusterSource, level, frame))
                  : BuildClusteredBottomLevel(commandList, *geometry.ClusterSource, level, frame)))
         {
-            geometryReads.CompleteBuild(level.Result.Get());
+            geometryReads.CompleteBuild(level);
             level.Vertices = geometry.Vertices;
             level.Indices = geometry.Indices;
             ++g_BlasStats.RebuildsThisFrame;
@@ -1887,7 +1889,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         }
         // アップロードヒープは GENERIC_READ のままにする。NON_PIXEL_SHADER_RESOURCE も含まれている。
         commandList->BuildRaytracingAccelerationStructure(&build, queryCount, queryCount ? &query : nullptr);
-        geometryReads.CompleteBuild(level.Result.Get());
+        geometryReads.CompleteBuild(level);
         level.Vertices = geometry.Vertices;
         level.Indices = geometry.Indices;
         level.LastBuilt = g_Serial;
@@ -2854,13 +2856,24 @@ XMFLOAT4 g_PreviousShadowDistances{};
             return false;
         }
         // The slot's upload survives BLAS refits. Check every transform, mask, ID, flag and address;
-        // a BLAS revision change still requires a new TLAS even if all instance bytes match.
+        // a referenced BLAS update still requires a new TLAS even if all instance bytes match.
         const size_t instanceBytes = instances.size() * sizeof(instances.front());
         const bool sameInstances = frame.Instances && frame.BuiltInstances.size() == instances.size() &&
                                    std::memcmp(frame.BuiltInstances.data(), instances.data(), instanceBytes) == 0;
-        if (sameInstances && frame.TopLevel && frame.BuiltBlasRevision == g_BlasRevision)
+        if (sameInstances && frame.TopLevel)
         {
-            return true;
+            // Other frame slots can build unrelated BLAS. Every accepted map node was marked seen
+            // before retirement; these are exactly the inputs of this TLAS (duplicates are safe).
+            // A changed global revision alone is not proof that these inputs changed. Fall back to
+            // a rebuild if the counter wrapped. No scan is needed on globally unchanged frames.
+            const UINT64 last = frame.BuiltBlasRevision;
+            if (last == g_BlasRevision ||
+                (last < g_BlasRevision && std::none_of(pendingBlas.begin(), pendingBlas.end(),
+                                                       [last](const auto* node) { return node->second.Revision > last; })))
+            {
+                frame.BuiltBlasRevision = g_BlasRevision;
+                return true;
+            }
         }
         if (!sameInstances)
         {
