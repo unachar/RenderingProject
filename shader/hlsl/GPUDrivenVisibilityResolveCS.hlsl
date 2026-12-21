@@ -134,10 +134,13 @@ bool CanShareVisibilityMaterial(uint material)
     {
         uint material = gSceneInstances[ids[0].x].MaterialIndex;
         share = CanShareVisibilityMaterial(material);
-        GPUInstanceData instance = gSceneInstances[ids[0].x];
-        [unroll] for (uint row = 0; row < 4; ++row)
+        [branch] if (share)
         {
-            share = share && all(abs(instance.World[row] - instance.PreviousWorld[row]) < 1e-6);
+            GPUInstanceData instance = gSceneInstances[ids[0].x];
+            [unroll] for (uint row = 0; row < 4; ++row)
+            {
+                share = share && all(abs(instance.World[row] - instance.PreviousWorld[row]) < 1e-6);
+            }
         }
     }
     GBufferOutput sharedValue = (GBufferOutput)0;

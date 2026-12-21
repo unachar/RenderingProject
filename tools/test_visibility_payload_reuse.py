@@ -19,6 +19,14 @@ SHADER = INC / "GPUDrivenVisibilityResolveCS.hlsl"
 
 def reference(source):
     # Freeze the old access/order; let the packed format and decoding evolve.
+    # Evaluate the two pose matrices even when the prior material check failed.
+    guard = "        [branch] if (share)\n        {\n            GPUInstanceData instance"
+    s0 = source.find(guard)
+    if s0 >= 0:
+        s1 = source.index("        }\n    }\n    GBufferOutput sharedValue",s0)
+        inner = source[s0+len("        [branch] if (share)\n        {\n"):s1]
+        source = source[:s0] + "".join(line[4:] for line in inner.splitlines(keepends=True)) + source[s1+len("        }\n"):]
+    source = source.replace("gSceneMaterials.Load(material * GPU_SCENE_MATERIAL_STRIDE + 60u)", "0u")
     if "void ResolvePacked(uint2 pixel, uint4 payload)" not in source:
         return source
     return source.replace("void ResolvePacked(uint2 pixel, uint4 payload)\n{",
@@ -39,9 +47,11 @@ def fixture(source):
     # Model scene records with fixed data, varying the gates relevant to sharing.
     body = body.replace("gSceneInstances[ids[0].x]", "Instance(ids[0].x)").replace(
         "gSceneMaterials.Load4(material * GPU_SCENE_MATERIAL_STRIDE + 32u)", "Metadata(material)")
-    # This harness mocks scene records (including the old, zeroed reserved word).
-    # test_visibility_material_rate.py separately tests the actual CPU-packed hints.
-    body = body.replace("gSceneMaterials.Load(material * GPU_SCENE_MATERIAL_STRIDE + 60u)", "0u")
+    # Even mock material IDs model legacy records, odd IDs carry the current header.
+    # test_visibility_material_rate.py separately checks the real CPU pack and GPU decode.
+    body = body.replace("gSceneMaterials.Load(material * GPU_SCENE_MATERIAL_STRIDE + 60u)", "CachedHint(material)")
+    body = body.replace("GPUInstanceData instance = Instance(ids[0].x);",
+                        "Reads[Ix(base)] += 65536u; GPUInstanceData instance = Instance(ids[0].x);")
     return r"""
 #include "ToonLighting.hlsli"
 cbuffer Args : register(b0) { uint Width, Height, Stride, MaterialRate; };
@@ -60,6 +70,7 @@ GPUInstanceData Instance(uint i) {
     GPUInstanceData x=(GPUInstanceData)0; x.MaterialIndex=i&7;
     x.PreviousWorld[2][1]=i&16; return x;
 }
+uint CachedHint(uint m) {return (m&1u)==0u ? 0u : (m==5u || m==7u ? 1u : 2u);}
 uint4 Metadata(uint m) {return uint4(0,m==5?1:0xffffffff,m==7?1:0,0);}
 AssetMaterialParameters LoadAssetMaterial(uint m) {
     AssetMaterialParameters x=(AssetMaterialParameters)0; x.Noise[0].Width=m==6;
