@@ -352,9 +352,6 @@ struct ChunkSurfaceCells
     float3 Weights;
     float2 WorldUv;
     int2 Cell[3];
-    float2 Uv[3];
-    float2 BasisU[3];
-    float2 BasisV[3];
 };
 
 ChunkSurfaceCells EvaluateChunkSurfaceCells(GPUInstanceData instance, float2 uv)
@@ -372,10 +369,6 @@ ChunkSurfaceCells EvaluateChunkSurfaceCells(GPUInstanceData instance, float2 uv)
     cells.Cell[0] = state.Cell1;
     cells.Cell[1] = state.Cell2;
     cells.Cell[2] = state.Cell3;
-    [unroll] for (uint c = 0; c < 3; ++c)
-    {
-        DisplacementCellBasis(worldUv, cells.Cell[c], cells.Uv[c], cells.BasisU[c], cells.BasisV[c]);
-    }
     cells.Dominant = cells.Weights.x >= cells.Weights.y && cells.Weights.x >= cells.Weights.z ? 0u
                      : (cells.Weights.y >= cells.Weights.z ? 1u : 2u);
     return cells;
@@ -544,10 +537,12 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
             [branch] if (weight > 0.0f)
             {
                 // セルの UV はタイルの UV の 1 次変換なので、微分も同じ基底で変換する
-                VisibilityUvDx = chunkCells.BasisU[c] * tileUvDx.x + chunkCells.BasisV[c] * tileUvDx.y;
-                VisibilityUvDy = chunkCells.BasisU[c] * tileUvDy.x + chunkCells.BasisV[c] * tileUvDy.y;
+                float2 cellUv, basisU, basisV;
+                DisplacementCellBasis(chunkCells.WorldUv, chunkCells.Cell[c], cellUv, basisU, basisV);
+                VisibilityUvDx = basisU * tileUvDx.x + basisV * tileUvDx.y;
+                VisibilityUvDy = basisU * tileUvDy.x + basisV * tileUvDy.y;
                 const SurfaceMaterialSample cellSample = SampleSurfaceMaterial(
-                    In, frontFace, graphGeometryNormal, assetMaterial, chunkCells.Uv[c], UseTexture != 0,
+                    In, frontFace, graphGeometryNormal, assetMaterial, cellUv, UseTexture != 0,
                     baseColorTexture, mMetallic, mRoughness);
                 surfaceSample.BaseColor += cellSample.BaseColor * weight;
                 surfaceSample.Metallic += cellSample.Metallic * weight;
