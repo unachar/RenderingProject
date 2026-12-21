@@ -1060,6 +1060,14 @@ struct SurfaceLightAccumulator
     float ShadowSum;
 };
 
+// Multiplicative visibility has an absorbing black value. Check bits so that
+// mixed colors, subnormals and non-finite inputs are never classified as black.
+bool SurfaceShadowMayTransmit(float3 visibility)
+{
+    uint3 bits = asuint(visibility);
+    return ((bits.x | bits.y | bits.z) & 0x7fffffffu) != 0u;
+}
+
 void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPositionType, float4 lightExtra,
                             float4 lightColorData, bool decalLight, bool gridCastShadow, float sampleWeight,
                             float visibilityOverride, float3 worldPos, float3 worldPosDx, float3 worldPosDy,
@@ -1137,7 +1145,7 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
 #endif
         // DXR の補助マップ：マテリアル対応の影レイが無効なときはアルファテスト / 透過率のキャスター、
         // 有効なときは TLAS に入らない 3D スプライトだけが入る（無ければ 1 が返る）。
-        if (!decalLight)
+        [branch] if (!decalLight && SurfaceShadowMayTransmit(shadowVisibility))
         {
             shadowVisibility *= SampleRasterSurfaceShadow(i, worldPos + g_PomShadowOffset,
                                                          worldPosDx + g_PomShadowOffsetDx, worldPosDy + g_PomShadowOffsetDy,
@@ -1151,12 +1159,12 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
 #ifdef SHADER_RAYTRACING
         useContactShadow = useContactShadow && SceneRayFlags.x < 0.5f;
 #endif
-        [branch] if (useContactShadow)
+        [branch] if (useContactShadow && SurfaceShadowMayTransmit(shadowVisibility))
         {
             const float contactVisibility = SampleContactShadow(worldPos + g_PomShadowOffset, normal, singleDir);
             shadowVisibility *= lerp(1.0f, contactVisibility, 0.45f);
         }
-        if (useRayShadow)
+        [branch] if (useRayShadow && SurfaceShadowMayTransmit(shadowVisibility))
         {
             uint rayWidth;
             uint rayHeight;
@@ -1165,19 +1173,22 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
                 RaytracedVisibility.SampleLevel(TextureSampler, pixelPosition / float2(rayWidth, rayHeight), 0).r;
 #if defined(SHADER_RAYTRACING) && !defined(MEGALIGHTS_FORWARD)
             // デノイズ済みの可視性は不透明 + アルファテストのキャスター。半透明 / ガラスの色付き透過率はここで掛ける
-            shadowVisibility *= TraceSceneSunTransmittance(worldPos + g_PomShadowOffset, normal, singleDir);
+            [branch] if (SurfaceShadowMayTransmit(shadowVisibility))
+            {
+                shadowVisibility *= TraceSceneSunTransmittance(worldPos + g_PomShadowOffset, normal, singleDir);
+            }
 #endif
         }
         bool useLegacyDistanceShadow = !useRayShadow && !decalLight && directionalShadow;
 #ifdef SHADER_RAYTRACING
         useLegacyDistanceShadow = useLegacyDistanceShadow && SceneRayFlags.x < 0.5f;
 #endif
-        if (useLegacyDistanceShadow)
+        [branch] if (useLegacyDistanceShadow && SurfaceShadowMayTransmit(shadowVisibility))
         {
             shadowVisibility *= SampleDistanceFieldShadow(worldPos + g_PomShadowOffset, normal, singleDir);
         }
         // ラスターと DXR の可視性の後に適用し、どちらの経路も雲の消散を上書きしないようにする。
-        if (!decalLight && i == CloudSunIndex())
+        [branch] if (!decalLight && i == CloudSunIndex() && SurfaceShadowMayTransmit(shadowVisibility))
         {
             // 雲と高さフォグの層が太陽光を遮る（霧の底の地表は直射が弱まり、拡散光が主になる）。
             shadowVisibility *= CloudSunVisibility(worldPos) * HeightFogLightTransmittance(worldPos, singleDir);
