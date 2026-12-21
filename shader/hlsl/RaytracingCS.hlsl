@@ -246,7 +246,12 @@ bool InDenoiseRange(uint2 pixel)
     {
         return false;
     }
+    // Compose-only t1 is either the primary trace's R32 viewZ or raw depth for the long-range fallback.
     const float depth = Depth.Load(int3(pixel, 0));
+    [branch] if ((Features.z & 4u) != 0u)
+    {
+        return depth < asfloat(Features.w);
+    }
     if (depth <= 0.0f)
     {
         return false;

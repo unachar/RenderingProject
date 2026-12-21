@@ -48,7 +48,9 @@ namespace
     constexpr UINT kGuideUavStart = kSrvStart + 16; // 既存の DXR と DLSS の記述子領域の後に配置する
     constexpr UINT kNrdShadowSrvStart = kGuideUavStart + 5 * kFrameCount;
     constexpr UINT kNrdAmbientSrvStart = kNrdShadowSrvStart + kFrameCount;
-    static_assert(kNrdAmbientSrvStart + kFrameCount <= RendererState::g_kENGINE_DESCRIPTOR_END);
+    constexpr UINT kComposeViewZSrvStart = kNrdAmbientSrvStart + kFrameCount;
+    static_assert(kComposeViewZSrvStart + kFrameCount <= kSrvStart + 40); // Reflection output starts at +40.
+    static_assert(kComposeViewZSrvStart + kFrameCount <= RendererState::g_kENGINE_DESCRIPTOR_END);
     static_assert(kFallbackSrv < RendererState::g_kENGINE_DESCRIPTOR_END, "DXR descriptor range exceeds engine heap");
     constexpr UINT kConstantStride = 256;
     constexpr UINT kMaximumInstances = RendererState::g_kGLASS_MAX_MESHES;
@@ -542,6 +544,16 @@ XMFLOAT4 g_PreviousShadowDistances{};
             uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             g_Device->CreateUnorderedAccessView(slotGuide.Get(), nullptr, &uav,
                                                 Cpu(kGuideUavStart + g_FrameIndex * 5 + index));
+            if (index == 2)
+            {
+                // Retain this slot's R32 guide and descriptor until its normal frame fence retires.
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.Format = formats[index];
+                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srv.Texture2D.MipLevels = 1;
+                g_Device->CreateShaderResourceView(slotGuide.Get(), &srv, Cpu(kComposeViewZSrvStart + g_FrameIndex));
+            }
         }
         const bool resize = g_NrdWidth != frame.Width || g_NrdHeight != frame.Height;
         const bool needSun = g_Settings.Denoise && Raytracing::UsesRaytracedShadows();
@@ -3528,6 +3540,13 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
     {
         constants.Features.z |= 2u;
     }
+    // Sky pixels carry viewZ=1e6; a larger (or invalid) range needs the original hardware-depth test.
+    const bool composeFromViewZ =
+        (constants.Features.z & 1u) != 0u && nrdFrame.Range > 0.0f && nrdFrame.Range <= 1000000.0f;
+    if (composeFromViewZ)
+    {
+        constants.Features.z |= 4u;
+    }
     memcpy(&constants.Features.w, &nrdFrame.Range, sizeof(float));
     if (!g_MappedConstants)
     {
@@ -3680,7 +3699,9 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
         {
             RenderProfiler::ScopedEvent composeProfile("DXR Shadow / AO Compose", commandList);
             commandList->SetComputeRootSignature(g_RootSignature.Get());
-            commandList->SetComputeRootDescriptorTable(1, depthSrv);
+            // NRD restores each external guide to kComputeRead; the trace still binds actual depth at t1.
+            commandList->SetComputeRootDescriptorTable(1, composeFromViewZ ? Gpu(kComposeViewZSrvStart + g_FrameIndex)
+                                                                          : depthSrv);
             commandList->SetComputeRootDescriptorTable(3, Gpu(kUavStart + g_FrameIndex));
             commandList->SetComputeRootConstantBufferView(4, g_Constants->GetGPUVirtualAddress() +
                                                                  g_FrameIndex * kConstantStride);
