@@ -345,6 +345,58 @@ void LumenSurfaceCache::BeginLighting(ID3D12GraphicsCommandList* commands)
     {
         return;
     }
+    // Re-capture zeros both banks. Lighting fully replaces both irradiance values at every
+    // valid texel. Invalid texels remain identical since capture is the only producer of
+    // validity. Neither pass reads the destination irradiance bank to calculate an update.
+    // Trim only the ends of each dirty run: partial overlap must not fragment GPU copy calls.
+    struct CopyRange
+    {
+        UINT First, Last;
+    };
+    std::array<CopyRange, (Capacity + 1) / 2> ranges;
+    size_t rangeCount = 0;
+    if (!full)
+    {
+        std::array<bool, Capacity> replaced{};
+        for (const auto work : m_Schedule.Captures)
+        {
+            replaced[work.Slot] = true;
+        }
+        for (const auto work : m_Schedule.Updates)
+        {
+            replaced[work.Slot] = true;
+        }
+        std::sort(m_DirtySlots.begin(), m_DirtySlots.end());
+        size_t i = 0;
+        while (i < m_DirtySlots.size())
+        {
+            UINT first = Capacity, last = 0;
+            UINT slot;
+            do
+            {
+                slot = m_DirtySlots[i++];
+                if (!replaced[slot])
+                {
+                    first = (std::min)(first, slot);
+                    last = slot;
+                }
+            } while (i < m_DirtySlots.size() && m_DirtySlots[i] <= slot + 1);
+            if (first != Capacity)
+            {
+                ranges[rangeCount++] = {first, last};
+            }
+        }
+        if (rangeCount == 0)
+        {
+            // The eliminated COPY transitions also ordered previous shader accesses. A
+            // capture already ordered all eight UAVs; otherwise order the four lighting UAVs.
+            if (m_Constants.Counts.y == 0)
+            {
+                ClearBarrier(commands);
+            }
+            return;
+        }
+    }
     D3D12_RESOURCE_BARRIER before[4];
     D3D12_RESOURCE_BARRIER after[4];
     UINT barrierIndex = 0;
@@ -364,10 +416,6 @@ void LumenSurfaceCache::BeginLighting(ID3D12GraphicsCommandList* commands)
         ++barrierIndex;
     }
     commands->ResourceBarrier(4, before);
-    if (!full && m_DirtySlots.size() > 1)
-    {
-        std::sort(m_DirtySlots.begin(), m_DirtySlots.end());
-    }
     for (UINT base : {4u, 6u})
     {
         auto* source = m_Atlases[base + m_Read].Get();
@@ -379,18 +427,9 @@ void LumenSurfaceCache::BeginLighting(ID3D12GraphicsCommandList* commands)
         }
         const CD3DX12_TEXTURE_COPY_LOCATION dst(destination, 0);
         const CD3DX12_TEXTURE_COPY_LOCATION src(source, 0);
-        // 連続するスロット行を 1 回の CopyTextureRegion にまとめてコマンド数を削減する。
-        size_t index = 0;
-        while (index < m_DirtySlots.size())
+        for (size_t i = 0; i < rangeCount; ++i)
         {
-            const UINT rangeStart = m_DirtySlots[index];
-            UINT rangeEnd = rangeStart;
-            ++index;
-            while (index < m_DirtySlots.size() && m_DirtySlots[index] <= rangeEnd + 1)
-            {
-                rangeEnd = m_DirtySlots[index];
-                ++index;
-            }
+            const auto [rangeStart, rangeEnd] = ranges[i];
             const D3D12_BOX box{0, rangeStart * CardSize, 0, AtlasWidth, (rangeEnd + 1) * CardSize, 1};
             commands->CopyTextureRegion(&dst, 0, rangeStart * CardSize, 0, &src, &box);
         }
