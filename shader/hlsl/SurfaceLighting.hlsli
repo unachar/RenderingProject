@@ -1860,8 +1860,12 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
         if (RaytracingFlags.x > 0.5f && RaytracingFlags.y > 0.5f)
             materialAo = min(materialAo, saturate(RaytracedVisibility.SampleLevel(TextureSampler, screenUv, 0).g));
     }
-    float specularOcclusion =
-        saturate(pow(max(NdotV + materialAo, 0.0f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + materialAo);
+    float specularOcclusion = 1.0f;
+    [branch] if (!hasDxrReflection)
+    {
+        specularOcclusion =
+            saturate(pow(max(NdotV + materialAo, 0.0f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + materialAo);
+    }
     float3 ambientSpecular = envSpecular * specularWeight;
     if (model == kShadingClearCoat && modelStrength > 0.0f)
     {
@@ -1882,7 +1886,7 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
     }
 
     // 反射レイは既に遮蔽を評価している。環境マップにのみ鏡面 AO を適用する。
-    float3 ambient = ambientDiffuse * materialAo + ambientSpecular * (hasDxrReflection ? 1.0f : specularOcclusion);
+    float3 ambient = ambientDiffuse * materialAo + ambientSpecular * specularOcclusion;
 
     if (!useTracedScene)
     {

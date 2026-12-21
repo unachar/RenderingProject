@@ -14,7 +14,7 @@ int main(){try{
     auto set=Struct<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);set.dstSet=h.descriptorSet;set.dstBinding=3;
     set.descriptorCount=1;set.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLER;set.pImageInfo=&info;vkUpdateDescriptorSets(h.device,1,&set,0,nullptr);
     VkPipeline pipes[2][2];for(U count=0;count<2;++count)for(U v=0;v<2;++v)pipes[count][v]=h.Compile(((v?std::string("now"):std::string("old"))+std::to_string(count)+".spv").c_str(),"Eval");
-    U cases=0;uint64_t samples=0,reads[2][2]{},skipped[2]{},unchanged[2]{};std::vector<U4> saved(N);
+    U cases=0;uint64_t expTests[2]{},samples=0,reads[2][2]{},skipped[2]{},unchanged[2]{};std::vector<U4> saved(N);
     for(U special=0;special<2;++special){Input ao,ray;
         auto tex=[&](U x,U y,U k){float f=float(int((x*17u+y*11u+k)%37u)-4)/29.f;
             if(special && (x*7u+y*13u+k)%23u==0u) f=std::numeric_limits<float>::quiet_NaN();
@@ -41,6 +41,9 @@ int main(){try{
                 if(!v&&!count)std::copy_n(p,N,saved.begin());
                 for(U i=0;i<N;++i){bool opaque=mode==1 || (mode==2 && i%2u);bool surface=c.mode[2]==1 || (c.mode[2]==2 && i%3==0);
                     bool bypass=opaque&&c.flags[3]>0&&c.hdr[3]>1.5f&&c.mode[3]&&(surface||c.rt[3]>.5f);
+                    U exp=p[i][3]>>16;bool traced=c.mode[3]&&(surface||(opaque&&c.rt[3]>.5f));
+                    Require(exp==U(count && (!v || !traced)),"wrong specular-occlusion evaluations");
+                    expTests[v]+=exp;
                     Require(!std::memcmp(p[i].data(),saved[i].data(),12),"ambient radiance changed");
                     for(U k=0;k<2;++k){U expected=opaque&&c.flags[3]>0&&(k==0?c.hdr[2]>.5f:c.rt[0]>.5f&&c.rt[1]>.5f);
                         U n=(p[i][3]>>(k*8))&255u;Require(n==U(count&&expected&&(!v||!bypass)),"sampled AO unexpectedly");
@@ -53,5 +56,6 @@ int main(){try{
     std::printf("PASS %u modes, %llu ambient pixels bits equal. SSAO %llu -> %llu, RT AO %llu -> %llu; retained %llu/%llu and elided %llu/%llu.\n",cases,
         (unsigned long long)samples,(unsigned long long)reads[0][0],(unsigned long long)reads[0][1],(unsigned long long)reads[1][0],(unsigned long long)reads[1][1],
         (unsigned long long)unchanged[0],(unsigned long long)unchanged[1],(unsigned long long)skipped[0],(unsigned long long)skipped[1]);
+    std::printf("specular-occlusion evaluations %llu -> %llu.\n",(unsigned long long)expTests[0],(unsigned long long)expTests[1]);
     vkDestroySampler(h.device,samp,nullptr);
 }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}}
