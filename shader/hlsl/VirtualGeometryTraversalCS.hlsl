@@ -173,6 +173,12 @@ bool FrustumCull(float4 sphere)
     return false;
 }
 
+bool VGHiZOccludes(float depth, float nearest, float bias)
+{
+    // Preserve the original min(1, depth) and subtraction order at a reverse-Z boundary.
+    return isfinite(depth) && nearest < min(1.0f, depth) - bias;
+}
+
 bool OcclusionCullCached(float4 sphere, VGInstanceCullCache cache)
 {
     if (!cache.OcclusionAllowed)
@@ -236,20 +242,31 @@ bool OcclusionCullCached(float4 sphere, VGInstanceCullCache cache)
         {
             continue;
         }
-        float farthest = 1.0f;
-        for (uint y = first.y; y <= last.y; ++y)
+        // The footprint now contains at most four distinct texels. If one is open
+        // or invalid, later texels cannot make the cluster occluded.
+        const float bias = max(Bias, 0.0f);
+        if (!VGHiZOccludes(HiZ.Load(int3(first, mip)), nearest, bias))
         {
-            for (uint x = first.x; x <= last.x; ++x)
+            return false;
+        }
+        if (first.x != last.x &&
+            !VGHiZOccludes(HiZ.Load(int3(last.x, first.y, mip)), nearest, bias))
+        {
+            return false;
+        }
+        if (first.y != last.y)
+        {
+            if (!VGHiZOccludes(HiZ.Load(int3(first.x, last.y, mip)), nearest, bias))
             {
-                float depth = HiZ.Load(int3(x, y, mip));
-                if (!isfinite(depth))
-                {
-                    return false;
-                }
-                farthest = min(farthest, depth);
+                return false;
+            }
+            if (first.x != last.x &&
+                !VGHiZOccludes(HiZ.Load(int3(last, mip)), nearest, bias))
+            {
+                return false;
             }
         }
-        return nearest < farthest - max(Bias, 0.0f);
+        return true;
     }
     return false;
 }
