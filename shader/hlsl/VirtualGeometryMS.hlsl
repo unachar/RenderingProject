@@ -157,21 +157,6 @@ uint3 TriangleIndicesCached(VirtualGeometryGPUAsset asset, VirtualGeometryGPUClu
     return VGLoadU8x3(Triangles, asset.TriangleOffset + cluster.TriangleOffset + primitiveIndex * 3u);
 }
 
-uint3 TriangleIndices(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, uint primitiveIndex)
-{
-    if ((asset.Flags & 2u) != 0)
-    {
-        uint slot = Residency[asset.VertexOffset + cluster.PageIndex].x;
-        ByteAddressBuffer page = GeometryPages[NonUniformResourceIndex(slot)];
-        if ((cluster.Flags & 0x10000u) != 0)
-        {
-            return VGLoadTriangle(page, cluster.VertexOffset, primitiveIndex);
-        }
-        return VGLoadU8x3(page, cluster.TriangleOffset + primitiveIndex * 3u);
-    }
-    return VGLoadU8x3(Triangles, asset.TriangleOffset + cluster.TriangleOffset + primitiveIndex * 3u);
-}
-
 uint VertexAddress(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, uint index)
 {
     if ((asset.Flags & 2u) != 0)
@@ -179,16 +164,6 @@ uint VertexAddress(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster clus
         return cluster.VertexOffset + index * 48;
     }
     return (asset.VertexOffset + cluster.VertexOffset + index) * 48;
-}
-
-uint3 VertexLoad3(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, uint address)
-{
-    if ((asset.Flags & 2u) != 0)
-    {
-        uint slot = Residency[asset.VertexOffset + cluster.PageIndex].x;
-        return GeometryPages[NonUniformResourceIndex(slot)].Load3(address);
-    }
-    return Vertices.Load3(address);
 }
 
 float3 NativeNormalCached(float3 normal, NativeClusterTransform transform)
@@ -204,17 +179,6 @@ float3 NativeNormalCached(float3 normal, NativeClusterTransform transform)
         return float3(0, 1, 0);
     }
     return normalize(transformed * transform.DetSign);
-}
-
-float3 NativePosition(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, uint index)
-{
-    if ((asset.Flags & 2u) != 0 && (cluster.Flags & 0x10000u) != 0)
-    {
-        uint slot = Residency[asset.VertexOffset + cluster.PageIndex].x;
-        ByteAddressBuffer page = GeometryPages[NonUniformResourceIndex(slot)];
-        return VGDecodePosition(page, cluster.VertexOffset, index);
-    }
-    return asfloat(VertexLoad3(asset, cluster, VertexAddress(asset, cluster, index)));
 }
 
 float3 NativeDebugColor(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, VisibleVirtualCluster item,
@@ -533,25 +497,6 @@ struct VGRasterRecord
 };
 #endif
 
-// 細分化レベルの判定用：位置と UV だけを読む（法線・色はデコードしない）
-NativeVertex ReadNativeVertexPositionUV(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, uint index)
-{
-    NativeVertex result = (NativeVertex)0;
-    result.Position = NativePosition(asset, cluster, index);
-    if ((asset.Flags & 2u) != 0)
-    {
-        uint slot = Residency[asset.VertexOffset + cluster.PageIndex].x;
-        ByteAddressBuffer page = GeometryPages[NonUniformResourceIndex(slot)];
-        result.UV = (cluster.Flags & 0x10000u) != 0 ? VGDecodeTexcoord(page, cluster.VertexOffset, index, 0)
-                                                    : asfloat(page.Load2(VertexAddress(asset, cluster, index) + 24));
-    }
-    else
-    {
-        result.UV = asfloat(Vertices.Load2(VertexAddress(asset, cluster, index) + 24));
-    }
-    return result;
-}
-
 // クラスターの三角形のうち、このレーンが受け持つものの最大分割レベル（laneCount 本のレーンで分担）。
 // 増幅シェーダーと mesh node の振り分けノードで共通。テッセレーションしないクラスターは 0
 uint NativeLaneSubdivision(VisibleVirtualCluster item, VirtualGeometryGPUCluster cluster, uint lane, uint laneCount)
@@ -565,14 +510,38 @@ uint NativeLaneSubdivision(VisibleVirtualCluster item, VirtualGeometryGPUCluster
         {
             return 0u;
         }
+        if (lane >= cluster.TriangleCount)
+        {
+            return 0u;
+        }
         const VirtualGeometryGPUAsset asset = Assets[item.Flags];
+        const bool paged = (asset.Flags & 2u) != 0u;
+        const uint pageSlot = paged ? Residency[asset.VertexOffset + cluster.PageIndex].x : 0u;
+        // 位置・UV・三角形の記述子は全て同一クラスター内で不変。UV0 は従来どおり最初の一致を選ぶ。
+        VGClusterStreams streams = (VGClusterStreams)0;
+        if (paged && (cluster.Flags & 0x10000u) != 0u)
+        {
+            ByteAddressBuffer page = GeometryPages[NonUniformResourceIndex(pageSlot)];
+            const uint base = cluster.VertexOffset;
+            streams.PositionStream = page.Load3(base + 60u);
+            if (streams.PositionStream.x != 0u)
+            {
+                streams.QuantizeOrigin = asfloat(page.Load3(base + 32u));
+                streams.QuantizeScale = asfloat(page.Load3(base + 44u));
+            }
+            streams.Uv0Stream = VGStream(page, base, 8u);
+            const uint2 indexStream = page.Load2(base + 20u);
+            streams.TriangleWidth = indexStream.x;
+            streams.TriangleOffset = indexStream.y;
+        }
         const float2 size = DisplacementTextureSize(displacement);
         for (uint face = lane; face < cluster.TriangleCount; face += laneCount)
         {
-            const uint3 indices = TriangleIndices(asset, cluster, face);
-            const NativeVertex a = ReadNativeVertexPositionUV(asset, cluster, indices.x);
-            const NativeVertex b = ReadNativeVertexPositionUV(asset, cluster, indices.y);
-            const NativeVertex c = ReadNativeVertexPositionUV(asset, cluster, indices.z);
+            const uint3 indices = TriangleIndicesCached(asset, cluster, pageSlot, streams, face);
+            // 辺レベルの入力は位置と UV のみ。法線・色の読み出しはコンパイル時に除去される。
+            const NativeVertex a = ReadNativeVertexCached(asset, cluster, pageSlot, streams, indices.x, false);
+            const NativeVertex b = ReadNativeVertexCached(asset, cluster, pageSlot, streams, indices.y, false);
+            const NativeVertex c = ReadNativeVertexCached(asset, cluster, pageSlot, streams, indices.z, false);
             const uint3 levels = NativeTriangleLevels(a, b, c, instance, size);
             level = max(level, max(levels.x, max(levels.y, levels.z)));
         }
