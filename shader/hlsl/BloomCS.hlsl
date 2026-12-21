@@ -28,6 +28,7 @@ cbuffer BloomConstants : register(b0)
     uint FirstLevel;
     // bit0 = ブルーム、bit1 = フレア、bit2 = 雨、bit3 = 雪、bit4 = 太陽のレンズフレア、bit5 = ディフュージョン、
     // bit6 = 月のレンズフレア、bit7 = 雲の透過率（t4）、bit8 = 遠景雨柱、bit9 = 雷
+    // bit10: source SRVs are private, finite FP16 mip outputs (down/up passes only).
     uint Flags;
     float DiffusionAmount;
     float DiffusionRadius; // 出力解像度のピクセル
@@ -86,6 +87,9 @@ SamplerState LinearClamp : register(s0);
 
 // HDR render targets may contain a saturated highlight or an invalid upstream
 // sample. Do not let it contaminate the whole mip chain or diffusion image.
+// bit10 is set only for validated FP16 surfaces that this chain wrote earlier.
+// Keep the defensive paths for arbitrary scene SRVs and standalone callers.
+static const uint kBloomBoundedMipInput = 1u << 10u;
 static const float kBloomHalfLimit = 65504.0f;
 float BloomFiniteChannel(float value)
 {
@@ -120,14 +124,16 @@ float3 SoftThreshold(float3 color)
     return color * contribution;
 }
 
-float3 SampleSource0(float2 uv)
+float3 SampleSource0(float2 uv, bool boundedMip)
 {
-    return BloomFiniteHdr(Source0.SampleLevel(LinearClamp, uv, 0).rgb);
+    float3 sampleValue = Source0.SampleLevel(LinearClamp, uv, 0).rgb;
+    return boundedMip ? sampleValue : BloomFiniteHdr(sampleValue);
 }
 
-float3 SampleSource1(float2 uv)
+float3 SampleSource1(float2 uv, bool boundedMip)
 {
-    return BloomFiniteHdr(Source1.SampleLevel(LinearClamp, uv, 0).rgb);
+    float3 sampleValue = Source1.SampleLevel(LinearClamp, uv, 0).rgb;
+    return boundedMip ? sampleValue : BloomFiniteHdr(sampleValue);
 }
 
 // 4 値の平均（逐次加算でオーバーフローしない）
@@ -137,28 +143,27 @@ float3 Average4(float3 a, float3 b, float3 c, float3 d)
     return a * quarter + b * quarter + c * quarter + d * quarter;
 }
 
-[numthreads(8, 8, 1)] void BloomDownsample(uint3 id : SV_DispatchThreadID) {
-    if (any(id.xy >= DestinationSize))
-    {
-        return;
-    }
+float4 FilterBloomDownsample(uint3 id, bool boundedMip)
+{
     float2 uv = (id.xy + 0.5f) / DestinationSize;
     float2 t = 1.0f / SourceSize;
-    float3 a = SampleSource0(uv + t * float2(-2, -2));
-    float3 b = SampleSource0(uv + t * float2(0, -2));
-    float3 c = SampleSource0(uv + t * float2(2, -2));
-    float3 d = SampleSource0(uv + t * float2(-2, 0));
-    float3 e = SampleSource0(uv);
-    float3 f = SampleSource0(uv + t * float2(2, 0));
-    float3 g = SampleSource0(uv + t * float2(-2, 2));
-    float3 h = SampleSource0(uv + t * float2(0, 2));
-    float3 i = SampleSource0(uv + t * float2(2, 2));
-    float3 j = SampleSource0(uv + t * float2(-1, -1));
-    float3 k = SampleSource0(uv + t * float2(1, -1));
-    float3 l = SampleSource0(uv + t * float2(-1, 1));
-    float3 m = SampleSource0(uv + t * float2(1, 1));
+    float3 a = SampleSource0(uv + t * float2(-2, -2), boundedMip);
+    float3 b = SampleSource0(uv + t * float2(0, -2), boundedMip);
+    float3 c = SampleSource0(uv + t * float2(2, -2), boundedMip);
+    float3 d = SampleSource0(uv + t * float2(-2, 0), boundedMip);
+    float3 e = SampleSource0(uv, boundedMip);
+    float3 f = SampleSource0(uv + t * float2(2, 0), boundedMip);
+    float3 g = SampleSource0(uv + t * float2(-2, 2), boundedMip);
+    float3 h = SampleSource0(uv + t * float2(0, 2), boundedMip);
+    float3 i = SampleSource0(uv + t * float2(2, 2), boundedMip);
+    float3 j = SampleSource0(uv + t * float2(-1, -1), boundedMip);
+    float3 k = SampleSource0(uv + t * float2(1, -1), boundedMip);
+    float3 l = SampleSource0(uv + t * float2(-1, 1), boundedMip);
+    float3 m = SampleSource0(uv + t * float2(1, 1), boundedMip);
     float3 result;
-    if (FirstLevel != 0)
+    // The only producer of the bounded-input flag is a non-first downsample,
+    // so the fast branch never needs the threshold/anti-firefly prefilter.
+    if (!boundedMip && FirstLevel != 0)
     {
         // 2x2 グループごとの Karis 平均で、チェーン全体から単独ピクセルの輝点ノイズを除く。
         float3 g0 = Average4(j, k, l, m);
@@ -186,7 +191,39 @@ float3 Average4(float3 a, float3 b, float3 c, float3 d)
         result += b * edge + d * edge + f * edge + h * edge;
         result += j * inner + k * inner + l * inner + m * inner;
     }
-    Destination[id.xy] = float4(BloomFiniteHdr(max(result, 0.0f)), 1.0f);
+    return float4(BloomFiniteHdr(max(result, 0.0f)), 1.0f);
+}
+
+[numthreads(8, 8, 1)] void BloomDownsample(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= DestinationSize))
+    {
+        return;
+    }
+    // One uniform branch per invocation instead of a branch at each texture tap.
+    [branch] if ((Flags & kBloomBoundedMipInput) != 0)
+        Destination[id.xy] = FilterBloomDownsample(id, true);
+    else
+        Destination[id.xy] = FilterBloomDownsample(id, false);
+}
+
+float4 FilterBloomUpsample(uint3 id, bool boundedMip)
+{
+    float2 uv = (id.xy + 0.5f) / DestinationSize;
+    float2 t = 1.0f / SourceSize; // 下位の粗いレベルのサイズ
+    // 3x3 テント（重み 4/16, 2/16, 1/16）。重みを先に掛けて加算する。
+    const float centerWeight = 0.25f, edgeWeight = 0.125f, cornerWeight = 0.0625f;
+    float3 tent = SampleSource1(uv, boundedMip) * centerWeight;
+    tent += SampleSource1(uv + t * float2(-1, 0), boundedMip) * edgeWeight + SampleSource1(uv + t * float2(1, 0), boundedMip) * edgeWeight +
+                SampleSource1(uv + t * float2(0, -1), boundedMip) * edgeWeight + SampleSource1(uv + t * float2(0, 1), boundedMip) * edgeWeight;
+    tent += SampleSource1(uv + t * float2(-1, -1), boundedMip) * cornerWeight +
+            SampleSource1(uv + t * float2(1, -1), boundedMip) * cornerWeight +
+                SampleSource1(uv + t * float2(-1, 1), boundedMip) * cornerWeight + SampleSource1(uv + t * float2(1, 1), boundedMip) * cornerWeight;
+    const float3 current = SampleSource0(uv, boundedMip);
+    // A normalized mip is a weighted average, never a sum stored into FP16.
+    // Older executables pass zero here; keep their legacy scaling bounded.
+    const float3 result = Normalization > 0.0f ? lerp(current, tent, Normalization) : current + tent * Radius;
+    return float4(BloomFiniteHdr(result), 1.0f);
 }
 
 [numthreads(8, 8, 1)] void BloomUpsample(uint3 id : SV_DispatchThreadID)
@@ -195,24 +232,12 @@ float3 Average4(float3 a, float3 b, float3 c, float3 d)
     {
         return;
     }
-    float2 uv = (id.xy + 0.5f) / DestinationSize;
-    float2 t = 1.0f / SourceSize; // 下位の粗いレベルのサイズ
-    // 3x3 テント（重み 4/16, 2/16, 1/16）。重みを先に掛けて加算する。
-    const float centerWeight = 0.25f, edgeWeight = 0.125f, cornerWeight = 0.0625f;
-    float3 tent = SampleSource1(uv) * centerWeight;
-    tent += SampleSource1(uv + t * float2(-1, 0)) * edgeWeight + SampleSource1(uv + t * float2(1, 0)) * edgeWeight +
-            SampleSource1(uv + t * float2(0, -1)) * edgeWeight + SampleSource1(uv + t * float2(0, 1)) * edgeWeight;
-    tent += SampleSource1(uv + t * float2(-1, -1)) * cornerWeight +
-            SampleSource1(uv + t * float2(1, -1)) * cornerWeight +
-            SampleSource1(uv + t * float2(-1, 1)) * cornerWeight + SampleSource1(uv + t * float2(1, 1)) * cornerWeight;
-    const float3 current = SampleSource0(uv);
-    // A normalized mip is a weighted average, never a sum stored into FP16.
-    // Older executables pass zero here; keep their legacy scaling bounded.
-    const float3 result = Normalization > 0.0f ? lerp(current, tent, Normalization) : current + tent * Radius;
-    Destination[id.xy] = float4(BloomFiniteHdr(result), 1.0f);
+    // One uniform branch per invocation instead of a branch at each texture tap.
+    [branch] if ((Flags & kBloomBoundedMipInput) != 0)
+        Destination[id.xy] = FilterBloomUpsample(id, true);
+    else
+        Destination[id.xy] = FilterBloomUpsample(id, false);
 }
-
-
 
 float3 LensFlare(float2 uv)
 {

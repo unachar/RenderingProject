@@ -114,6 +114,11 @@ struct ID3D12GraphicsCommandList
         if (pso == s_BloomDownPso.Get() || pso == s_BloomUpPso.Get()) {
             assert(cb.DestinationWidth == std::max(1u, s_BloomWidth >> m));
             assert(cb.DestinationHeight == std::max(1u, s_BloomHeight >> m));
+            const bool firstSceneRead = pso == s_BloomDownPso.Get() && m == 0;
+            assert(cb.Flags == (firstSceneRead ? 0u : kBloomBoundedMipInput));
+            if (!firstSceneRead) {
+                for (const auto& view : table.srvs) assert(view.first == &s_BloomDown || view.first == &s_BloomUp);
+            }
             std::string node = "D" + sample(0);
             if (pso == s_BloomUpPso.Get()) {
                 node = "U(" + sample(0) + "," + sample(1) + ")"; ++up;

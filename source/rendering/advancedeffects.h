@@ -884,6 +884,8 @@ class AdvancedEffects final
 
     static_assert(sizeof(FlareSourceConstants) == 64);
 
+    static constexpr UINT kBloomBoundedMipInput = 1u << 10u;
+
     static constexpr float kSunAngularRadius = 0.00465f;  // 太陽の視半径（約 0.27 度）
     static constexpr float kMoonAngularRadius = 0.00465f; // SkyAtmosphere.hlsli の月の円盤と同じ
     // CelestialLighting.hlsli の VirtualMoonDirection と同じ（ワールド +Z、仰角 35 度）
@@ -1331,6 +1333,7 @@ class AdvancedEffects final
             constants.SourceWidth = first ? s_Width : BloomMipSize(s_BloomWidth, level - 1);
             constants.SourceHeight = first ? s_Height : BloomMipSize(s_BloomHeight, level - 1);
             constants.FirstLevel = first ? 1u : 0u;
+            constants.Flags = first ? 0u : kBloomBoundedMipInput;
             commands->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
             commands->SetComputeRootDescriptorTable(
                 1, WriteBloomTable(tableBase + level, {{first ? input : s_BloomDown.Get(), first ? 0u : level - 1}},
@@ -1346,6 +1349,7 @@ class AdvancedEffects final
     {
         // Preserve the same geometric weights without storing an unbounded sum in FP16.
         commands->SetPipelineState(s_BloomUpPso.Get());
+        constants.Flags = kBloomBoundedMipInput; // Both SRVs are earlier, finite-clamped mip outputs.
         Barrier(commands, s_BloomUp.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         float coarseWeight = 1.0f;
         for (int level = static_cast<int>(s_BloomLevels) - 2; level >= 0; --level)
