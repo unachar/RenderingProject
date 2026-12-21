@@ -53,6 +53,7 @@ StructuredBuffer<MegaLightData> MegaLightBuffer : register(t44);
 StructuredBuffer<uint2> MegaLightCells : register(t45);
 StructuredBuffer<uint> MegaLightIndices : register(t46);
 static uint g_MLCellIndex = ML_INVALID_CELL;
+#include "ShadowTransmissionLayout.hlsli"
 #include "SurfaceLighting.hlsli"
 #include "PhysicalGlass.hlsli"
 

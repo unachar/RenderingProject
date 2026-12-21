@@ -89,9 +89,13 @@ float3 SampleShadowTransmission(float2 uv, float lightLayer, float receiverDepth
     {
         return 1.0f;
     }
+#ifdef RP_SHADOW_TRANSMISSION_EXTENT
+    int2 pixel = int2(uv * float(RP_SHADOW_TRANSMISSION_EXTENT));
+#else
     uint width, height, slices;
     ShadowTransmissionDepth.GetDimensions(width, height, slices);
     int2 pixel = int2(uv * float2(width, height));
+#endif
     float3 transmission = 1.0f;
     [loop] for (int peel = 0; peel < 4; ++peel)
     {

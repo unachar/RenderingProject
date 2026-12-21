@@ -1,5 +1,6 @@
 #pragma once
 #include "rendertypes.h"
+#include "../../shader/hlsl/ShadowTransmissionLayout.hlsli"
 #include "graphicsqueuetimeline.h"
 
 class RendererState
@@ -258,7 +259,7 @@ class RendererState
 
     static constexpr UINT g_kMATERIAL_PREVIEW_SRV_INDEX = g_kDEPTH_SRV_INDEX + 256;
     static constexpr UINT g_kTRANSMITTANCE_SHADOW_LAYERS = 4;
-    static constexpr UINT g_kTRANSMITTANCE_SHADOW_SIZE = 512;
+    static constexpr UINT g_kTRANSMITTANCE_SHADOW_SIZE = RP_SHADOW_TRANSMISSION_EXTENT;
     static constexpr UINT g_kTRANSMITTANCE_SHADOW_SRV_START = g_kMATERIAL_PREVIEW_SRV_INDEX + 2;
     // フレームごとのガラステーブル：メッシュ情報、生の頂点、生のインデックス、ベーステクスチャ。
     static constexpr UINT g_kGLASS_MAX_MESHES = 16384;

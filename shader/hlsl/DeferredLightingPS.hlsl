@@ -93,6 +93,7 @@ float MLReferenceVisibility(MegaLightData light, float3 worldPos, float3 normal,
 
 // DFG / LTC テーブル（ルート引数 27：t42、t43）。
 #define SURFACE_PBR_LUTS 1
+#include "ShadowTransmissionLayout.hlsli"
 #include "SurfaceLighting.hlsli"
 #include "WeatherSurface.hlsli"
 
