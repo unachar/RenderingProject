@@ -45,6 +45,29 @@ def once(s, a, b):
     return s.replace(a,b)
 
 
+def prepare_harness(wd):
+    h=(TOOLS/'test_unified_field_software_vulkan.cpp').read_text().split('using V3 =')[0]
+    for a,b in [('class Harness {','struct Harness {'),('VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;',
+                '(binding<=3?VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);'),
+                ('{{Kind(0), 1}, {Kind(1), 6}}','{{Kind(0),1}, {Kind(1),3}, {Kind(4),3}}'),
+                ('dp.poolSizeCount = 2;', 'dp.poolSizeCount = 3;'),
+                ('>> passes) {','>> passes, unsigned groupsY) {'),
+                ('vkCmdDispatch(command, groups, 1, 1);','vkCmdDispatch(command, groups, groupsY, 1);')]:
+        h=once(h,a,b)
+    (wd/'harness.inc').write_text(h)
+    image=(TOOLS/'lens_upsample_tile_vulkan.cpp').read_text()
+    img=image[image.index('struct Input {'):image.index('int main()')]
+    for a,b in [('ci.arrayLayers=1;', 'ci.arrayLayers=16;'),
+                ('vkGetImageSubresourceLayout(dev,img,&sub,&layout);',''),
+                ('for(U y=0;y<ht;++y)', 'for(U z=0;z<16;++z){sub.arrayLayer=z;vkGetImageSubresourceLayout(dev,img,&sub,&layout);for(U y=0;y<ht;++y)'),
+                ('auto v=sample(x,y);','auto v=sample(x*4+(z&3),y*4+(z>>2));'),
+                ('vkUnmapMemory(dev,mem);','}vkUnmapMemory(dev,mem);'),
+                ('vi.viewType=VK_IMAGE_VIEW_TYPE_2D;','vi.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;'),
+                ('vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};','vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,16};')]:
+        img=once(img,a,b)
+    (wd/'input.inc').write_text(img)
+
+
 def main():
     dxc = os.getenv('DXC','dxc')
     prod = SHADER.read_text()
@@ -73,26 +96,7 @@ def main():
                     for i,r in enumerate(['b0','t0','t1','t2','t3','u0','u1','s0']):
                         args+=['-fvk-bind-register',r,'0',str(i),'0']
                     run(*args,'test.hlsl','-Fo',tag+('-d' if direct else '-a')+('-count' if counts else '')+'.spv')
-        h=(TOOLS/'test_unified_field_software_vulkan.cpp').read_text().split('using V3 =')[0]
-        for a,b in [('class Harness {','struct Harness {'),('VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;',
-                    '(binding<=3?VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);'),
-                    ('{{Kind(0), 1}, {Kind(1), 6}}','{{Kind(0),1}, {Kind(1),3}, {Kind(4),3}}'),
-                    ('dp.poolSizeCount = 2;', 'dp.poolSizeCount = 3;'),
-                    ('>> passes) {','>> passes, unsigned groupsY) {'),
-                    ('vkCmdDispatch(command, groups, 1, 1);','vkCmdDispatch(command, groups, groupsY, 1);')]:
-            h=once(h,a,b)
-        (wd/'harness.inc').write_text(h)
-        image=(TOOLS/'lens_upsample_tile_vulkan.cpp').read_text()
-        img=image[image.index('struct Input {'):image.index('int main()')]
-        for a,b in [('ci.arrayLayers=1;', 'ci.arrayLayers=16;'),
-                    ('vkGetImageSubresourceLayout(dev,img,&sub,&layout);',''),
-                    ('for(U y=0;y<ht;++y)', 'for(U z=0;z<16;++z){sub.arrayLayer=z;vkGetImageSubresourceLayout(dev,img,&sub,&layout);for(U y=0;y<ht;++y)'),
-                    ('auto v=sample(x,y);','auto v=sample(x*4+(z&3),y*4+(z>>2));'),
-                    ('vkUnmapMemory(dev,mem);','}vkUnmapMemory(dev,mem);'),
-                    ('vi.viewType=VK_IMAGE_VIEW_TYPE_2D;','vi.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;'),
-                    ('vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};','vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,16};')]:
-            img=once(img,a,b)
-        (wd/'input.inc').write_text(img)
+        prepare_harness(wd)
         run(os.getenv('CXX','c++'),'-std=c++17','-O2','-Wall','-Wextra','-Werror','-pedantic',
             '-I'+os.getenv('VULKAN_INCLUDE','/usr/include'),'-I'+str(ROOT/'source'),'-I'+tmp,
             TOOLS/'ssgi_facing_bound_vulkan.cpp','-l:libvulkan.so.1','-o','run')

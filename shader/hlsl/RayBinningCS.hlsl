@@ -13,10 +13,6 @@ cbuffer ScreenSpaceConstants : register(b0)
 
 groupshared uint BinCounts[16];
 groupshared uint BinOffsets[16];
-groupshared uint BinCursor[16];
-groupshared uint LocalBins[64];
-groupshared uint ValidCount;
-groupshared uint InvalidCursor;
 
 uint Part1By1(uint x)
 {
@@ -67,17 +63,12 @@ float2 OctEncode(float3 n)
     {
         BinCounts[lane] = 0u;
         BinOffsets[lane] = 0u;
-        BinCursor[lane] = 0u;
-    }
-    if (lane == 0u)
-    {
-        ValidCount = 0u;
-        InvalidCursor = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
     bool valid = all(pixel < FullExtent);
     uint bin = 0u;
+    uint rank = 0u;
     if (valid)
     {
         uint slice = (pixel.x & 3u) | ((pixel.y & 3u) << 2u);
@@ -92,26 +83,22 @@ float2 OctEncode(float3 n)
         float3 ray = normalize(normal * 0.55f + tangent * cos(angle) + bitangent * sin(angle));
         uint2 oct = min((uint2)(saturate(OctEncode(ray)) * 15.0f), 15u);
         bin = (Morton2D(oct) ^ ((uint)(depth * 65535.0f) >> 6u)) & 15u;
-        InterlockedAdd(BinCounts[bin], 1u);
+        // This histogram increment also assigns a unique rank inside the bin.
+        // RayOrder is only a schedule: shading and output addressing use pixel IDs.
+        InterlockedAdd(BinCounts[bin], 1u, rank);
     }
-    LocalBins[lane] = bin;
     GroupMemoryBarrierWithGroupSync();
 
 #if defined(USE_SM610)
-    // SM 6.10: 先頭ウェーブ（GetGroupWaveIndex() == 0）の WavePrefixSum / WaveActiveSum で
-    // 16 ビンの累積オフセットと総数を 1 ステップで計算する（WaveSize < 16 時は汎用パスへ退避）。
+    // SM 6.10: 先頭ウェーブ（GetGroupWaveIndex() == 0）の WavePrefixSum で
+    // 16 ビンの累積オフセットを 1 ステップで計算する（WaveSize < 16 時は汎用パスへ退避）。
     if (GetGroupWaveIndex() == 0u && WaveGetLaneCount() >= 16u)
     {
         uint laneCountVal = lane < 16u ? BinCounts[lane] : 0u;
         uint prefix = WavePrefixSum(laneCountVal);
-        uint total = WaveActiveSum(laneCountVal);
         if (lane < 16u)
         {
             BinOffsets[lane] = prefix;
-        }
-        if (lane == 0u)
-        {
-            ValidCount = total;
         }
     }
     else if (WaveGetLaneCount() < 16u)
@@ -128,15 +115,6 @@ float2 OctEncode(float3 n)
             }
             BinOffsets[lane] = prefix;
         }
-        if (lane == 0u)
-        {
-            uint total = 0u;
-            [unroll] for (uint i = 0u; i < 16u; ++i)
-            {
-                total += BinCounts[i];
-            }
-            ValidCount = total;
-        }
     }
 #else
     if (lane < 16u)
@@ -151,30 +129,21 @@ float2 OctEncode(float3 n)
         }
         BinOffsets[lane] = prefix;
     }
-    if (lane == 0u)
-    {
-        uint total = 0u;
-        [unroll] for (uint i = 0u; i < 16u; ++i)
-        {
-            total += BinCounts[i];
-        }
-        ValidCount = total;
-    }
 #endif
     GroupMemoryBarrierWithGroupSync();
 
     uint destination;
     if (valid)
     {
-        uint localOffset;
-        InterlockedAdd(BinCursor[LocalBins[lane]], 1u, localOffset);
-        destination = BinOffsets[LocalBins[lane]] + localOffset;
+        destination = BinOffsets[bin] + rank;
     }
     else
     {
-        uint invalidOffset;
-        InterlockedAdd(InvalidCursor, 1u, invalidOffset);
-        destination = ValidCount + invalidOffset;
+        // Valid lanes form a rectangle at a partial 8x8 tile edge. All padding
+        // records are the same sentinel; rank the invalid lanes in row-major order.
+        uint2 live = min(8u, FullExtent - tile * 8u);
+        uint validBefore = min(local.y, live.y) * live.x + (local.y < live.y ? min(local.x, live.x) : 0u);
+        destination = live.x * live.y + lane - validBefore;
     }
     RayOrder[tileIndex * 64u + destination] = valid ? (pixel.y * FullExtent.x + pixel.x) : 0xffffffffu;
 }
