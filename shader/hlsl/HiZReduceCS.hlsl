@@ -11,14 +11,44 @@ cbuffer HiZConstants : register(b0)
     uint SourceMip;
     uint Mode;
     uint BatchMips;
-    uint Padding;
+    uint IrregularMips; // one bit per destination mip inside a single 8x8 tail group
 };
 
 groupshared float s_DepthTile[8][8];
 // Keep producer stores disjoint from other waves' source reads within each stage.
 groupshared float s_HalfTile[4][4];
 
-// Mode applies only to the first reduction; subsequent steps always halve exactly.
+float ReadTile(bool halfTile, uint2 coord)
+{
+    return halfTile ? s_HalfTile[coord.y][coord.x] : s_DepthTile[coord.y][coord.x];
+}
+
+float ReduceTile(bool halfTile, uint2 pixel, uint2 sourceExtent, bool irregular)
+{
+    const uint2 first = pixel * 2u;
+    if (!irregular)
+    {
+        const float d00 = ReadTile(halfTile, first);
+        const float d10 = ReadTile(halfTile, first + uint2(1, 0));
+        const float d01 = ReadTile(halfTile, first + uint2(0, 1));
+        const float d11 = ReadTile(halfTile, first + uint2(1, 1));
+        return min(min(d00, d10), min(d01, d11));
+    }
+
+    // Match Mode 0's overlapping 2/3-texel footprint (or 1 texel along a thin axis).
+    const uint2 end = min(first + 2u + (sourceExtent & 1u), sourceExtent);
+    float depth = 1.0f;
+    [loop] for (uint y = first.y; y < end.y; ++y)
+    {
+        [loop] for (uint x = first.x; x < end.x; ++x)
+        {
+            depth = min(depth, ReadTile(halfTile, uint2(x, y)));
+        }
+    }
+    return depth;
+}
+
+// The first reduction samples the SRV. Later stages read disjoint ping-pong LDS tiles.
 [numthreads(8, 8, 1)]
 void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, uint3 dispatchThreadId : SV_DispatchThreadID)
 {
@@ -61,15 +91,9 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
 
         if (localX < 4u && localY < 4u)
         {
-            const uint childX = localX * 2u;
-            const uint childY = localY * 2u;
-            const float d00 = s_DepthTile[childY][childX];
-            const float d10 = s_DepthTile[childY][childX + 1u];
-            const float d01 = s_DepthTile[childY + 1u][childX];
-            const float d11 = s_DepthTile[childY + 1u][childX + 1u];
-            const float reduced = min(min(d00, d10), min(d01, d11));
+            const float reduced = ReduceTile(false, groupThreadId.xy, DestinationExtent, (IrregularMips & 2u) != 0);
             const uint2 mip1Pixel = groupId.xy * 4u + uint2(localX, localY);
-            const uint2 mip1Extent = DestinationExtent >> 1u;
+            const uint2 mip1Extent = max(DestinationExtent >> 1u, 1u);
 
             if (all(mip1Pixel < mip1Extent))
             {
@@ -84,15 +108,10 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
 
             if (localX < 2u && localY < 2u)
             {
-                const uint childX = localX * 2u;
-                const uint childY = localY * 2u;
-                const float d00 = s_HalfTile[childY][childX];
-                const float d10 = s_HalfTile[childY][childX + 1u];
-                const float d01 = s_HalfTile[childY + 1u][childX];
-                const float d11 = s_HalfTile[childY + 1u][childX + 1u];
-                const float reduced = min(min(d00, d10), min(d01, d11));
+                const uint2 sourceExtent = max(DestinationExtent >> 1u, 1u);
+                const float reduced = ReduceTile(true, groupThreadId.xy, sourceExtent, (IrregularMips & 4u) != 0);
                 const uint2 mip2Pixel = groupId.xy * 2u + uint2(localX, localY);
-                const uint2 mip2Extent = DestinationExtent >> 2u;
+                const uint2 mip2Extent = max(DestinationExtent >> 2u, 1u);
 
                 if (all(mip2Pixel < mip2Extent))
                 {
@@ -107,13 +126,10 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
 
                 if (localX == 0u && localY == 0u)
                 {
-                    const float d00 = s_DepthTile[0][0];
-                    const float d10 = s_DepthTile[0][1];
-                    const float d01 = s_DepthTile[1][0];
-                    const float d11 = s_DepthTile[1][1];
-                    const float reduced = min(min(d00, d10), min(d01, d11));
+                    const uint2 sourceExtent = max(DestinationExtent >> 2u, 1u);
+                    const float reduced = ReduceTile(false, uint2(0, 0), sourceExtent, (IrregularMips & 8u) != 0);
                     const uint2 mip3Pixel = groupId.xy;
-                    const uint2 mip3Extent = DestinationExtent >> 3u;
+                    const uint2 mip3Extent = max(DestinationExtent >> 3u, 1u);
 
                     if (all(mip3Pixel < mip3Extent))
                     {

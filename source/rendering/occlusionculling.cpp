@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "occlusionculling.h"
+#include "hizreductionbatch.h"
 #include "gpudriven/gpudrivenrenderer.h"
 #include "graphicsdevice.h"
 #include "renderersettings.h"
@@ -370,15 +371,9 @@ void OcclusionCulling::BuildPyramid(ID3D12GraphicsCommandList* commands, ID3D12R
         const UINT srcHeight = mipHeight(sourceMip);
         const bool exactFirstStep = isExactHalf(sourceMip, mip);
 
-        // The first step reads from the SRV and can handle odd source dimensions.
-        // Only subsequent steps use aligned 2x2 tiles in groupshared memory.
         const UINT mode = exactFirstStep ? 1u : 0u;
-        UINT batchMips = 1u;
-        while (batchMips < 4u && mip + batchMips < g_MipCount &&
-               isExactHalf(mip + batchMips - 1u, mip + batchMips))
-        {
-            ++batchMips;
-        }
+        const auto batch = HiZReduction::PlanBatch(dstWidth, dstHeight, g_MipCount - mip);
+        const UINT batchMips = batch.Mips;
 
         commands->SetComputeRootDescriptorTable(0, Gpu(mipSrvBase + sourceMip));
         bindDestinationMips(mip);
@@ -388,7 +383,7 @@ void OcclusionCulling::BuildPyramid(ID3D12GraphicsCommandList* commands, ID3D12R
                   g_MipCount, dstWidth, dstHeight, mode, g_CurrentIndex);
         GpuMarkers::Write(commands, reduceMarker);
 #endif
-        const UINT reduceConstants[8] = {dstWidth, dstHeight, srcWidth, srcHeight, 0u, mode, batchMips, 0u};
+        const UINT reduceConstants[8] = {dstWidth, dstHeight, srcWidth, srcHeight, 0u, mode, batchMips, batch.IrregularMips};
         commands->SetComputeRoot32BitConstants(2, 8, reduceConstants, 0);
         commands->Dispatch((dstWidth + 7u) / 8u, (dstHeight + 7u) / 8u, 1u);
 
