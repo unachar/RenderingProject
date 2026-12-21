@@ -27,7 +27,8 @@ void main(float4 position : SV_POSITION, float2 uv : TEXCOORD, float vertexOpaci
     // Masked：アセットマテリアルのベーステクスチャ（グラフのベイク結果を含む）のアルファで、色パスと同じ
     // 閾値（Surface.w）で切り抜く。ApplyAssetMaterial の中で clip される。
     // （以前は ConstantBuffer3D の UseTexture / t0 だけを見ていたため、アセットのテクスチャが影に効かなかった）
-    if (MGSPEC_SURFACE(material.Textures.w & 3u) == 1u)
+    const uint surface = MGSPEC_SURFACE(material.Textures.w & 3u);
+    if (surface == 1u)
     {
         float4 maskColor = float4(1, 1, 1, 1);
         float maskMetallic = Metallic;
@@ -40,7 +41,10 @@ void main(float4 position : SV_POSITION, float2 uv : TEXCOORD, float vertexOpaci
     // マテリアルグラフの不透明度（Dissolve など）も影に反映する。
     // 色パスと同じグラフ（3D 位置で評価）を評価し、Masked は Opacity Mask のしきい値で、
     // Transparent は Opacity を不透明度に掛けて影から抜く。
-    [branch] if (MaterialGraphProgramSlot(material) != 0u)
+    // Only masked coverage or alpha-tested transparent shadows consume graph outputs.
+    // Do not run the VM just to discard its result for opaque depth-only casters.
+    const bool needsGraph = surface == 1u || (surface == 2u && shadowMode == 2);
+    [branch] if (needsGraph && MaterialGraphProgramSlot(material) != 0u)
     {
         MaterialGraphVmInput graphInput;
         graphInput.FaceSign = 1.0f;
@@ -57,7 +61,6 @@ void main(float4 position : SV_POSITION, float2 uv : TEXCOORD, float vertexOpaci
         MaterialGraphVmOutput graph = EvaluateMaterialGraphVm(MaterialGraphProgramSlot(material), graphInput, MaterialSampler);
         if (graph.Active)
         {
-            const uint surface = MGSPEC_SURFACE(material.Textures.w & 3u);
             if (surface == 1u)
             {
                 float mask = graph.Out1.z >= 0 ? graph.OpacityMask : (graph.Out0.x >= 0 ? graph.BaseColor.a : 1.0f);
