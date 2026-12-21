@@ -268,6 +268,7 @@ class AdvancedEffects final
                 return false;
             }
         }
+        InitializeOptionalTiledDof();
         s_Available = true;
         s_BloomAvailable = InitializeBloom(device);
         WriteGraphicsLog("AdvancedEffects: initialized (froxel fog, auto exposure, motion blur, DOF, bloom=%d)\n",
@@ -298,6 +299,7 @@ class AdvancedEffects final
         s_ExposureAdapt.Reset();
         s_Resolve.Reset();
         s_DepthOfField.Reset();
+        s_DofTiled.Reset();
         if (s_Constants && s_MappedConstants)
         {
             s_Constants->Unmap(0, nullptr);
@@ -479,7 +481,8 @@ class AdvancedEffects final
         {
             shadowMap = nullptr;
         }
-        UploadConstants(slot, lightCount, fog, gasOnly, exposure, motionBlur, dof);
+        const float dofRadius = EffectiveDofRadius();
+        UploadConstants(slot, lightCount, fog, gasOnly, exposure, motionBlur, dof, dofRadius);
         // With no medium, Composite only round-trips the scene through an identical
         // post format. Meter/resolve from the immutable scene SRV instead. Keep PostA
         // as a distinct *writable* destination for DOF and downstream ping-pong.
@@ -681,8 +684,10 @@ class AdvancedEffects final
             if (dof)
             {
                 Barrier(commands, s_PostA.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->SetPipelineState(s_DepthOfField.Get());
-                commands->Dispatch(groupsX, groupsY, 1);
+                const bool tiled = UseTiledDof(dofRadius);
+                commands->SetPipelineState(tiled ? s_DofTiled.Get() : s_DepthOfField.Get());
+                commands->Dispatch(tiled ? (s_Width + 15u) / 16u : groupsX,
+                                   tiled ? (s_Height + 15u) / 16u : groupsY, 1);
                 Barrier(commands, s_PostA.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
                 result = s_PostA.Get();
             }
@@ -1588,6 +1593,43 @@ class AdvancedEffects final
     static inline DXGI_FORMAT s_HalfFormat = DXGI_FORMAT_UNKNOWN;
     static inline bool s_HalfTried = false, s_HalfActive = false;
 
+    static inline ComPtr<ID3D12PipelineState> s_DofTiled;
+
+    static float EffectiveDofRadius()
+    {
+        const Settings& settings = s_Settings;
+        float dofRadius = std::clamp(settings.MaxBlurPixels, 1.0f, 48.0f);
+        if (settings.ScaleDofWithResolution)
+        {
+            // Both lens passes measure their sample offsets in full-resolution pixels.
+            dofRadius *= static_cast<float>(s_Height) / 1080.0f;
+        }
+        return dofRadius;
+    }
+
+    static void InitializeOptionalTiledDof()
+    {
+        // Build-time SM6.0 shader. Loading/creating the optional PSO alongside
+        // the other passes avoids first-use compilation on the render thread.
+        ComPtr<ID3DBlob> code;
+        if (SUCCEEDED(D3DReadFileToBlob(L"shader/hlsl/build/DofCooperativeGeometryCS.cso", &code)) && code)
+        {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+            desc.pRootSignature = s_Root.Get();
+            desc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+            if (FAILED(PersistentPsoCache::Compute(s_Device.Get(), desc, s_DofTiled)))
+            {
+                s_DofTiled.Reset();
+            }
+        }
+    }
+
+    static bool UseTiledDof(float radius)
+    {
+        // Wide or tiny views and older shader packages retain the legacy path.
+        return s_DofTiled && s_Width >= 32 && s_Height >= 32 && radius > 0.0f && radius <= 12.0f;
+    }
+
     static HRESULT CompileEffectsShader(const char* entry, ID3DBlob** code, ID3DBlob** errors)
     {
         // 動的分岐だけでは FogInject に DXR 1.1 の要件が残る。非 DXR 時は起動時と
@@ -1946,7 +1988,7 @@ class AdvancedEffects final
     }
 
     static void UploadConstants(UINT slot, UINT lightCount, bool fog, bool gasOnly, bool exposure, bool motionBlur,
-                                bool dof)
+                                bool dof, float dofRadius)
     {
         const Settings& settings = s_Settings;
         Constants constants{};
@@ -2080,12 +2122,6 @@ class AdvancedEffects final
         constants.MotionBlurParams = {
             std::clamp(settings.MotionBlurShutter, 0.0f, 2.0f), std::clamp(settings.MotionBlurMaxPixels, 1.0f, 128.0f),
             static_cast<float>(std::clamp(settings.MotionBlurSamples, 2, 32)), motionBlur ? 1.0f : 0.0f};
-        float dofRadius = std::clamp(settings.MaxBlurPixels, 1.0f, 48.0f);
-        if (settings.ScaleDofWithResolution)
-        {
-            // Both lens passes measure their sample offsets in full-resolution pixels.
-            dofRadius *= static_cast<float>(s_Height) / 1080.0f;
-        }
         constants.DofParams = {(std::max)(0.05f, settings.FocusDistance), (std::max)(0.0f, settings.FocusRange),
                                dofRadius, std::clamp(settings.NearBlurStrength, 0.0f, 1.0f)};
         // ビット1：物理スカイは自身の大気をすでに積分しているため、従来の大気パスと同様に、

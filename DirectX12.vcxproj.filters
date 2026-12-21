@@ -1210,6 +1210,9 @@
     <DxcShader Include="shader\hlsl\LightInstanceBuilderCS.hlsl">
       <Filter>shader\hlsl</Filter>
     </DxcShader>
+    <DxcShader Include="shader\hlsl\AdvancedEffectsCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
     <DxcShader Include="shader\hlsl\HiZCopyCS.hlsl">
       <Filter>shader\hlsl\visibility</Filter>
     </DxcShader>

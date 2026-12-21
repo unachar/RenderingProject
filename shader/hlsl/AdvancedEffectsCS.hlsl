@@ -1101,15 +1101,37 @@ float4 DofSource(int2 pixel)
     return PostB.Load(int3(pixel, 0));
 }
 
+// 16x16 output tile + a 4px or 12px halo. Only DepthOfFieldTiled uses LDS;
+// the legacy full- and half-resolution entry points keep the direct reads.
+groupshared float2 DofTileGeometry[40 * 40];
+static bool UseDofTile = false;
+static int2 DofTileOrigin;
+
+float2 SceneDofGeometry(int2 p)
+{
+    float depth = SceneDepth[p];
+    return float2(depth, CircleOfConfusion((p + 0.5f) / Extent.xy, depth));
+}
+
+float2 LoadDofGeometry(int2 p)
+{
+    if (UseDofTile)
+    {
+        uint2 local = uint2(p - DofTileOrigin);
+        return DofTileGeometry[local.y * 40u + local.x];
+    }
+    return SceneDofGeometry(p);
+}
+
 float4 DepthOfFieldPixel(uint3 id)
 {
     if (any(id.xy >= Extent.xy))
     {
         return 0;
     }
-    float2 uv = (id.xy + 0.5f) / Extent.xy;
-    float centerDepth = SceneDepth[id.xy];
-    float centerCoc = CircleOfConfusion(uv, centerDepth);
+    float2 centerGeometry = LoadDofGeometry(int2(id.xy));
+    float centerDepth = centerGeometry.x;
+    float centerCoc = centerGeometry.y;
     float4 center = DofSource(int2(id.xy));
     float searchRadius = DofParams.z;
     float centerWeight = 1 / max(centerCoc * centerCoc, 1);
@@ -1123,8 +1145,9 @@ float4 DepthOfFieldPixel(uint3 id)
         float angle = index * 2.39996323f + rotation;
         float2 offset = float2(cos(angle), sin(angle)) * radius;
         int2 samplePixel = clamp(int2(id.xy + offset), 0, int2(Extent.xy) - 1);
-        float sampleDepth = SceneDepth[samplePixel];
-        float sampleCoc = CircleOfConfusion((samplePixel + 0.5f) / Extent.xy, sampleDepth);
+        float2 sampleGeometry = LoadDofGeometry(samplePixel);
+        float sampleDepth = sampleGeometry.x;
+        float sampleCoc = sampleGeometry.y;
         // サンプル自身のぼけ円盤がこのピクセルを覆う場合に寄与する。中心より奥のサンプルは
         // 中心のぼけ量で制限し、合焦した前景の鮮明さを保つ。
         float coverage = sampleDepth < centerDepth ? min(sampleCoc, centerCoc) : sampleCoc;
@@ -1142,8 +1165,40 @@ float4 DepthOfFieldPixel(uint3 id)
     }
 }
 
-    [numthreads(8, 8, 1)] void DepthOfField(uint3 id : SV_DispatchThreadID)
+[numthreads(8, 8, 1)] void DepthOfField(uint3 id : SV_DispatchThreadID)
 {
+    if (all(id.xy < uint2(Extent.xy)))
+    {
+        PostAOut[id.xy] = DepthOfFieldPixel(id);
+    }
+}
+
+// All lanes contribute, including the edge of a partial 16x16 view tile.
+[numthreads(16, 16, 1)]
+void DepthOfFieldTiled(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    const int2 last = int2(Extent.xy) - 1;
+    // Uniform, constant-pitch loops avoid a varying integer division in the 32 taps.
+    if (DofParams.z <= 4.0f)
+    {
+        DofTileOrigin = int2(group.xy * 16u) - 4;
+        for (uint i = lane; i < 24u * 24u; i += 256u)
+        {
+            uint2 t = uint2(i % 24u, i / 24u);
+            DofTileGeometry[t.y * 40u + t.x] = SceneDofGeometry(clamp(DofTileOrigin + int2(t), 0, last));
+        }
+    }
+    else
+    {
+        DofTileOrigin = int2(group.xy * 16u) - 12;
+        for (uint i = lane; i < 40u * 40u; i += 256u)
+        {
+            uint2 t = uint2(i % 40u, i / 40u);
+            DofTileGeometry[i] = SceneDofGeometry(clamp(DofTileOrigin + int2(t), 0, last));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    UseDofTile = true;
     if (all(id.xy < uint2(Extent.xy)))
     {
         PostAOut[id.xy] = DepthOfFieldPixel(id);

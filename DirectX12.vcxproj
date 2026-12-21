@@ -423,6 +423,12 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <PreprocessorDefinitions>LIGHT_GRID_BANDS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <OutputName>LightInstanceSparseBuilderCS</OutputName>
     </DxcShader>
+    <DxcShader Include="shader\hlsl\AdvancedEffectsCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>DepthOfFieldTiled</EntryPointName>
+      <PreprocessorDefinitions>FOG_NO_RAY_QUERY=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <OutputName>DofCooperativeGeometryCS</OutputName>
+    </DxcShader>
     <DxcShader Include="shader\hlsl\HiZCopyCS.hlsl">
       <ShaderType>Compute</ShaderType>
     </DxcShader>

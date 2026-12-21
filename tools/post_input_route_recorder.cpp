@@ -25,7 +25,7 @@ struct CD3DX12_RESOURCE_BARRIER {
 };
 using D3D12_RESOURCE_BARRIER=CD3DX12_RESOURCE_BARRIER;
 struct Handle {Handle* Get(){return this;}} s_EngineHeap,s_FogInject,s_FogIntegrate,s_Composite,s_HistogramClear,
-    s_HistogramBuild,s_ExposureAdapt,s_ResolveHalf,s_DofHalf,s_UpsampleLens,s_Resolve,s_DepthOfField;
+    s_HistogramBuild,s_ExposureAdapt,s_ResolveHalf,s_DofHalf,s_UpsampleLens,s_Resolve,s_DepthOfField,s_DofTiled;
 using ID3D12DescriptorHeap=Handle;
 UINT s_Width=133,s_Height=71,s_HalfWidth=67,s_HalfHeight=36,kDescriptorsPerFrame=18,kHalfSrvOffset=5,kHalfUavOffset=7,kConstantStride=2048;
 struct {UINT x,y,z;} s_FroxelExtent{23,12,16};
@@ -63,7 +63,11 @@ struct Commands {
             assert(!s_AliasActive||alias==1);
             write(s_PostB,read(s_HalfLens[dof?1:0])+read(*t6)+300u);
         }
-        if(pso==&s_DepthOfField)write(s_PostA,read(s_PostB)+200u);
+        if(pso==&s_DepthOfField || pso==&s_DofTiled){
+            UINT tile=pso==&s_DofTiled?16u:8u;
+            assert(x==(s_Width+tile-1)/tile && y==(s_Height+tile-1)/tile && z==1);
+            write(s_PostA,read(s_PostB)+200u);
+        }
     }
 };
 using ID3D12GraphicsCommandList=Commands;
@@ -93,6 +97,8 @@ Result Run(UINT mask,UINT fmt,bool reference){
     auto* shadowMap=(fog&&(mask&2048u))?&shad:nullptr;
     const UINT current=1,slot=2; uint64_t lightCB=0;
     struct {UINT Format;} sceneDesc{fmt};
+    const float dofRadius=12.f;
+    auto UseTiledDof=[mask](float){return (mask&2048u)!=0;};
     auto prepareBloom=[&](){return !bool(mask&4096u);};
     for(auto* t:{&s_PostA,&s_PostB,&s_Integrated,&s_Froxels[0],&s_Froxels[1],&s_HalfLens[0],&s_HalfLens[1]})*t={kRead,123};
     for(auto* t:{scene,depth,&vel,&cld,&cldDepth,&shad})*t={D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,mask+532u};
