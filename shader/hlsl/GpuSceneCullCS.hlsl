@@ -31,37 +31,32 @@ void main(uint3 dispatch : SV_DispatchThreadID)
         return;
     }
 
-    // GPU 上でも共有参照とインスタンスのレイアウトを検証する。
-    const uint vertexCount = Meshes[meshIndex].VertexCount;
-    const uint parameterCount = Materials.Load(materialIndex * GPU_SCENE_MATERIAL_STRIDE + 48u);
-    if (vertexCount == 0u || parameterCount > GPU_SCENE_MATERIAL_PARAMETER_VECTORS)
+    if (EnableFrustum != 0u && (flags & 2u) != 0u)
     {
-        Visibility[id] = 0u;
-        return;
-    }
+        const float3 boundsCenter = Instances[id].BoundsCenter.xyz;
+        const float3 boundsExtents = Instances[id].BoundsExtents.xyz;
 
-    if (EnableFrustum == 0u || (flags & 2u) == 0u)
-    {
-        Visibility[id] = 1u;
-        return;
-    }
-
-    const float3 boundsCenter = Instances[id].BoundsCenter.xyz;
-    const float3 boundsExtents = Instances[id].BoundsExtents.xyz;
-
-    // 6-plane AABB test is mathematically equivalent to the 8-corner clip-space test
-    // while terminating on the first separating plane.
-    [unroll] for (uint planeIndex = 0u; planeIndex < 6u; ++planeIndex)
-    {
-        const float4 plane = FrustumPlanes[planeIndex];
-        const float distance = dot(plane.xyz, boundsCenter) + plane.w;
-        const float projected = dot(abs(plane.xyz), boundsExtents);
-        if (distance < -projected)
+        // Opposite planes share a rejection branch: three branches for a visible
+        // box instead of six. Both tests retain the same arithmetic and strict edge.
+        [unroll] for (uint planeIndex = 0u; planeIndex < 6u; planeIndex += 2u)
         {
-            Visibility[id] = 0u;
-            return;
+            const float4 plane = FrustumPlanes[planeIndex];
+            const float distance = dot(plane.xyz, boundsCenter) + plane.w;
+            const float projected = dot(abs(plane.xyz), boundsExtents);
+            const float4 planeB = FrustumPlanes[planeIndex + 1u];
+            const float distanceB = dot(planeB.xyz, boundsCenter) + planeB.w;
+            const float projectedB = dot(abs(planeB.xyz), boundsExtents);
+            if (distance < -projected || distanceB < -projectedB)
+            {
+                Visibility[id] = 0u;
+                return;
+            }
         }
     }
 
-    Visibility[id] = 1u;
+    // Offscreen slots do not consume either asset table; no-frustum slots
+    // still validate both shared references before becoming visible.
+    const uint vertexCount = Meshes[meshIndex].VertexCount;
+    const uint parameterCount = Materials.Load(materialIndex * GPU_SCENE_MATERIAL_STRIDE + 48u);
+    Visibility[id] = vertexCount != 0u && parameterCount <= GPU_SCENE_MATERIAL_PARAMETER_VECTORS ? 1u : 0u;
 }
