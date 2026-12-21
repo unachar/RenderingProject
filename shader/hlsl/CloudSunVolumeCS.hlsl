@@ -61,7 +61,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThread : SV_GroupThreadID)
                 if (hi > lo && layer.Layer.z > 0 && layer.Layer.w > 0)
                 {
                     // A single height slice can span many cloud features at sunset.
-                    float bins = clamp(distancePerHeight * 0.25, 1.0, 6.0);
+                    float bins = clamp(distancePerHeight * 0.2, 1.0, 3.0);
                     float previous = lo;
                     [loop] for (uint j = 0; j < (uint)ceil(bins); ++j)
                     {
@@ -75,9 +75,9 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThread : SV_GroupThreadID)
                 }
             }
             // 次の区間の上端は今の下端以下。領域を抜けたら下方の積分値は変わらない。
-            if (tau >= 256.0 || lower <= column.x)
+            if (tau >= 64.0 || lower <= column.x)
                 layerCount = 0;
-            tau = min(tau, 256.0);
+            tau = min(tau, 64.0);
         }
         SunDepth[uint3(id.xy, slice + 1)] = tau;
     }

@@ -3,7 +3,7 @@
 #include "nrddenoiser.h"
 #include "graphicslog.h"
 #include "envflags.h"
-#include <map>
+#include <array>
 
 #if defined(RENDERINGPROJECT_USE_NRD)
 #include <NRD.h>
@@ -89,6 +89,7 @@ namespace
     {
         ComPtr<ID3D12Resource> Resource;
         D3D12_RESOURCE_STATES State = D3D12_RESOURCE_STATE_COMMON;
+        DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
     };
 
     // ---------------------------------------------------------------------------------------------
@@ -177,19 +178,26 @@ namespace
         }
     }
 
-    void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* resource, D3D12_RESOURCE_STATES& state,
-                    D3D12_RESOURCE_STATES target)
+    template <size_t Capacity>
+    void AppendTransition(D3D12_RESOURCE_BARRIER (&barriers)[Capacity], UINT& barrierCount,
+                          ID3D12Resource* resource, D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES target)
     {
         if (state != target)
         {
-            const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(resource, state, target);
-            commands->ResourceBarrier(1, &barrier);
+            if (barrierCount < Capacity)
+            {
+                barriers[barrierCount] = CD3DX12_RESOURCE_BARRIER::Transition(resource, state, target);
+                ++barrierCount;
+            }
             state = target;
         }
         else if (target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
         {
-            const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(resource);
-            commands->ResourceBarrier(1, &barrier);
+            if (barrierCount < Capacity)
+            {
+                barriers[barrierCount] = CD3DX12_RESOURCE_BARRIER::UAV(resource);
+                ++barrierCount;
+            }
         }
     }
 } // 名前空間
@@ -201,9 +209,12 @@ struct NrdDenoiser::Impl
     ComPtr<ID3D12RootSignature> Root;
     ComPtr<ID3D12DescriptorHeap> Heap;
     ComPtr<ID3D12Resource> Constants;
+    BYTE* MappedConstants = nullptr;
     vector<ComPtr<ID3D12PipelineState>> Pipelines;
     vector<Texture> Permanent, Transient;
     Texture Output;
+    vector<ID3D12Resource*> CachedDescriptorResources;
+    vector<uint8_t> CachedDescriptorWritable;
     NrdSignal Signal = NrdSignal::Shadow;
     UINT Width = 0, Height = 0;
     UINT Increment = 0, DescriptorsPerFrame = 0, ConstantStride = 0;
@@ -230,6 +241,11 @@ struct NrdDenoiser::Impl
     ~Impl()
     {
         FlushRepeatedContracts();
+        if (Constants && MappedConstants)
+        {
+            Constants->Unmap(0, nullptr);
+            MappedConstants = nullptr;
+        }
         if (Instance)
         {
             nrd::DestroyInstance(*Instance);
@@ -247,6 +263,7 @@ struct NrdDenoiser::Impl
         {
             return false;
         }
+        texture.Format = format;
         texture.Resource->SetName(name);
         return true;
     }
@@ -354,6 +371,14 @@ struct NrdDenoiser::Impl
         {
             return false;
         }
+        const CD3DX12_RANGE noRead(0, 0);
+        if (FAILED(Constants->Map(0, &noRead, reinterpret_cast<void**>(&MappedConstants))) || !MappedConstants)
+        {
+            MappedConstants = nullptr;
+            return false;
+        }
+        CachedDescriptorResources.assign(static_cast<size_t>(DescriptorsPerFrame) * kFrames, nullptr);
+        CachedDescriptorWritable.assign(static_cast<size_t>(DescriptorsPerFrame) * kFrames, 2u);
         Permanent.resize(description.permanentPoolSize);
         Transient.resize(description.transientPoolSize);
         const auto allocatePool = [&](auto& pool, const nrd::TextureDesc* textures, const wchar_t* name) {
@@ -384,23 +409,27 @@ struct NrdDenoiser::Impl
         return true;
     }
 
-    bool Execute(ID3D12GraphicsCommandList* commands, const NrdInputs& inputs, const NrdFrame& frame)
+    bool Execute(ID3D12GraphicsCommandList* commands, const NrdInputs& inputs, const NrdFrame& frame,
+                 D3D12_RESOURCE_STATES outputState)
     {
         Dispatches = 0;
-        if (!commands || !inputs.Motion.Resource || !inputs.NormalRoughness.Resource || !inputs.ViewZ.Resource ||
-            !inputs.NoisySignal.Resource)
+        if (!commands || !MappedConstants || !inputs.Motion.Resource || !inputs.NormalRoughness.Resource ||
+            !inputs.ViewZ.Resource || !inputs.NoisySignal.Resource)
         {
             return false;
         }
-        const auto matchesExtent = [&](ID3D12Resource* resource, UINT minimumWidth) {
-            const auto description = resource->GetDesc();
+        const D3D12_RESOURCE_DESC motionDesc = inputs.Motion.Resource->GetDesc();
+        const D3D12_RESOURCE_DESC normalDesc = inputs.NormalRoughness.Resource->GetDesc();
+        const D3D12_RESOURCE_DESC viewZDesc = inputs.ViewZ.Resource->GetDesc();
+        const D3D12_RESOURCE_DESC noisyDesc = inputs.NoisySignal.Resource->GetDesc();
+        const auto matchesExtent = [&](const D3D12_RESOURCE_DESC& description, UINT minimumWidth) {
             return description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && description.Width >= minimumWidth &&
                    description.Width <= Width && description.Height == Height && description.DepthOrArraySize == 1;
         };
         const bool checkerboard = Signal == NrdSignal::Diffuse || Signal == NrdSignal::SpecularCheckerboard;
         const UINT signalWidth = checkerboard ? (Width + 1) / 2 : Width;
-        if (!matchesExtent(inputs.Motion.Resource, Width) || !matchesExtent(inputs.NormalRoughness.Resource, Width) ||
-            !matchesExtent(inputs.ViewZ.Resource, Width) || !matchesExtent(inputs.NoisySignal.Resource, signalWidth))
+        if (!matchesExtent(motionDesc, Width) || !matchesExtent(normalDesc, Width) ||
+            !matchesExtent(viewZDesc, Width) || !matchesExtent(noisyDesc, signalWidth))
         {
             WriteGraphicsLog(
                 "NRD: input extent contract rejected signal=%u expected=%ux%u packedMinimum=%u sequence=%u\n",
@@ -561,129 +590,164 @@ struct NrdDenoiser::Impl
         }
 
         // コマンド記録や状態変更の前に、ディスパッチ列全体を検証する。
-        map<ID3D12Resource*, D3D12_RESOURCE_STATES> externalStates;
-        for (const auto& texture : {inputs.Motion, inputs.NormalRoughness, inputs.ViewZ, inputs.NoisySignal})
+        const std::array<NrdTexture, 4> externalInputs = {inputs.Motion, inputs.NormalRoughness, inputs.ViewZ,
+                                                          inputs.NoisySignal};
+        const std::array<DXGI_FORMAT, 4> externalFormats = {motionDesc.Format, normalDesc.Format, viewZDesc.Format,
+                                                            noisyDesc.Format};
+        std::array<D3D12_RESOURCE_STATES, 4> externalStates = {
+            inputs.Motion.State, inputs.NormalRoughness.State, inputs.ViewZ.State, inputs.NoisySignal.State};
+
+        struct ResolvedResource
         {
-            externalStates[texture.Resource] = texture.State;
-        }
-        const auto resolve = [&](const nrd::ResourceDesc& resource) -> ID3D12Resource* {
+            ID3D12Resource* Resource = nullptr;
+            D3D12_RESOURCE_STATES* State = nullptr;
+            DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+        };
+
+        const auto resolve = [&](const nrd::ResourceDesc& resource) -> ResolvedResource {
             switch (resource.type)
             {
                 case nrd::ResourceType::PERMANENT_POOL:
-                    return resource.indexInPool < Permanent.size() ? Permanent[resource.indexInPool].Resource.Get()
-                                                                   : nullptr;
+                    if (resource.indexInPool < Permanent.size())
+                    {
+                        auto& tex = Permanent[resource.indexInPool];
+                        return {tex.Resource.Get(), &tex.State, tex.Format};
+                    }
+                    return {};
                 case nrd::ResourceType::TRANSIENT_POOL:
-                    return resource.indexInPool < Transient.size() ? Transient[resource.indexInPool].Resource.Get()
-                                                                   : nullptr;
+                    if (resource.indexInPool < Transient.size())
+                    {
+                        auto& tex = Transient[resource.indexInPool];
+                        return {tex.Resource.Get(), &tex.State, tex.Format};
+                    }
+                    return {};
                 case nrd::ResourceType::IN_MV:
-                    return inputs.Motion.Resource;
+                    return {externalInputs[0].Resource, &externalStates[0], externalFormats[0]};
                 case nrd::ResourceType::IN_NORMAL_ROUGHNESS:
-                    return inputs.NormalRoughness.Resource;
+                    return {externalInputs[1].Resource, &externalStates[1], externalFormats[1]};
                 case nrd::ResourceType::IN_VIEWZ:
-                    return inputs.ViewZ.Resource;
+                    return {externalInputs[2].Resource, &externalStates[2], externalFormats[2]};
                 case nrd::ResourceType::IN_PENUMBRA:
                 case nrd::ResourceType::IN_DIFF_HITDIST:
                 case nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST:
                 case nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST:
-                    return inputs.NoisySignal.Resource;
+                    return {externalInputs[3].Resource, &externalStates[3], externalFormats[3]};
                 case nrd::ResourceType::OUT_SHADOW_TRANSLUCENCY:
                 case nrd::ResourceType::OUT_DIFF_HITDIST:
                 case nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST:
                 case nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST:
-                    return Output.Resource.Get();
+                    return {Output.Resource.Get(), &Output.State, Output.Format};
                 default:
-                    return nullptr;
+                    return {};
             }
         };
         for (UINT dispatch = 0; dispatch < count; ++dispatch)
         {
             for (UINT index = 0; index < dispatches[dispatch].resourcesNum; ++index)
             {
-                if (!resolve(dispatches[dispatch].resources[index]))
+                if (!resolve(dispatches[dispatch].resources[index]).Resource)
                 {
                     return false;
                 }
             }
         }
 
-        BYTE* mapped = nullptr;
-        const CD3DX12_RANGE noRead(0, 0);
-        if (FAILED(Constants->Map(0, &noRead, reinterpret_cast<void**>(&mapped))))
-        {
-            return false;
-        }
         const UINT frameSlot = frame.FrameIndex % kFrames;
         ID3D12DescriptorHeap* heaps[] = {Heap.Get()};
         commands->SetDescriptorHeaps(1, heaps);
         commands->SetComputeRootSignature(Root.Get());
         const auto& description = *nrd::GetInstanceDesc(*Instance);
+        const D3D12_CPU_DESCRIPTOR_HANDLE heapCpuStart = Heap->GetCPUDescriptorHandleForHeapStart();
+        const D3D12_GPU_DESCRIPTOR_HANDLE heapGpuStart = Heap->GetGPUDescriptorHandleForHeapStart();
+        const D3D12_GPU_VIRTUAL_ADDRESS constantsGpuBase = Constants->GetGPUVirtualAddress();
+        const UINT descriptorsPerDispatch = SrvCount + UavCount;
+
         for (UINT dispatchIndex = 0; dispatchIndex < count; ++dispatchIndex)
         {
             const auto& dispatch = dispatches[dispatchIndex];
             const auto& pipeline = description.pipelines[dispatch.pipelineIndex];
-            const UINT descriptorBase = frameSlot * DescriptorsPerFrame + dispatchIndex * (SrvCount + UavCount);
+            const UINT descriptorBase = frameSlot * DescriptorsPerFrame + dispatchIndex * descriptorsPerDispatch;
             const auto cpu = [&](UINT offset) {
-                return CD3DX12_CPU_DESCRIPTOR_HANDLE(Heap->GetCPUDescriptorHandleForHeapStart(),
-                                                     descriptorBase + offset, Increment);
+                return CD3DX12_CPU_DESCRIPTOR_HANDLE(heapCpuStart, descriptorBase + offset, Increment);
             };
             const auto gpu = [&](UINT offset) {
-                return CD3DX12_GPU_DESCRIPTOR_HANDLE(Heap->GetGPUDescriptorHandleForHeapStart(),
-                                                     descriptorBase + offset, Increment);
+                return CD3DX12_GPU_DESCRIPTOR_HANDLE(heapGpuStart, descriptorBase + offset, Increment);
             };
+
+            D3D12_RESOURCE_BARRIER dispatchBarriers[32]{};
+            UINT dispatchBarrierCount = 0;
+            ID3D12Resource* transitionedResources[32]{};
+            UINT transitionedCount = 0;
+
             UINT resourceIndex = 0;
             for (UINT rangeIndex = 0; rangeIndex < pipeline.resourceRangesNum; ++rangeIndex)
             {
                 const auto& range = pipeline.resourceRanges[rangeIndex];
                 const bool writable = range.descriptorType == nrd::DescriptorType::STORAGE_TEXTURE;
+                const D3D12_RESOURCE_STATES targetState =
+                    writable ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 for (UINT index = 0; index < range.descriptorsNum; ++index, ++resourceIndex)
                 {
                     const auto& binding = dispatch.resources[resourceIndex];
-                    auto* resource = resolve(binding);
-                    D3D12_RESOURCE_STATES* state = nullptr;
-                    if (binding.type == nrd::ResourceType::PERMANENT_POOL)
+                    const ResolvedResource resolved = resolve(binding);
+                    bool alreadyQueued = false;
+                    for (UINT prev = 0; prev < transitionedCount; ++prev)
                     {
-                        state = &Permanent[binding.indexInPool].State;
+                        if (transitionedResources[prev] == resolved.Resource)
+                        {
+                            alreadyQueued = true;
+                            break;
+                        }
                     }
-                    else if (binding.type == nrd::ResourceType::TRANSIENT_POOL)
+                    if (!alreadyQueued)
                     {
-                        state = &Transient[binding.indexInPool].State;
+                        if (transitionedCount < _countof(transitionedResources))
+                        {
+                            transitionedResources[transitionedCount] = resolved.Resource;
+                            ++transitionedCount;
+                        }
+                        AppendTransition(dispatchBarriers, dispatchBarrierCount, resolved.Resource, *resolved.State,
+                                         targetState);
                     }
-                    else if (resource == Output.Resource.Get())
+
+                    const UINT slotOffset = writable ? (SrvCount + index) : index;
+                    const size_t cacheIndex = static_cast<size_t>(descriptorBase) + slotOffset;
+                    const uint8_t writableFlag = writable ? 1u : 0u;
+                    if (CachedDescriptorResources[cacheIndex] != resolved.Resource ||
+                        CachedDescriptorWritable[cacheIndex] != writableFlag)
                     {
-                        state = &Output.State;
-                    }
-                    else
-                    {
-                        state = &externalStates.at(resource);
-                    }
-                    Transition(commands, resource, *state,
-                               writable ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                                        : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                    if (writable)
-                    {
-                        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
-                        view.Format = resource->GetDesc().Format;
-                        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                        Device->CreateUnorderedAccessView(resource, nullptr, &view, cpu(SrvCount + index));
-                    }
-                    else
-                    {
-                        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-                        view.Format = resource->GetDesc().Format;
-                        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                        view.Texture2D.MipLevels = 1;
-                        Device->CreateShaderResourceView(resource, &view, cpu(index));
+                        if (writable)
+                        {
+                            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+                            view.Format = resolved.Format;
+                            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                            Device->CreateUnorderedAccessView(resolved.Resource, nullptr, &view, cpu(slotOffset));
+                        }
+                        else
+                        {
+                            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+                            view.Format = resolved.Format;
+                            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                            view.Texture2D.MipLevels = 1;
+                            Device->CreateShaderResourceView(resolved.Resource, &view, cpu(slotOffset));
+                        }
+                        CachedDescriptorResources[cacheIndex] = resolved.Resource;
+                        CachedDescriptorWritable[cacheIndex] = writableFlag;
                     }
                 }
+            }
+            if (dispatchBarrierCount > 0)
+            {
+                commands->ResourceBarrier(dispatchBarrierCount, dispatchBarriers);
             }
             const UINT64 constantOffset = (UINT64(frameSlot) * kMaxDispatches + dispatchIndex) * ConstantStride;
             if (dispatch.constantBufferDataSize)
             {
-                memcpy(mapped + constantOffset, dispatch.constantBufferData, dispatch.constantBufferDataSize);
+                memcpy(MappedConstants + constantOffset, dispatch.constantBufferData, dispatch.constantBufferDataSize);
             }
             commands->SetPipelineState(Pipelines[dispatch.pipelineIndex].Get());
-            commands->SetComputeRootConstantBufferView(0, Constants->GetGPUVirtualAddress() + constantOffset);
+            commands->SetComputeRootConstantBufferView(0, constantsGpuBase + constantOffset);
             commands->SetComputeRootDescriptorTable(1, gpu(0));
             commands->SetComputeRootDescriptorTable(2, gpu(SrvCount));
             const bool sigmaSpatial = Signal == NrdSignal::Shadow &&
@@ -691,12 +755,18 @@ struct NrdDenoiser::Impl
             RenderProfiler::ScopedEvent spatialProfile(sigmaSpatial ? "DXR Shadow SIGMA Spatial" : nullptr, commands);
             commands->Dispatch(dispatch.gridWidth, dispatch.gridHeight, 1);
         }
-        Constants->Unmap(0, nullptr);
-        for (const auto& input : {inputs.Motion, inputs.NormalRoughness, inputs.ViewZ, inputs.NoisySignal})
+        D3D12_RESOURCE_BARRIER exitBarriers[5]{};
+        UINT exitBarrierCount = 0;
+        for (size_t i = 0; i < externalInputs.size(); ++i)
         {
-            Transition(commands, input.Resource, externalStates.at(input.Resource), input.State);
+            AppendTransition(exitBarriers, exitBarrierCount, externalInputs[i].Resource, externalStates[i],
+                             externalInputs[i].State);
         }
-        Transition(commands, Output.Resource.Get(), Output.State, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        AppendTransition(exitBarriers, exitBarrierCount, Output.Resource.Get(), Output.State, outputState);
+        if (exitBarrierCount > 0)
+        {
+            commands->ResourceBarrier(exitBarrierCount, exitBarriers);
+        }
         Dispatches = count;
         RestartedHistory = common.accumulationMode != nrd::AccumulationMode::CONTINUE;
         FirstFrame = false;
@@ -733,11 +803,16 @@ bool NrdDenoiser::Initialize(ID3D12Device* device, NrdSignal signal, UINT width,
 #endif
 }
 
-bool NrdDenoiser::Execute(ID3D12GraphicsCommandList* commands, const NrdInputs& inputs, const NrdFrame& frame)
+bool NrdDenoiser::Execute(ID3D12GraphicsCommandList* commands, const NrdInputs& inputs, const NrdFrame& frame,
+                          D3D12_RESOURCE_STATES outputState)
 {
 #if defined(RENDERINGPROJECT_USE_NRD)
-    return m_Impl && m_Impl->Execute(commands, inputs, frame);
+    return m_Impl && m_Impl->Execute(commands, inputs, frame, outputState);
 #else
+    (void)commands;
+    (void)inputs;
+    (void)frame;
+    (void)outputState;
     return false;
 #endif
 }

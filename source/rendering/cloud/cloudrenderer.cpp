@@ -9,8 +9,12 @@
 #include "graphicslog.h"
 #include "proceduralio.h"
 #include "proceduralstudio.h"
+#include "materialasset.h"
+#include "materialgraphbake.h"
+#include "materialmanager.h"
 #include "science/core/scienceengine.h"
 #include <algorithm>
+#include <cwctype>
 #include <future>
 #include <DirectXPackedVector.h>
 #include <cstddef>
@@ -18,6 +22,7 @@
 #include "camera.h"
 #include "atmospherelut.h"
 #include "lightingresources.h"
+#include "raytracing.h"
 
 namespace
 {
@@ -40,16 +45,13 @@ namespace
     constexpr D3D12_RESOURCE_STATES kNoiseRead =
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     // 反射用の雲パノラマ（八面体マップ）の 1 辺。CloudPanorama.hlsli の kCloudPanoramaSize と一致させる。
-    // 384 で上半球の 1 テクセルが約 0.5 度。毎フレーム全テクセルを作り直す（CloudPanoramaPS）。
-    // 以前は 512 を 2×2 のうち 1 テクセルずつ更新していたが、風で速く動く雲では隣のテクセルの時刻がずれ、
-    // 反射の雲の縁が櫛状の縞になっていた。
-    constexpr UINT kPanoramaSize = 384;
+    // 256 で上半球の 1 テクセルが約 0.7 度。反射は粗さ・NRD・時間ブレンドが入るため十分な解像度を保ちつつ負荷を抑える。
+    constexpr UINT kPanoramaSize = 256;
     // パノラマの前フレームの値に新しい結果を混ぜる割合。ステップ開始位置のずらしをフレームごとに変えて
     // ノイズを均す。0.5 なら古い値は数フレームで消えるので、速く動く雲でも尾を引かない。
     constexpr float kPanoramaBlend = 0.5f;
-    // パノラマは前フレームの値が使える間は 1 フレームおきに描く。数 km 先の雲が 2 フレームで動く距離は
-    // 反射のぼけより十分小さく、最も重い雲のパスを半分にできる。
-    constexpr UINT kPanoramaUpdateInterval = 2;
+    // パノラマは毎フレーム均一に更新し、隔フレーム更新による GPU フレーム時間の鋸歯状変動を無くす。
+    constexpr UINT kPanoramaUpdateInterval = 1;
     constexpr DXGI_FORMAT kPanoramaFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     struct LayerConstants
@@ -222,8 +224,8 @@ namespace
     ComPtr<ID3D12PipelineState> g_SunPso;
     ComPtr<ID3D12Resource> g_SunVolume;
     // 太陽光の格子は、配置（格子の位置・向き・雲の形の設定）が変わらない間は数フレームに分けて作り直す。
-    // 風で雲が 1 フレームに動く距離は格子の 1 テクセルよりずっと小さいので、数フレーム前の値で足りる。
-    constexpr UINT kSunVolumeUpdateFrames = 4;
+    // 風で雲が数フレームに動く距離は格子の 1 テクセルよりずっと小さいので、8 フレーム分割で十分滑らかに追従する。
+    constexpr UINT kSunVolumeUpdateFrames = 12;
     // 配置・密度ソースの変更は全行に反映する。アップロード待ちのデータは含めない。
     struct SunVolumeLayout
     {
@@ -1189,6 +1191,127 @@ namespace
         g_PreviousViewProjection = viewProjection;
         g_TemporalFrame = (g_TemporalFrame + 1) & 1023u;
     }
+    void SmoothPeriodicVolume3D(vector<float>& values, int extent)
+    {
+        const size_t n = static_cast<size_t>(extent);
+        const size_t total = n * n * n;
+        if (extent <= 1 || values.size() != total)
+        {
+            return;
+        }
+        vector<float> scratch(total);
+        const auto indexOf = [n](size_t x, size_t y, size_t z) -> size_t {
+            return (z * n + y) * n + x;
+        };
+
+        // X 方向パス
+        for (size_t z = 0; z < n; ++z)
+        {
+            for (size_t y = 0; y < n; ++y)
+            {
+                for (size_t x = 0; x < n; ++x)
+                {
+                    const size_t prevX = (x + n - 1) % n;
+                    const size_t nextX = (x + 1) % n;
+                    scratch[indexOf(x, y, z)] = 0.25f * values[indexOf(prevX, y, z)] +
+                                                0.50f * values[indexOf(x, y, z)] +
+                                                0.25f * values[indexOf(nextX, y, z)];
+                }
+            }
+        }
+        // Y 方向パス
+        for (size_t z = 0; z < n; ++z)
+        {
+            for (size_t y = 0; y < n; ++y)
+            {
+                const size_t prevY = (y + n - 1) % n;
+                const size_t nextY = (y + 1) % n;
+                for (size_t x = 0; x < n; ++x)
+                {
+                    values[indexOf(x, y, z)] = 0.25f * scratch[indexOf(x, prevY, z)] +
+                                               0.50f * scratch[indexOf(x, y, z)] +
+                                               0.25f * scratch[indexOf(x, nextY, z)];
+                }
+            }
+        }
+        // Z 方向パス
+        for (size_t z = 0; z < n; ++z)
+        {
+            const size_t prevZ = (z + n - 1) % n;
+            const size_t nextZ = (z + 1) % n;
+            for (size_t y = 0; y < n; ++y)
+            {
+                for (size_t x = 0; x < n; ++x)
+                {
+                    scratch[indexOf(x, y, z)] = 0.25f * values[indexOf(x, y, prevZ)] +
+                                                0.50f * values[indexOf(x, y, z)] +
+                                                0.25f * values[indexOf(x, y, nextZ)];
+                }
+            }
+        }
+        values.swap(scratch);
+    }
+
+    // プロシージャルノイズや画像由来の 3D ボリュームは 0/1 に強く二極化している場合があり、
+    // CloudSolidNoise の 3 オクターブ合成と二重の閾値処理が重なると「灰色の薄い層」と
+    // 「白い飽和ブロック」の二層に分かれやすい。組み込み Perlin-Worley と同等の連続分布へ整える。
+    void NormalizeCustomBaseNoiseVolume(vector<float>& values, int extent)
+    {
+        if (values.empty() || extent <= 0)
+        {
+            return;
+        }
+        auto computeStats = [&](double& outMean, double& outStdDev, double& outExtremeRatio) {
+            double sum = 0.0;
+            double sumSq = 0.0;
+            size_t extremeCount = 0;
+            for (float raw : values)
+            {
+                const double v = static_cast<double>(clamp(raw, 0.0f, 1.0f));
+                sum += v;
+                sumSq += v * v;
+                if (v <= 0.05 || v >= 0.95)
+                {
+                    ++extremeCount;
+                }
+            }
+            const double invCount = 1.0 / static_cast<double>(values.size());
+            outMean = sum * invCount;
+            const double variance = (std::max)(0.0, sumSq * invCount - outMean * outMean);
+            outStdDev = std::sqrt(variance);
+            outExtremeRatio = static_cast<double>(extremeCount) * invCount;
+        };
+
+        double mean = 0.0;
+        double stdDev = 0.0;
+        double extremeRatio = 0.0;
+        computeStats(mean, stdDev, extremeRatio);
+        if (stdDev < 1e-4)
+        {
+            return;
+        }
+
+        if (extremeRatio > 0.20 || stdDev > 0.24)
+        {
+            SmoothPeriodicVolume3D(values, extent);
+            computeStats(mean, stdDev, extremeRatio);
+            if (stdDev < 1e-4)
+            {
+                return;
+            }
+        }
+
+        const float targetStdDev = static_cast<float>(std::clamp(stdDev, 0.11, 0.15));
+        const float invStdDev = static_cast<float>(1.0 / stdDev);
+        const float meanFloat = static_cast<float>(mean);
+        for (float& raw : values)
+        {
+            const float clamped = clamp(raw, 0.0f, 1.0f);
+            const float normalized = (clamped - meanFloat) * invStdDev * targetStdDev;
+            // tanh によるソフトリミットで両端の 0/1 飽和を防ぎ、雲縁の連続グラデーションを維持する。
+            raw = clamp(0.50f + 0.45f * std::tanh(normalized / 0.45f), 0.04f, 0.96f);
+        }
+    }
 }
 
 void CloudRenderer::SetCustomBaseNoise(const vector<float>& density, int extent, const string& label)
@@ -1201,6 +1324,7 @@ void CloudRenderer::SetCustomBaseNoise(const vector<float>& density, int extent,
     volume.Extent = extent;
     volume.Density = density;
     g_CustomNoise = ProceduralIO::Resample(volume, kBaseExtent).Density;
+    NormalizeCustomBaseNoiseVolume(g_CustomNoise, kBaseExtent);
     ++g_CustomNoiseRequest;
     g_CustomLabel = label;
     g_CustomActive = true;
@@ -1766,8 +1890,10 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     {
         RenderProfiler::ScopedEvent profile(g_GaussianActive ? "Cloud Gaussian 4D" : "Cloud Raymarch", commands);
-        Transition(commands, frame.Color.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        Transition(commands, frame.Depth.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const D3D12_RESOURCE_BARRIER toRenderTarget[2] = {
+            CD3DX12_RESOURCE_BARRIER::Transition(frame.Color.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            CD3DX12_RESOURCE_BARRIER::Transition(frame.Depth.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+        commands->ResourceBarrier(_countof(toRenderTarget), toRenderTarget);
         const D3D12_CPU_DESCRIPTOR_HANDLE targets[] = {Rtv(index, 0), Rtv(index, 1)};
         commands->OMSetRenderTargets(2, targets, FALSE, nullptr);
         const CD3DX12_VIEWPORT viewport(0.0f, 0.0f, static_cast<float>(cloudWidth), static_cast<float>(cloudHeight));
@@ -1776,8 +1902,10 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         commands->RSSetScissorRects(1, &scissor);
         commands->SetPipelineState(g_RaymarchPso.Get());
         commands->DrawInstanced(3, 1, 0, 0);
-        Transition(commands, frame.Color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
-        Transition(commands, frame.Depth.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
+        const D3D12_RESOURCE_BARRIER toShaderRead[2] = {
+            CD3DX12_RESOURCE_BARRIER::Transition(frame.Color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead),
+            CD3DX12_RESOURCE_BARRIER::Transition(frame.Depth.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead)};
+        commands->ResourceBarrier(_countof(toShaderRead), toShaderRead);
     }
     {
         // 前フレームの蓄積結果へ再投影して混ぜる。履歴がないフレームは、使わないが有効な SRV を束ねる
@@ -1795,44 +1923,48 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         commands->SetGraphicsRootDescriptorTable(3, Gpu(kHistorySrv + index));
     }
     using PanoramaUpdate = CloudPanoramaHistory::Update;
-    const auto panoramaUpdate = g_PanoramaPso
-        ? CloudPanoramaHistory::Observe(g_PanoramaObservedSun, ObservePanoramaSun(), panoramaHistory,
-                                       g_PanoramaNeedsClear, g_PanoramaFramesSinceUpdate, kPanoramaUpdateInterval)
-        : PanoramaUpdate::Replace;
-    if (panoramaUpdate == PanoramaUpdate::Reuse)
+    const bool needsPanorama = Raytracing::RadianceRequested();
+    if (needsPanorama)
     {
-        ++g_PanoramaFramesSinceUpdate;
-        g_PanoramaValid = true;
-    }
-    else if (g_PanoramaPso && EnsurePanorama())
-    {
-        // 反射用の雲パノラマ。シーンの深度・雲の画面バッファは読まず、ルート引数 6～8・10 の定数と LUT だけを使う。
-        // 合成の前に描き、合成が設定する出力先とビューポートを従来どおり最後に残す。
-        RenderProfiler::ScopedEvent profile("Cloud Reflection Panorama", commands);
-        Transition(commands, g_Panorama.Get(), kNoiseRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        const D3D12_CPU_DESCRIPTOR_HANDLE target = g_PanoramaRtvHeap->GetCPUDescriptorHandleForHeapStart();
-        // 前の値が無い・古いときは混ぜずに上書きする
-        const float blend = panoramaUpdate == PanoramaUpdate::Blend && !g_PanoramaNeedsClear ? kPanoramaBlend : 1.0f;
-        if (g_PanoramaNeedsClear)
+        const auto panoramaUpdate = g_PanoramaPso
+            ? CloudPanoramaHistory::Observe(g_PanoramaObservedSun, ObservePanoramaSun(), panoramaHistory,
+                                           g_PanoramaNeedsClear, g_PanoramaFramesSinceUpdate, kPanoramaUpdateInterval)
+            : PanoramaUpdate::Replace;
+        if (panoramaUpdate == PanoramaUpdate::Reuse)
         {
-            const float transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            commands->ClearRenderTargetView(target, transparent, 0, nullptr);
-            g_PanoramaNeedsClear = false;
+            ++g_PanoramaFramesSinceUpdate;
+            g_PanoramaValid = true;
         }
-        const float blendFactor[4] = {blend, blend, blend, blend};
-        commands->OMSetBlendFactor(blendFactor);
-        commands->OMSetRenderTargets(1, &target, FALSE, nullptr);
-        const CD3DX12_VIEWPORT viewport(0.0f, 0.0f, static_cast<float>(kPanoramaSize), static_cast<float>(kPanoramaSize));
-        const CD3DX12_RECT scissor(0, 0, kPanoramaSize, kPanoramaSize);
-        commands->RSSetViewports(1, &viewport);
-        commands->RSSetScissorRects(1, &scissor);
-        commands->SetPipelineState(g_PanoramaPso.Get());
-        commands->DrawInstanced(3, 1, 0, 0);
-        const float defaultBlendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        commands->OMSetBlendFactor(defaultBlendFactor);
-        Transition(commands, g_Panorama.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kNoiseRead);
-        g_PanoramaValid = true;
-        g_PanoramaFramesSinceUpdate = 0;
+        else if (g_PanoramaPso && EnsurePanorama())
+        {
+            // 反射用の雲パノラマ。シーンの深度・雲の画面バッファは読まず、ルート引数 6～8・10 の定数と LUT だけを使う。
+            // 合成の前に描き、合成が設定する出力先とビューポートを従来どおり最後に残す。
+            RenderProfiler::ScopedEvent profile("Cloud Reflection Panorama", commands);
+            Transition(commands, g_Panorama.Get(), kNoiseRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            const D3D12_CPU_DESCRIPTOR_HANDLE target = g_PanoramaRtvHeap->GetCPUDescriptorHandleForHeapStart();
+            // 前の値が無い・古いときは混ぜずに上書きする
+            const float blend = panoramaUpdate == PanoramaUpdate::Blend && !g_PanoramaNeedsClear ? kPanoramaBlend : 1.0f;
+            if (g_PanoramaNeedsClear)
+            {
+                const float transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                commands->ClearRenderTargetView(target, transparent, 0, nullptr);
+                g_PanoramaNeedsClear = false;
+            }
+            const float blendFactor[4] = {blend, blend, blend, blend};
+            commands->OMSetBlendFactor(blendFactor);
+            commands->OMSetRenderTargets(1, &target, FALSE, nullptr);
+            const CD3DX12_VIEWPORT viewport(0.0f, 0.0f, static_cast<float>(kPanoramaSize), static_cast<float>(kPanoramaSize));
+            const CD3DX12_RECT scissor(0, 0, kPanoramaSize, kPanoramaSize);
+            commands->RSSetViewports(1, &viewport);
+            commands->RSSetScissorRects(1, &scissor);
+            commands->SetPipelineState(g_PanoramaPso.Get());
+            commands->DrawInstanced(3, 1, 0, 0);
+            const float defaultBlendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            commands->OMSetBlendFactor(defaultBlendFactor);
+            Transition(commands, g_Panorama.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kNoiseRead);
+            g_PanoramaValid = true;
+            g_PanoramaFramesSinceUpdate = 0;
+        }
     }
     {
         RenderProfiler::ScopedEvent profile("Cloud Composite", commands);
@@ -1854,11 +1986,18 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
 
 namespace
 {
-    // 雲ウィンドウ用のテクスチャ・フラクタル駆動ベースノイズ生成。
+    // 雲ウィンドウ用のテクスチャ・マテリアルグラフ・フラクタル駆動ベースノイズ生成。
     // 生成はワーカースレッドで行い、結果は PrepareLighting でアップロードする。
+    struct CustomNoiseJobResult
+    {
+        ProcStudio::Volume Volume;
+        string Error;
+        string Detail;
+    };
+
     struct CustomNoiseJob
     {
-        future<ProcStudio::Volume> Result;
+        future<CustomNoiseJobResult> Result;
         string Label;
         bool Running = false;
     };
@@ -1866,7 +2005,7 @@ namespace
     CustomNoiseJob g_NoiseJob;
     string g_NoiseStatus;
 
-    void StartNoiseJob(function<ProcStudio::Volume()> work, string label)
+    void StartNoiseJob(function<CustomNoiseJobResult()> work, string label)
     {
         g_NoiseJob.Result = async(launch::async, std::move(work));
         g_NoiseJob.Label = std::move(label);
@@ -1874,12 +2013,80 @@ namespace
         g_NoiseStatus = "生成中: " + g_NoiseJob.Label;
     }
 
+    bool IsMaterialGraphCloudPath(const filesystem::path& path)
+    {
+        std::wstring lower = path.filename().wstring();
+        for (wchar_t& ch : lower)
+        {
+            ch = static_cast<wchar_t>(std::towlower(ch));
+        }
+        const std::wstring materialSuffix = L".material";
+        const std::wstring graphSuffix = L".graph.json";
+        const bool isMaterial = lower.size() >= materialSuffix.size() &&
+                                lower.compare(lower.size() - materialSuffix.size(), materialSuffix.size(),
+                                              materialSuffix) == 0;
+        const bool isGraph = lower.size() >= graphSuffix.size() &&
+                             lower.compare(lower.size() - graphSuffix.size(), graphSuffix.size(), graphSuffix) == 0;
+        return isMaterial || isGraph;
+    }
+
+    void StartMaterialGraphCloudJob(const filesystem::path& materialPath, int extent, float scale, int octaves,
+                                    float verticalVariation, uint32_t seed,
+                                    MaterialGraphBake::CloudVolumeChannel channel,
+                                    MaterialGraphBake::CloudVolumeSampling sampling)
+    {
+        MaterialGraphBake::CloudVolumeRequest request;
+        string displayName;
+        string loadError;
+        if (!MaterialGraphBake::LoadGraphForCloudVolume(materialPath, request.Graph, request.TexturePaths, displayName,
+                                                        loadError))
+        {
+            g_NoiseStatus = "マテリアル読み込み失敗: " + loadError;
+            return;
+        }
+        request.Extent = extent;
+        request.Time = request.Graph.Settings.BakeTime;
+        request.Scale = scale;
+        request.Octaves = octaves;
+        request.VerticalVariation = verticalVariation;
+        request.Seed = seed;
+        request.Channel = channel;
+        request.Sampling = sampling;
+
+        const string label = "マテリアルグラフ: " + displayName;
+        StartNoiseJob(
+            [request = std::move(request)]() mutable -> CustomNoiseJobResult {
+                CustomNoiseJobResult jobResult;
+                MaterialGraphBake::CloudVolumeResult generated = MaterialGraphBake::GenerateCloudVolume(request);
+                if (!generated.Success)
+                {
+                    jobResult.Error = generated.Error;
+                    return jobResult;
+                }
+                jobResult.Volume.Extent = generated.Extent;
+                jobResult.Volume.Density = std::move(generated.Density);
+                const char* modeText = "2D→3D変換";
+                if (generated.EvaluatedIn3D)
+                {
+                    modeText = "3D直接評価";
+                }
+                jobResult.Detail = string(MaterialGraphBake::CloudVolumeChannelName(generated.ResolvedChannel)) +
+                                   " / " + modeText;
+                return jobResult;
+            },
+            label);
+    }
+
     void DrawCustomNoiseUI()
     {
         static filesystem::path source;
+        static filesystem::path materialSource;
         static int octaves = 3;
         static float variation = 1.0f;
         static int extent = 1; // 0 = 64, 1 = 128
+        static int materialChannelIndex = static_cast<int>(MaterialGraphBake::CloudVolumeChannel::Auto);
+        static int materialSamplingIndex = static_cast<int>(MaterialGraphBake::CloudVolumeSampling::Auto);
+        static float materialScale = 1.0f;
         static ProcStudio::TextureParams fractal = [] {
             ProcStudio::TextureParams params;
             params.Kind = ProcStudio::TextureKind::FractalCloud;
@@ -1891,11 +2098,22 @@ namespace
         if (g_NoiseJob.Running && g_NoiseJob.Result.wait_for(chrono::seconds(0)) == future_status::ready)
         {
             g_NoiseJob.Running = false;
-            const auto volume = g_NoiseJob.Result.get();
-            if (volume.Extent > 0)
+            const CustomNoiseJobResult jobResult = g_NoiseJob.Result.get();
+            if (jobResult.Volume.Extent > 0)
             {
-                CloudRenderer::SetCustomBaseNoise(volume.Density, volume.Extent, g_NoiseJob.Label);
-                g_NoiseStatus = "適用済み: " + g_NoiseJob.Label;
+                CloudRenderer::SetCustomBaseNoise(jobResult.Volume.Density, jobResult.Volume.Extent, g_NoiseJob.Label);
+                if (!jobResult.Detail.empty())
+                {
+                    g_NoiseStatus = "適用済み: " + g_NoiseJob.Label + " (" + jobResult.Detail + ")";
+                }
+                else
+                {
+                    g_NoiseStatus = "適用済み: " + g_NoiseJob.Label;
+                }
+            }
+            else if (!jobResult.Error.empty())
+            {
+                g_NoiseStatus = "生成に失敗: " + jobResult.Error;
             }
             else
             {
@@ -1908,8 +2126,134 @@ namespace
             ImGui::TextDisabled("%s", g_NoiseStatus.c_str());
         }
         ImGui::Combo("生成解像度", &extent, "64^3 (高速)\000128^3\0");
-        const int size = extent == 0 ? 64 : 128;
+        int size = 128;
+        if (extent == 0)
+        {
+            size = 64;
+        }
         ImGui::BeginDisabled(g_NoiseJob.Running);
+        ImGui::SeparatorText("マテリアルグラフから生成");
+        ImGui::TextWrapped("マテリアルノードグラフ (.material / .graph.json) から 3D 雲ベースノイズを生成します。"
+                           "立体ノイズは 3D で直接評価し、2D ノードは周期 3D ボリュームへ変換します。");
+        string dropButtonLabel = "マテリアル (.material) をここへドロップ";
+        if (!materialSource.empty())
+        {
+            dropButtonLabel = ProceduralIO::ToUtf8(materialSource.filename());
+        }
+        ImGui::Button((dropButtonLabel + "##CloudMaterialDrop").c_str(),
+                      ImVec2(ImGui::GetContentRegionAvail().x, 0.0f));
+        ImGui::SetItemTooltip("アセットブラウザから .material をドラッグ＆ドロップすると、そのマテリアルグラフで雲を生成します。");
+        if (ImGui::BeginDragDropTarget())
+        {
+            filesystem::path droppedPath;
+            if (const ImGuiPayload* assetPayload = ImGui::AcceptDragDropPayload(AssetPayloadType))
+            {
+                if (assetPayload->Data != nullptr && assetPayload->DataSize == sizeof(AssetDragPayload))
+                {
+                    AssetDragPayload asset{};
+                    memcpy(&asset, assetPayload->Data, sizeof(asset));
+                    if (asset.Type == AssetType::Material)
+                    {
+                        droppedPath = MaterialManager::Registry().Resolve(asset.Handle);
+                    }
+                    else
+                    {
+                        g_NoiseStatus = "マテリアルアセット (.material) をドロップしてください";
+                    }
+                }
+            }
+            else if (const ImGuiPayload* pathPayload = ImGui::AcceptDragDropPayload("ASSET_PATH"))
+            {
+                if (pathPayload->Data != nullptr && pathPayload->DataSize > 0)
+                {
+                    const char* text = static_cast<const char*>(pathPayload->Data);
+                    const size_t length = strnlen_s(text, static_cast<size_t>(pathPayload->DataSize));
+                    const filesystem::path candidate = filesystem::u8path(string(text, length));
+                    if (IsMaterialGraphCloudPath(candidate))
+                    {
+                        droppedPath = candidate;
+                    }
+                    else
+                    {
+                        g_NoiseStatus = ".material または .graph.json をドロップしてください";
+                    }
+                }
+            }
+            ImGui::EndDragDropTarget();
+            if (!droppedPath.empty())
+            {
+                materialSource = droppedPath;
+                const auto channel = static_cast<MaterialGraphBake::CloudVolumeChannel>(materialChannelIndex);
+                const auto sampling = static_cast<MaterialGraphBake::CloudVolumeSampling>(materialSamplingIndex);
+                StartMaterialGraphCloudJob(materialSource, size, materialScale, octaves, variation, g_Settings.Seed,
+                                           channel, sampling);
+            }
+        }
+        const auto currentChannel = static_cast<MaterialGraphBake::CloudVolumeChannel>(materialChannelIndex);
+        if (ImGui::BeginCombo("参照チャンネル##matcloud", MaterialGraphBake::CloudVolumeChannelName(currentChannel)))
+        {
+            constexpr int kChannelCount = static_cast<int>(MaterialGraphBake::CloudVolumeChannel::Count);
+            for (int i = 0; i < kChannelCount; ++i)
+            {
+                const auto option = static_cast<MaterialGraphBake::CloudVolumeChannel>(i);
+                const bool selected = (i == materialChannelIndex);
+                if (ImGui::Selectable(MaterialGraphBake::CloudVolumeChannelName(option), selected))
+                {
+                    materialChannelIndex = i;
+                }
+                if (selected)
+                {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        const auto currentSampling = static_cast<MaterialGraphBake::CloudVolumeSampling>(materialSamplingIndex);
+        if (ImGui::BeginCombo("評価方式##matcloud", MaterialGraphBake::CloudVolumeSamplingName(currentSampling)))
+        {
+            constexpr int kSamplingCount = static_cast<int>(MaterialGraphBake::CloudVolumeSampling::Count);
+            for (int i = 0; i < kSamplingCount; ++i)
+            {
+                const auto option = static_cast<MaterialGraphBake::CloudVolumeSampling>(i);
+                const bool selected = (i == materialSamplingIndex);
+                if (ImGui::Selectable(MaterialGraphBake::CloudVolumeSamplingName(option), selected))
+                {
+                    materialSamplingIndex = i;
+                }
+                if (selected)
+                {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::DragFloat("評価スケール##matcloud", &materialScale, 0.05f, 0.1f, 16.0f, "%.2f",
+                         ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::Button("マテリアルを指定して生成..."))
+        {
+            filesystem::path path;
+            if (ProceduralIO::OpenFileDialog(
+                    L"マテリアル / グラフ (*.material;*.graph.json)\0*.material;*.graph.json\0すべてのファイル\0*.*\0",
+                    path))
+            {
+                materialSource = path;
+                const auto channel = static_cast<MaterialGraphBake::CloudVolumeChannel>(materialChannelIndex);
+                const auto sampling = static_cast<MaterialGraphBake::CloudVolumeSampling>(materialSamplingIndex);
+                StartMaterialGraphCloudJob(materialSource, size, materialScale, octaves, variation, g_Settings.Seed,
+                                           channel, sampling);
+            }
+        }
+        if (!materialSource.empty())
+        {
+            ImGui::SameLine();
+            if (ImGui::Button("同じマテリアルで再生成"))
+            {
+                const auto channel = static_cast<MaterialGraphBake::CloudVolumeChannel>(materialChannelIndex);
+                const auto sampling = static_cast<MaterialGraphBake::CloudVolumeSampling>(materialSamplingIndex);
+                StartMaterialGraphCloudJob(materialSource, size, materialScale, octaves, variation, g_Settings.Seed,
+                                           channel, sampling);
+            }
+        }
         ImGui::SeparatorText("テクスチャから生成");
         ImGui::TextWrapped("2D 画像はオクターブ重ねで 3D の周期ノイズに変換します。3D DDS はそのまま使用します。");
         ImGui::SliderInt("オクターブ", &octaves, 1, 6);
@@ -1926,19 +2270,21 @@ namespace
                 const float v = variation;
                 const uint32_t seed = g_Settings.Seed;
                 StartNoiseJob(
-                    [path, o, v, size, seed] {
+                    [path, o, v, size, seed]() -> CustomNoiseJobResult {
+                        CustomNoiseJobResult jobResult;
                         string error;
-                        ProcStudio::Volume volume;
-                        if (ProceduralIO::LoadVolume(path, volume, error))
+                        if (ProceduralIO::LoadVolume(path, jobResult.Volume, error))
                         {
-                            return volume;
+                            return jobResult;
                         }
                         ProcStudio::Image image;
                         if (!ProceduralIO::LoadImageFile(path, image, error))
                         {
-                            return ProcStudio::Volume{};
+                            jobResult.Error = error;
+                            return jobResult;
                         }
-                        return ProcStudio::VolumeFromImage(image, size, o, v, seed);
+                        jobResult.Volume = ProcStudio::VolumeFromImage(image, size, o, v, seed);
+                        return jobResult;
                     },
                     ProceduralIO::ToUtf8(path.filename()));
             }
@@ -1953,17 +2299,21 @@ namespace
                 const float v = variation;
                 const uint32_t seed = g_Settings.Seed;
                 StartNoiseJob(
-                    [path, o, v, size, seed] {
+                    [path, o, v, size, seed]() -> CustomNoiseJobResult {
+                        CustomNoiseJobResult jobResult;
                         string error;
-                        ProcStudio::Volume volume;
-                        if (ProceduralIO::LoadVolume(path, volume, error))
+                        if (ProceduralIO::LoadVolume(path, jobResult.Volume, error))
                         {
-                            return volume;
+                            return jobResult;
                         }
                         ProcStudio::Image image;
-                        return ProceduralIO::LoadImageFile(path, image, error)
-                                   ? ProcStudio::VolumeFromImage(image, size, o, v, seed)
-                                   : ProcStudio::Volume{};
+                        if (!ProceduralIO::LoadImageFile(path, image, error))
+                        {
+                            jobResult.Error = error;
+                            return jobResult;
+                        }
+                        jobResult.Volume = ProcStudio::VolumeFromImage(image, size, o, v, seed);
+                        return jobResult;
                     },
                     ProceduralIO::ToUtf8(path.filename()));
             }
@@ -1984,8 +2334,10 @@ namespace
         {
             const auto params = fractal;
             StartNoiseJob(
-                [params, size] {
-                    return ProcStudio::GenerateVolume(params, size);
+                [params, size]() -> CustomNoiseJobResult {
+                    CustomNoiseJobResult jobResult;
+                    jobResult.Volume = ProcStudio::GenerateVolume(params, size);
+                    return jobResult;
                 },
                 "フラクタル雲ノイズ");
         }
@@ -1997,7 +2349,7 @@ namespace
             g_NoiseStatus.clear();
         }
         ImGui::EndDisabled();
-        ImGui::TextDisabled("プロシージャルスタジオの「フラクタル雲」からも適用できます。");
+        ImGui::TextDisabled("プロシージャルスタジオの「フラクタル雲」や、マテリアルグラフエディターからも適用できます。");
     }
 } // 名前空間
 

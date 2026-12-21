@@ -258,6 +258,16 @@ class AdvancedEffects final
             Shutdown();
             return false;
         }
+        {
+            const D3D12_RANGE noRead{0, 0};
+            if (FAILED(s_Constants->Map(0, &noRead, reinterpret_cast<void**>(&s_MappedConstants))) ||
+                !s_MappedConstants ||
+                FAILED(s_Lights->Map(0, &noRead, reinterpret_cast<void**>(&s_MappedLights))) || !s_MappedLights)
+            {
+                Shutdown();
+                return false;
+            }
+        }
         s_Available = true;
         s_BloomAvailable = InitializeBloom(device);
         WriteGraphicsLog("AdvancedEffects: initialized (froxel fog, auto exposure, motion blur, DOF, bloom=%d)\n",
@@ -288,6 +298,21 @@ class AdvancedEffects final
         s_ExposureAdapt.Reset();
         s_Resolve.Reset();
         s_DepthOfField.Reset();
+        if (s_Constants && s_MappedConstants)
+        {
+            s_Constants->Unmap(0, nullptr);
+            s_MappedConstants = nullptr;
+        }
+        if (s_Lights && s_MappedLights)
+        {
+            s_Lights->Unmap(0, nullptr);
+            s_MappedLights = nullptr;
+        }
+        if (s_WeatherBloomConstants && s_MappedWeatherBloomConstants)
+        {
+            s_WeatherBloomConstants->Unmap(0, nullptr);
+            s_MappedWeatherBloomConstants = nullptr;
+        }
         s_Constants.Reset();
         s_Lights.Reset();
         s_Histogram.Reset();
@@ -502,38 +527,73 @@ class AdvancedEffects final
             ID3D12Resource* froxel = s_Froxels[current].Get();
             commands->SetComputeRootConstantBufferView(
                 16, lightCB ? lightCB : s_Constants->GetGPUVirtualAddress() + slot * kConstantStride);
-            if (shadowMap)
             {
-                Barrier(commands, shadowMap, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+                D3D12_RESOURCE_BARRIER fogBegin[2]{};
+                UINT fogBeginCount = 0;
+                if (shadowMap)
+                {
+                    fogBegin[fogBeginCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                        shadowMap, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+                }
+                fogBegin[fogBeginCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    froxel, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                commands->ResourceBarrier(fogBeginCount, fogBegin);
             }
-            Barrier(commands, froxel, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->SetPipelineState(s_FogInject.Get());
             commands->Dispatch((s_FroxelExtent.x + 7) / 8, (s_FroxelExtent.y + 7) / 8, s_FroxelExtent.z);
-            Barrier(commands, froxel, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
-            if (shadowMap)
             {
-                Barrier(commands, shadowMap, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                D3D12_RESOURCE_BARRIER fogMid[3]{};
+                UINT fogMidCount = 0;
+                fogMid[fogMidCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    froxel, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+                if (shadowMap)
+                {
+                    fogMid[fogMidCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                        shadowMap, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                }
+                fogMid[fogMidCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    s_Integrated.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                commands->ResourceBarrier(fogMidCount, fogMid);
             }
-            Barrier(commands, s_Integrated.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->SetPipelineState(s_FogIntegrate.Get());
             commands->Dispatch((s_FroxelExtent.x + 7) / 8, (s_FroxelExtent.y + 7) / 8, 1);
-            Barrier(commands, s_Integrated.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
             s_FogHistoryValid = true;
         }
-        Barrier(commands, s_PostA.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (cloud && cloudDepth)
         {
-            Barrier(commands, cloud, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
-            Barrier(commands, cloudDepth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+            D3D12_RESOURCE_BARRIER compositeBegin[4]{};
+            UINT compositeBeginCount = 0;
+            if (fog)
+            {
+                compositeBegin[compositeBeginCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    s_Integrated.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+            }
+            compositeBegin[compositeBeginCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                s_PostA.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (cloud && cloudDepth)
+            {
+                compositeBegin[compositeBeginCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    cloud, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+                compositeBegin[compositeBeginCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    cloudDepth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+            }
+            commands->ResourceBarrier(compositeBeginCount, compositeBegin);
         }
         commands->SetPipelineState(s_Composite.Get());
         commands->Dispatch(groupsX, groupsY, 1);
-        if (cloud && cloudDepth)
         {
-            Barrier(commands, cloud, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            Barrier(commands, cloudDepth, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            D3D12_RESOURCE_BARRIER compositeEnd[3]{};
+            UINT compositeEndCount = 0;
+            if (cloud && cloudDepth)
+            {
+                compositeEnd[compositeEndCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    cloud, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                compositeEnd[compositeEndCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    cloudDepth, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
+            compositeEnd[compositeEndCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                s_PostA.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+            commands->ResourceBarrier(compositeEndCount, compositeEnd);
         }
-        Barrier(commands, s_PostA.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
         if (exposure)
         {
             if (s_AliasActive)
@@ -566,15 +626,30 @@ class AdvancedEffects final
             Barrier(commands, s_HalfLens[0].Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->SetPipelineState(s_ResolveHalf.Get());
             commands->Dispatch((s_HalfWidth + 7) / 8, (s_HalfHeight + 7) / 8, 1);
-            Barrier(commands, s_HalfLens[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
             if (dof)
             {
-                Barrier(commands, s_HalfLens[1].Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                const D3D12_RESOURCE_BARRIER dofBegin[2] = {
+                    CD3DX12_RESOURCE_BARRIER::Transition(s_HalfLens[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                         kRead),
+                    CD3DX12_RESOURCE_BARRIER::Transition(s_HalfLens[1].Get(), kRead,
+                                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+                commands->ResourceBarrier(_countof(dofBegin), dofBegin);
                 commands->SetPipelineState(s_DofHalf.Get());
                 commands->Dispatch((s_HalfWidth + 7) / 8, (s_HalfHeight + 7) / 8, 1);
-                Barrier(commands, s_HalfLens[1].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+                const D3D12_RESOURCE_BARRIER upsampleBegin[2] = {
+                    CD3DX12_RESOURCE_BARRIER::Transition(s_HalfLens[1].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                         kRead),
+                    CD3DX12_RESOURCE_BARRIER::Transition(s_PostB.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+                commands->ResourceBarrier(_countof(upsampleBegin), upsampleBegin);
             }
-            Barrier(commands, s_PostB.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            else
+            {
+                const D3D12_RESOURCE_BARRIER upsampleBegin[2] = {
+                    CD3DX12_RESOURCE_BARRIER::Transition(s_HalfLens[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                         kRead),
+                    CD3DX12_RESOURCE_BARRIER::Transition(s_PostB.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+                commands->ResourceBarrier(_countof(upsampleBegin), upsampleBegin);
+            }
             commands->SetPipelineState(s_UpsampleLens.Get());
             commands->Dispatch(groupsX, groupsY, 1);
             Barrier(commands, s_PostB.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
@@ -720,6 +795,8 @@ class AdvancedEffects final
     static inline ComPtr<ID3D12PipelineState> s_FogInject, s_FogIntegrate, s_Composite, s_HistogramClear,
         s_HistogramBuild, s_ExposureAdapt, s_Resolve, s_DepthOfField;
     static inline ComPtr<ID3D12Resource> s_Constants, s_Lights, s_Histogram, s_Exposure;
+    static inline BYTE* s_MappedConstants = nullptr;
+    static inline BYTE* s_MappedLights = nullptr;
     static inline ComPtr<ID3D12Resource> s_Froxels[2], s_Integrated, s_PostA, s_PostB;
     static inline UINT s_Increment = 0, s_Width = 0, s_Height = 0, s_Frame = 0;
     static inline DXGI_FORMAT s_Format = DXGI_FORMAT_UNKNOWN;
@@ -746,6 +823,7 @@ class AdvancedEffects final
     static inline ComPtr<ID3D12DescriptorHeap> s_BloomHeap;
     static inline ComPtr<ID3D12Resource> s_BloomDown, s_BloomUp;
     static inline ComPtr<ID3D12Resource> s_WeatherBloomConstants;
+    static inline BYTE* s_MappedWeatherBloomConstants = nullptr;
 
     // b3: per-fence-slot upload; root signature remains under the 64 DWORD limit.
     struct alignas(16) WeatherBloomConstants
@@ -1033,6 +1111,14 @@ class AdvancedEffects final
             // Keep the legacy bloom/near precipitation path usable if this optional allocation fails.
             WriteGraphicsLog("Weather world effects constant allocation failed");
         }
+        else
+        {
+            const D3D12_RANGE noRead{0, 0};
+            if (FAILED(s_WeatherBloomConstants->Map(0, &noRead, reinterpret_cast<void**>(&s_MappedWeatherBloomConstants))))
+            {
+                s_MappedWeatherBloomConstants = nullptr;
+            }
+        }
         return SUCCEEDED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&s_BloomHeap)));
     }
 
@@ -1166,13 +1252,12 @@ class AdvancedEffects final
                                float((double(cameraPosition.y) - observer.y) * unit),
                                float((double(cameraPosition.z) - observer.z) * unit), 0};
         data.Lightning = RenderQuality::GetWeatherLightning();
-        void* mapped = nullptr;
-        const D3D12_RANGE noRead{0, 0};
-        if (FAILED(s_WeatherBloomConstants->Map(0, &noRead, &mapped)) || !mapped) return 0;
+        if (!s_MappedWeatherBloomConstants)
+        {
+            return 0;
+        }
         const SIZE_T offset = slot * kWeatherBloomStride;
-        memcpy(static_cast<BYTE*>(mapped) + offset, &data, sizeof(data));
-        const D3D12_RANGE written{offset, offset + sizeof(data)};
-        s_WeatherBloomConstants->Unmap(0, &written);
+        memcpy(s_MappedWeatherBloomConstants + offset, &data, sizeof(data));
         return flags;
     }
 
@@ -1259,16 +1344,16 @@ class AdvancedEffects final
         }
         // 未書き込みの最粗ミップ以外は読み取り状態になっているため、
         // リソース全体を再び読み取り可能な状態にそろえる。
-        for (UINT level = 0; level < s_BloomLevels; ++level)
+        D3D12_RESOURCE_BARRIER endBarriers[2]{};
+        UINT endBarrierCount = 0;
+        endBarriers[endBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            s_BloomUp.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead, 0);
+        if (s_BloomLevels > 1)
         {
-            if (level == 0 || level == s_BloomLevels - 1)
-            {
-                // ミップ0はまだ UAV。最粗ミップは未書き込みだが UAV 状態にある。
-                const auto toRead = CD3DX12_RESOURCE_BARRIER::Transition(
-                    s_BloomUp.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead, level);
-                commands->ResourceBarrier(1, &toRead);
-            }
+            endBarriers[endBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                s_BloomUp.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead, s_BloomLevels - 1);
         }
+        commands->ResourceBarrier(endBarrierCount, endBarriers);
     }
 
     // ミップチェーンのブルーム、レンズフレア、雨雪を合成し、結果のテクスチャを返す。
@@ -1357,17 +1442,31 @@ class AdvancedEffects final
                                 {depth, 0u},
                                 {cloud, 0u}},
                                output, 0));
-        if (cloud)
         {
-            // 雲のテクスチャはピクセルシェーダー用の状態にある。コンピュートで読む間だけ広げる
-            Barrier(commands, cloud, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+            D3D12_RESOURCE_BARRIER combineBegin[2]{};
+            UINT combineBeginCount = 0;
+            if (cloud)
+            {
+                // 雲のテクスチャはピクセルシェーダー用の状態にある。コンピュートで読む間だけ広げる
+                combineBegin[combineBeginCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    cloud, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+            }
+            combineBegin[combineBeginCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                output, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            commands->ResourceBarrier(combineBeginCount, combineBegin);
         }
-        Barrier(commands, output, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         commands->Dispatch((s_Width + 7) / 8, (s_Height + 7) / 8, 1);
-        Barrier(commands, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
-        if (cloud)
         {
-            Barrier(commands, cloud, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            D3D12_RESOURCE_BARRIER combineEnd[2]{};
+            UINT combineEndCount = 0;
+            combineEnd[combineEndCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+            if (cloud)
+            {
+                combineEnd[combineEndCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    cloud, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
+            commands->ResourceBarrier(combineEndCount, combineEnd);
         }
         return output;
     }
@@ -1775,12 +1874,9 @@ class AdvancedEffects final
             }
             tryPack(sun, lights[slotToReplace]);
         }
-        void* mapped = nullptr;
-        const D3D12_RANGE noRead{0, 0};
-        if (SUCCEEDED(s_Lights->Map(0, &noRead, &mapped)))
+        if (s_MappedLights)
         {
-            memcpy(static_cast<BYTE*>(mapped) + slot * kLightStride, lights, sizeof(lights));
-            s_Lights->Unmap(0, nullptr);
+            memcpy(s_MappedLights + slot * kLightStride, lights, sizeof(lights));
         }
         else
         {
@@ -1967,14 +2063,11 @@ class AdvancedEffects final
         constants.Features = {fogFlags, exposure ? 1u : 0u, motionBlur ? 1u : 0u, dof ? 1u : 0u};
         // w = 1 の場合、ExposureAdapt は保存状態を無視する（未初期化バッファ、再有効化）。
         constants.FogAmbientColor.w = exposure && s_ExposureReset ? 1.0f : 0.0f;
-        void* mapped = nullptr;
-        const D3D12_RANGE noRead{0, 0};
-        if (SUCCEEDED(s_Constants->Map(0, &noRead, &mapped)))
+        if (s_MappedConstants)
         {
-            memcpy(static_cast<BYTE*>(mapped) + slot * kConstantStride, &constants, sizeof(constants));
-            memset(static_cast<BYTE*>(mapped) + slot * kConstantStride + kDisabledCloudOffset, 0,
+            memcpy(s_MappedConstants + slot * kConstantStride, &constants, sizeof(constants));
+            memset(s_MappedConstants + slot * kConstantStride + kDisabledCloudOffset, 0,
                    CloudRenderer::kParameterStride);
-            s_Constants->Unmap(0, nullptr);
         }
     }
 };

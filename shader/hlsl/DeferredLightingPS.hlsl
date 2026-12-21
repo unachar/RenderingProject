@@ -179,13 +179,16 @@ float4 SampleAtmosphereMediaBilateral(float2 uv, int2 fullPixel, float centerDep
 
     float4 weightedSum = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float totalWeight = 0.0f;
+    // 3x3 層化ジッターを均等に近く統合し、カメラ移動時のピクセル間位相切り替わりによる
+    // ライトシャフトのちらつきを抑える。LightShaftBlur が高いほどさらに滑らかに再構成する。
+    float spatialFalloff = lerp(0.28f, 0.08f, saturate(AtmosphereCamera.w));
     [unroll] for (int dy = -1; dy <= 1; ++dy)
     {
         [unroll] for (int dx = -1; dx <= 1; ++dx)
         {
             int2 tapCoord = clamp(centerCoord + int2(dx, dy), int2(0, 0), maxAtmoCoord);
             float2 offsetFromPixel = float2(tapCoord) - sampleCenter;
-            float spatialWeight = exp(-dot(offsetFromPixel, offsetFromPixel) * 0.72f);
+            float spatialWeight = exp(-dot(offsetFromPixel, offsetFromPixel) * spatialFalloff);
 
             int2 tapFullPixel = tapCoord;
             if (!sameResolution)

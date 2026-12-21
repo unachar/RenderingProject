@@ -18,6 +18,29 @@ class GraphicsDevice : protected RendererState
         return m_Height;
     }
 
+    static UINT GetOutputWidth()
+    {
+        if (m_OutputWidth > 0)
+        {
+            return m_OutputWidth;
+        }
+        return m_Width;
+    }
+
+    static UINT GetOutputHeight()
+    {
+        if (m_OutputHeight > 0)
+        {
+            return m_OutputHeight;
+        }
+        return m_Height;
+    }
+
+    static ID3D12Resource* GetDepthStencilResource()
+    {
+        return m_DepthStencilBuffer.Get();
+    }
+
     static UINT GetSceneWidth()
     {
         return m_SceneWidth;

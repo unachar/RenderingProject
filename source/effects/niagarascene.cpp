@@ -620,6 +620,24 @@ void NiagaraScene::Update()
         });
 }
 
+bool NiagaraScene::HasDrawableParticles()
+{
+    bool hasParticles = false;
+    ComponentManager::ForEach<NiagaraComponent, TransformComponent>(
+        [&hasParticles](EntityID entity, NiagaraComponent& component, TransformComponent&) {
+            if (hasParticles)
+            {
+                return;
+            }
+            if (!EditorVisibility::IsHidden(entity) && component.Enabled && component.Instance &&
+                component.Instance->Loaded && !component.Instance->Runtime.Particles().empty())
+            {
+                hasParticles = true;
+            }
+        });
+    return hasParticles;
+}
+
 void NiagaraScene::Draw()
 {
     ComponentManager::ForEach<NiagaraComponent, TransformComponent>(

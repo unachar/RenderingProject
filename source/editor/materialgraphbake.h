@@ -126,6 +126,68 @@ namespace MaterialGraphBake
     // Material Output > Displacement に直接繋いだ式（Noise など）が Time に依存するか
     // （Displacement Mapping ノード＝高さマップ直結は、シェーダーの Scroll で動くので対象外）
     bool DisplacementTimeDependent(const MaterialGraph& graph);
+
+    // ---- フラクタル雲（プロシージャルクラウド用ベースノイズボリューム）生成
+    enum class CloudVolumeChannel : int
+    {
+        Auto = 0,
+        BaseColor,
+        Opacity,
+        OpacityMask,
+        Density,
+        SignedDistance,
+        Height,
+        Emissive,
+        Count
+    };
+
+    enum class CloudVolumeSampling : int
+    {
+        Auto = 0,
+        Direct3D,
+        Lift2DTo3D,
+        Count
+    };
+
+    struct CloudVolumeRequest
+    {
+        MaterialGraph Graph;
+        int Extent = 64;
+        float Time = 0.0f;
+        float Scale = 1.0f;
+        int Octaves = 3;
+        float VerticalVariation = 1.0f;
+        uint32_t Seed = 0;
+        CloudVolumeChannel Channel = CloudVolumeChannel::Auto;
+        CloudVolumeSampling Sampling = CloudVolumeSampling::Auto;
+        std::unordered_map<AssetHandle, std::filesystem::path> TexturePaths;
+        int Threads = 0;
+    };
+
+    struct CloudVolumeResult
+    {
+        bool Success = false;
+        std::string Error;
+        std::vector<float> Density;
+        int Extent = 0;
+        bool EvaluatedIn3D = false;
+        CloudVolumeChannel ResolvedChannel = CloudVolumeChannel::BaseColor;
+        double Seconds = 0.0;
+    };
+
+    const char* CloudVolumeChannelName(CloudVolumeChannel channel);
+    const char* CloudVolumeSamplingName(CloudVolumeSampling sampling);
+
+    // メインスレッドで呼ぶ：グラフが参照するテクスチャのパスを収集する
+    std::unordered_map<AssetHandle, std::filesystem::path> CollectTexturePaths(const MaterialGraph& graph);
+
+    // メインスレッドで呼ぶ：.material または .material.graph.json からグラフと参照テクスチャを準備する
+    bool LoadGraphForCloudVolume(const std::filesystem::path& path, MaterialGraph& graph,
+                                 std::unordered_map<AssetHandle, std::filesystem::path>& texturePaths,
+                                 std::string& displayName, std::string& error);
+
+    // ワーカースレッドで呼ぶ：マテリアルグラフを評価して 3D 雲ベースノイズボリュームを生成する
+    CloudVolumeResult GenerateCloudVolume(const CloudVolumeRequest& request);
 } // namespace MaterialGraphBake
 
 // ============================================================================

@@ -142,6 +142,89 @@ class TemporalUpscaler final
         return s_PreviousJitter;
     }
 
+    static constexpr UINT kMinTargetDimension = 64;
+    static constexpr UINT kMaxTargetWidth = RendererState::g_kMAX_LIGHT_GRID_WIDTH;
+    static constexpr UINT kMaxTargetHeight = RendererState::g_kMAX_LIGHT_GRID_HEIGHT;
+
+    static bool HasCustomTargetResolution()
+    {
+        return s_TargetWidth > 0 && s_TargetHeight > 0;
+    }
+
+    static UINT GetTargetWidth()
+    {
+        return s_TargetWidth;
+    }
+
+    static UINT GetTargetHeight()
+    {
+        return s_TargetHeight;
+    }
+
+    static void SetTargetWidth(UINT width)
+    {
+        UINT clampedWidth = 0;
+        if (width > 0)
+        {
+            clampedWidth = std::clamp(width, kMinTargetDimension, kMaxTargetWidth);
+        }
+        if (s_TargetWidth != clampedWidth)
+        {
+            s_TargetWidth = clampedWidth;
+            Invalidate();
+        }
+    }
+
+    static void SetTargetHeight(UINT height)
+    {
+        UINT clampedHeight = 0;
+        if (height > 0)
+        {
+            clampedHeight = std::clamp(height, kMinTargetDimension, kMaxTargetHeight);
+        }
+        if (s_TargetHeight != clampedHeight)
+        {
+            s_TargetHeight = clampedHeight;
+            Invalidate();
+        }
+    }
+
+    // 0 x 0 を指定するとウィンドウ（バックバッファ）解像度に自動追従する。
+    static void SetTargetResolution(UINT width, UINT height)
+    {
+        UINT clampedWidth = 0;
+        UINT clampedHeight = 0;
+        if (width > 0 && height > 0)
+        {
+            clampedWidth = std::clamp(width, kMinTargetDimension, kMaxTargetWidth);
+            clampedHeight = std::clamp(height, kMinTargetDimension, kMaxTargetHeight);
+        }
+        if (s_TargetWidth != clampedWidth || s_TargetHeight != clampedHeight)
+        {
+            s_TargetWidth = clampedWidth;
+            s_TargetHeight = clampedHeight;
+            Invalidate();
+        }
+    }
+
+    static UINT ResolveOutputWidth(UINT displayWidth)
+    {
+        if (IsRequested() && HasCustomTargetResolution())
+        {
+            return s_TargetWidth;
+        }
+        return displayWidth;
+    }
+
+    static UINT ResolveOutputHeight(UINT displayHeight)
+    {
+        if (IsRequested() && HasCustomTargetResolution())
+        {
+            return s_TargetHeight;
+        }
+        return displayHeight;
+    }
+
     // RCAS に渡す値（stops。0 = 最強、2 = ごく弱い）。Sharpness が 0 なら負（掛けない）。
     static float GetSharpnessStops()
     {
@@ -206,8 +289,8 @@ class TemporalUpscaler final
             }
             return r;
         };
-        const float scaleX = float(GraphicsDevice::GetWidth()) / (std::max)(1u, GraphicsDevice::GetSceneWidth());
-        const float scaleY = float(GraphicsDevice::GetHeight()) / (std::max)(1u, GraphicsDevice::GetSceneHeight());
+        const float scaleX = float(GraphicsDevice::GetOutputWidth()) / (std::max)(1u, GraphicsDevice::GetSceneWidth());
+        const float scaleY = float(GraphicsDevice::GetOutputHeight()) / (std::max)(1u, GraphicsDevice::GetSceneHeight());
         const float scale = (std::max)(scaleX, scaleY);
         // The number of subpixel positions to cover grows with the upscale area.
         const UINT phaseCount = s_JitterPhaseCountOverride
@@ -318,14 +401,14 @@ class TemporalUpscaler final
         // Each back-buffer slot has both ping-pong layouts. History views only change when targets are recreated.
         if (!s_HistoryViewsReady[slot][write])
         {
-            srv(3, s_Color[history].Get(), out.Format);
+            srv(3, s_Color[history].Get(), s_HistoryFormat);
             srv(4, s_Depth[history].Get(), DXGI_FORMAT_R32_FLOAT);
             srv(6, s_Detail[history].Get(), DXGI_FORMAT_R16G16_FLOAT);
-            uav(0, s_Color[write].Get(), out.Format);
+            uav(0, s_Color[write].Get(), s_HistoryFormat);
             uav(1, s_Depth[write].Get(), DXGI_FORMAT_R32_FLOAT);
             uav(2, s_Detail[write].Get(), DXGI_FORMAT_R16G16_FLOAT);
             // RCAS は今回書く履歴を後続の dispatch で読む。TSR 自身の入力 t3 は反対側の履歴。
-            srv(kRcasInput, s_Color[write].Get(), out.Format);
+            srv(kRcasInput, s_Color[write].Get(), s_HistoryFormat);
             s_HistoryViewsReady[slot][write] = true;
         }
         uav(3, historyOnly ? nullptr : output, out.Format);
@@ -591,10 +674,32 @@ class TemporalUpscaler final
         return true;
     }
 
+    static DXGI_FORMAT ResolveHistoryColorFormat(ID3D12Device* device, DXGI_FORMAT outputFormat)
+    {
+        // Custom TSR の入力は Final PostProcess によるトーンマップ・sRGB 変換済みの [0, 1] LDR であり、
+        // 履歴アルファにも 8 ビット状態を格納している。R8G8B8A8_UNORM が型付き UAV 読み書きに対応していれば
+        // 履歴バッファを 4 バイト/画素に抑え、TSR・RCAS・Display Material Detail の帯域を半減する。
+        if (outputFormat == DXGI_FORMAT_R16G16B16A16_FLOAT && device)
+        {
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT formatSupport{};
+            formatSupport.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            constexpr UINT kRequiredUavFlags =
+                D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+            if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &formatSupport,
+                                                      sizeof(formatSupport))) &&
+                (formatSupport.Support2 & kRequiredUavFlags) == kRequiredUavFlags)
+            {
+                return DXGI_FORMAT_R8G8B8A8_UNORM;
+            }
+        }
+        return outputFormat;
+    }
+
     static bool EnsureTargets(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format)
     {
-        if (width == s_Width && height == s_Height && format == s_Format && s_Color[0] && s_Color[1] && s_Detail[0] &&
-            s_Detail[1])
+        const DXGI_FORMAT historyFormat = ResolveHistoryColorFormat(device, format);
+        if (width == s_Width && height == s_Height && format == s_Format && historyFormat == s_HistoryFormat &&
+            s_Color[0] && s_Color[1] && s_Detail[0] && s_Detail[1])
         {
             return true;
         }
@@ -605,8 +710,8 @@ class TemporalUpscaler final
 
         const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
         std::array<ComPtr<ID3D12Resource>, 2> colors, depths, details;
-        const auto createHistory = [&](DXGI_FORMAT historyFormat, ComPtr<ID3D12Resource>& resource) {
-            const auto description = CD3DX12_RESOURCE_DESC::Tex2D(historyFormat, width, height, 1, 1, 1, 0,
+        const auto createHistory = [&](DXGI_FORMAT historyTargetFormat, ComPtr<ID3D12Resource>& resource) {
+            const auto description = CD3DX12_RESOURCE_DESC::Tex2D(historyTargetFormat, width, height, 1, 1, 1, 0,
                                                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
                                                              D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), nullptr,
@@ -614,7 +719,7 @@ class TemporalUpscaler final
         };
         for (UINT i = 0; i < 2; ++i)
         {
-            if (!createHistory(format, colors[i]) || !createHistory(DXGI_FORMAT_R32_FLOAT, depths[i]) ||
+            if (!createHistory(historyFormat, colors[i]) || !createHistory(DXGI_FORMAT_R32_FLOAT, depths[i]) ||
                 !createHistory(DXGI_FORMAT_R16G16_FLOAT, details[i]))
             {
                 return false;
@@ -627,6 +732,7 @@ class TemporalUpscaler final
         s_Width = width;
         s_Height = height;
         s_Format = format;
+        s_HistoryFormat = historyFormat;
         s_Write = 0;
         s_Valid = false;
         return true;
@@ -647,7 +753,10 @@ class TemporalUpscaler final
     static inline std::array<std::array<bool, 2>, RendererState::g_kFRAME_COUNT> s_HistoryViewsReady{};
     static inline std::array<ComPtr<ID3D12Resource>, 2> s_Color, s_Depth, s_Detail;
     static inline UINT s_Width = 0, s_Height = 0, s_Write = 0;
+    static inline UINT s_TargetWidth = 0;
+    static inline UINT s_TargetHeight = 0;
     static inline DXGI_FORMAT s_Format = DXGI_FORMAT_UNKNOWN;
+    static inline DXGI_FORMAT s_HistoryFormat = DXGI_FORMAT_UNKNOWN;
     static inline bool s_Valid = false;
     static inline XMFLOAT2 s_PreviousJitter{};
     static inline XMFLOAT4X4 s_PreviousView{};

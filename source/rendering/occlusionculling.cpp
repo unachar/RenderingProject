@@ -256,12 +256,14 @@ void OcclusionCulling::BuildCurrent(ID3D12GraphicsCommandList* commands, ID3D12R
     {
         return;
     }
-    // 従来の呼び出し側は深度を COPY_SOURCE にする。グラフはその状態に戻す。
-    const auto desc = depth->GetDesc();
-    const auto srv = Gpu(desc.Width == GraphicsDevice::GetWidth() && desc.Height == GraphicsDevice::GetHeight()
-                             ? RendererState::g_kDEPTH_SRV_INDEX
-                             : RendererState::g_kLOW_RES_DEPTH_SRV_INDEX);
-    BuildPyramid(commands, depth, srv, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    // 呼び出し側は深度を DEPTH_WRITE のまま渡す。BuildPyramid が NON_PIXEL_SHADER_RESOURCE との往復を一括遷移する。
+    UINT srvIndex = RendererState::g_kLOW_RES_DEPTH_SRV_INDEX;
+    if (depth == GraphicsDevice::GetDepthStencilResource())
+    {
+        srvIndex = RendererState::g_kDEPTH_SRV_INDEX;
+    }
+    const auto srv = Gpu(srvIndex);
+    BuildPyramid(commands, depth, srv, D3D12_RESOURCE_STATE_DEPTH_WRITE);
 }
 
 void OcclusionCulling::BuildTemporal(ID3D12GraphicsCommandList* commands, ID3D12Resource* depth,

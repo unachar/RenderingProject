@@ -18,6 +18,9 @@
 #include "gpudriven/gpudrivenvalidation.h"
 #include "impostorrenderer.h"
 #include "meshnodes/meshnoderenderer.h"
+#include "world.h"
+#include "componentmanager.h"
+#include "editorvisibility.h"
 
 void FramePipeline::Execute()
 {
@@ -270,9 +273,34 @@ void FramePipeline::Execute()
                         return;
                     }
                     NiagaraScene::Update();
+                    bool hasOverlaySprites = false;
+                    for (EntityID entity : World::GetView<SpriteComponent>())
+                    {
+                        if (EditorVisibility::IsHidden(entity))
+                        {
+                            continue;
+                        }
+                        const auto& sprite = ComponentManager::GetComponentUnchecked<SpriteComponent>(entity);
+                        if (!sprite.Is3D && sprite.VertexBufferView.BufferLocation != 0)
+                        {
+                            hasOverlaySprites = true;
+                            break;
+                        }
+                    }
+                    const bool hasNiagara = NiagaraScene::HasDrawableParticles();
+                    if (!hasOverlaySprites && !hasNiagara)
+                    {
+                        return;
+                    }
                     ScenePasses::BeginEditorSceneOverlayPass();
-                    SystemManager::DrawSystem(RenderPass::OverlayScene, false);
-                    NiagaraScene::Draw();
+                    if (hasOverlaySprites)
+                    {
+                        SystemManager::DrawSystem(RenderPass::OverlayScene, false);
+                    }
+                    if (hasNiagara)
+                    {
+                        NiagaraScene::Draw();
+                    }
                     ScenePasses::EndEditorSceneOverlayPass();
                 });
 

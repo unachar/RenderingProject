@@ -237,10 +237,10 @@ namespace
         const auto guide = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, width, height, 1, 1, 1, 0,
                                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &radiance,
-                                                     D3D12FixBufferState(&heap, &radiance, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
+                                                     D3D12FixBufferState(&heap, &radiance, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), nullptr,
                                                      IID_PPV_ARGS(&a))) ||
             FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &guide,
-                                                     D3D12FixBufferState(&heap, &guide, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
+                                                     D3D12FixBufferState(&heap, &guide, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), nullptr,
                                                      IID_PPV_ARGS(&b))))
         {
             return false;
@@ -2070,12 +2070,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         TextureSrv(nullptr, Cpu(frame.Heap.Get(), kReSTIRDescriptors + 2));
     }
     TextureSrv(velocity, Cpu(frame.Heap.Get(), 22));
-    if (adaptive)
-    {
-        TransitionPair(commands, g_AdaptiveRadiance.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g_AdaptiveGuide.Get(),
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
+    // g_AdaptiveRadiance / g_AdaptiveGuide はコンピュート専用のため常時 NON_PIXEL_SHADER_RESOURCE を維持する。
     // 連続するコンピュートパス間で同一のルートシグネチャ・記述子テーブルを再設定しないよう追跡する。
     bool commonBound = false;
     bool giTablesBound = false;
@@ -2210,9 +2205,10 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         {
             commands->Dispatch((traceWidth + 7) / 8, (frame.Height + 7) / 8, 1);
         }
-        TransitionPair(commands, frame.Noisy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, frame.Result.Get(),
-                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        const D3D12_RESOURCE_STATES noisyPostTraceState =
+            useNrdRadiance ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        TransitionPair(commands, frame.Noisy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, noisyPostTraceState,
+                       frame.Result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                        adaptive ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         traceProfile.Finish();
         if (adaptive)
@@ -2223,7 +2219,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             commands->CopyResource(g_AdaptiveRadiance.Get(), frame.Result.Get());
             TransitionPair(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, g_AdaptiveRadiance.Get(),
-                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         // A full trace is displayable even without denoising. A checkerboard
         // trace leaves the other columns untouched in the shared result.
@@ -2267,13 +2263,17 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
                     }
                 }
             }
+            constexpr auto kComputeRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             NrdFrame temporalFrame = nrdFrame;
             temporalFrame.ResetHistory = temporalFrame.ResetHistory || !g_HistoryValid;
-            NrdInputs inputs{{guides[0].Get()}, {guides[1].Get()}, {guides[2].Get()}, {frame.Noisy.Get()}};
+            NrdInputs inputs{{guides[0].Get(), kComputeRead},
+                             {guides[1].Get(), kComputeRead},
+                             {guides[2].Get(), kComputeRead},
+                             {frame.Noisy.Get(), kComputeRead}};
             bool filtered = false;
             {
                 RenderProfiler::ScopedEvent denoiseProfile("DXR Reflections Denoise", commands);
-                filtered = matchesLayout() && g_Denoiser->Execute(commands, inputs, temporalFrame) &&
+                filtered = matchesLayout() && g_Denoiser->Execute(commands, inputs, temporalFrame, kComputeRead) &&
                            g_Denoiser->GetDispatchCount() != 0;
                 commonBound = false;
             }
@@ -2281,14 +2281,12 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             {
                 RenderProfiler::ScopedEvent composeProfile("DXR Reflections Compose", commands);
                 TextureSrv(g_Denoiser->GetOutput(), Cpu(frame.Heap.Get(), 3));
-                TransitionPair(commands, g_Denoiser->GetOutput(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.Result.Get(),
-                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                Transition(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 bind(g_Compose.Get());
                 commands->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
                 TransitionPair(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, g_Denoiser->GetOutput(),
-                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, frame.Noisy.Get(), kComputeRead,
                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 g_Dispatches = g_Denoiser->GetDispatchCount();
                 g_ReflectionSampling.ResultReady = true;
@@ -2296,6 +2294,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             }
             else
             {
+                Transition(commands, frame.Noisy.Get(), kComputeRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 g_HistoryValid = false;
             }
         }
@@ -2416,9 +2415,11 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             commands->Dispatch(kCacheCapacity / 64, 1, 1);
             CacheBarrier(commands);
         }
-        TransitionPair(commands, frame.GiNoisy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, frame.GiResult.Get(),
-                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        const D3D12_RESOURCE_STATES giNoisyPostTraceState =
+            useNrdRadiance ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        TransitionPair(commands, frame.GiNoisy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, giNoisyPostTraceState,
+                       frame.GiResult.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         traceProfile.Finish();
         bool filtered = false;
         bool temporalFiltered = false;
@@ -2452,32 +2453,38 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
                     g_GiHistoryValid = false;
                 }
             }
+            constexpr auto kComputeRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             NrdFrame temporalFrame = nrdFrame;
             temporalFrame.ResetHistory |= !g_GiHistoryValid;
-            NrdInputs inputs{{guides[0].Get()}, {guides[1].Get()}, {guides[2].Get()}, {frame.GiNoisy.Get()}};
+            NrdInputs inputs{{guides[0].Get(), kComputeRead},
+                             {guides[1].Get(), kComputeRead},
+                             {guides[2].Get(), kComputeRead},
+                             {frame.GiNoisy.Get(), kComputeRead}};
             bool nrdFiltered = false;
             {
                 RenderProfiler::ScopedEvent denoiseProfile("Realtime GI Denoise", commands);
                 nrdFiltered = g_GiDenoiser && g_GiWidth == frame.Width && g_GiHeight == frame.Height &&
-                              g_GiDenoiser->Execute(commands, inputs, temporalFrame);
+                              g_GiDenoiser->Execute(commands, inputs, temporalFrame, kComputeRead);
                 commonBound = false;
             }
             if (nrdFiltered)
             {
                 RenderProfiler::ScopedEvent composeProfile("Realtime GI Compose", commands);
                 TextureSrv(g_GiDenoiser->GetOutput(), Cpu(frame.Heap.Get(), 11));
-                TransitionPair(commands, g_GiDenoiser->GetOutput(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.GiResult.Get(),
-                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                Transition(commands, frame.GiResult.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 bindCommon(g_GiCompose.Get(), true);
                 commands->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
                 TransitionPair(commands, frame.GiResult.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, g_GiDenoiser->GetOutput(),
-                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, frame.GiNoisy.Get(), kComputeRead,
                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 g_Dispatches += g_GiDenoiser->GetDispatchCount();
                 filtered = true;
                 temporalFiltered = true;
+            }
+            else
+            {
+                Transition(commands, frame.GiNoisy.Get(), kComputeRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             }
         }
         if (!filtered)
@@ -2527,7 +2534,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         bind(g_AdaptiveCapture.Get());
         commands->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
         Transition(commands, g_AdaptiveGuide.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         g_AdaptiveSignature = signature;
         g_AdaptiveSequence = nrdFrame.Sequence;
         g_AdaptiveValid = true;

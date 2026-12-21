@@ -98,8 +98,10 @@ bool GraphicsDevice::Init(HWND hwnd)
         m_Height = g_kSCREEN_HEIGHT;
     }
 
-    m_SceneWidth = max((UINT)roundf(m_Width * m_ResolutionScale), 1u);
-    m_SceneHeight = max((UINT)roundf(m_Height * m_ResolutionScale), 1u);
+    m_OutputWidth = m_Width;
+    m_OutputHeight = m_Height;
+    m_SceneWidth = max((UINT)roundf(m_OutputWidth * m_ResolutionScale), 1u);
+    m_SceneHeight = max((UINT)roundf(m_OutputHeight * m_ResolutionScale), 1u);
 
     ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dredSettings;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings))))

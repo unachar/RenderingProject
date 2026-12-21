@@ -30,9 +30,9 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
     float start = HeightFogParams4.y;
     if (extent <= start)
         return 0;
-    // フル解像度の雲間ゴッドレイは時間固定の 4×4 Bayer 層化ジッター＋12〜20 ステップで評価し、
-    // 毎フレームの点滅（ちかちか）とステップ間の段差を防ぎつつ約 2〜3 倍軽量化する。
-    const int count = clamp((int)CloudSunSampling.z / 2, 12, 20);
+    // フル解像度の雲間ゴッドレイは後ろにぼかしフィルタを持たないため、
+    // 十分なステップ数と穏やかな 4×4 Bayer ミラーペアジッターでカメラ移動時のちらつきと縞を両方防ぐ。
+    const int count = clamp((int)CloudSunSampling.z / 3, 10, 16);
     float stepLength = (extent - start) / (float)count;
     const float bayer4x4[16] = {
         0.0625f, 0.5625f, 0.1875f, 0.6875f,
@@ -42,7 +42,7 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
     };
     int2 jitterCell = int2(floor(uv * CloudExtent.xy)) & 3;
     float spatialJitter = clamp(bayer4x4[jitterCell.y * 4 + jitterCell.x] - 0.03125f, 0.03125f, 0.96875f);
-    float jitter = lerp(0.5f, spatialJitter, CloudLighting.w);
+    float jitter = lerp(0.5f, spatialJitter, 0.20f * CloudLighting.w);
     float viewT = 1.0f;
     float illuminated = 0.0f;
     float sigma = max(AtmosphereParams1.y, 0.0f);

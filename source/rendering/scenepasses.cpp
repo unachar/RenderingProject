@@ -816,21 +816,7 @@ bool ScenePasses::BuildOcclusionHierarchyAndBeginPhaseTwo()
         return false;
     }
     m_CommandList->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
-    auto depthToRead =
-        CD3DX12_RESOURCE_BARRIER::Transition(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    m_CommandList->ResourceBarrier(1, &depthToRead);
-    if (!m_UseLowResDepth)
-    {
-        m_DepthStencilState = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    }
     OcclusionCulling::BuildCurrent(m_CommandList.Get(), depth);
-    auto depthToWrite =
-        CD3DX12_RESOURCE_BARRIER::Transition(depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-    m_CommandList->ResourceBarrier(1, &depthToWrite);
-    if (!m_UseLowResDepth)
-    {
-        m_DepthStencilState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-    }
 
     CD3DX12_CPU_DESCRIPTOR_HANDLE dsv;
     if (m_UseLowResDepth)
@@ -1149,8 +1135,6 @@ void ScenePasses::RenderVelocityBuffer()
         D3D12_RESOURCE_STATE_RENDER_TARGET);
     m_CommandList->ResourceBarrier(1, &toVelocityRt);
 
-    const float clearVelocity[4] = {0.5f, 0.5f, 0.0f, 0.0f};
-    m_CommandList->ClearRenderTargetView(m_GBufferRtvHandles[velocityIndex], clearVelocity, 0, nullptr);
     m_CommandList->OMSetRenderTargets(1, &m_GBufferRtvHandles[velocityIndex], FALSE, nullptr);
     m_CommandList->SetPipelineState(velocityPso);
     m_CommandList->SetGraphicsRootSignature(m_AaRootSignature.Get());

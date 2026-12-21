@@ -59,7 +59,7 @@ class TextureMipBias
     static float ComputeAutomaticBias()
     {
         const float render = static_cast<float>((std::max)(1u, GraphicsDevice::GetSceneWidth()));
-        const float display = static_cast<float>((std::max)(1u, GraphicsDevice::GetWidth()));
+        const float display = static_cast<float>((std::max)(1u, GraphicsDevice::GetOutputWidth()));
         return (std::min)(0.0f, std::log2(render / display));
     }
 

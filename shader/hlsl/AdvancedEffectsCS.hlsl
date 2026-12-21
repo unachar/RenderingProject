@@ -104,18 +104,23 @@ SamplerState PointClamp : register(s1);
 Texture2D<float4> HeightFogSkyViewLut : register(t0, space12);
 
 // 高さフォグが受ける空と地表の光（HeightFogSky.hlsli の HeightFogAmbientRadiance と同じ方向性ブレンド）。
+// 5 方向の空 LUT 参照は全フロクセルで同一のため、ウェーブ内のアクティブレーンで分担して参照回数を削減する。
 float3 HeightFogFroxelAmbient(float3 rayDirection, float3 sunIrradiance)
 {
     float viewHeight = kLutGroundRadius + max(CameraPosition.y, 2.0f);
     float3 upper = 0;
-    bool valid = true;
-    [unroll] for (int sampleIndex = 0; sampleIndex < kHeightFogSkySampleCount; ++sampleIndex)
+    uint validCount = 0u;
+    const uint activeLanes = max(WaveActiveCountBits(true), 1u);
+    [loop] for (uint sampleIndex = WavePrefixCountBits(true); sampleIndex < kHeightFogSkySampleCount;
+                sampleIndex += activeLanes)
     {
         float2 uv = SkyViewLutUv(kHeightFogSkyDirections[sampleIndex], HeightFogSky.xyz, viewHeight);
         float4 sky = HeightFogSkyViewLut.SampleLevel(LinearClamp, uv, 0);
         upper += sky.rgb;
-        valid = valid && sky.a > 0.5f;
+        validCount += sky.a > 0.5f ? 1u : 0u;
     }
+    upper = WaveActiveSum(upper);
+    bool valid = WaveActiveSum(validCount) == kHeightFogSkySampleCount;
     float skyScale = max(HeightFogSky.w, 0.0f) * max(HeightFogParams2.w, 0.0f);
     upper *= skyScale / (float)kHeightFogSkySampleCount;
     if (valid)
@@ -585,12 +590,24 @@ bool TryFroxelHistory(float3 centerWorld, out float3 uvw)
         return;
     }
     uint frame = Extent.z;
-    // セル内でフロクセルごとにジッターを加え（深度方向は R2 列）、履歴で解消する。
-    float spatial = Hash(id.x + id.y * 977u + id.z * 104729u);
-    float jitter = FogDepth.w > 0 ? frac(frame * 0.618034f + spatial) : 0.5f;
+    // 空間方向を 4x4 Bayer + 奥行きスライス黄金比で層化し、時間方向は R1 準乱数で進める。
+    // ホワイトノイズの塊を避け、三線形補間と時間蓄積でカメラ移動時も滑らかに平均化されるようにする。
+    const float bayer4x4[16] = {
+        0.03125f, 0.53125f, 0.15625f, 0.65625f,
+        0.78125f, 0.28125f, 0.90625f, 0.40625f,
+        0.21875f, 0.71875f, 0.09375f, 0.59375f,
+        0.96875f, 0.46875f, 0.84375f, 0.34375f
+    };
+    uint2 bayerCell = id.xy & 3u;
+    float spatial = frac(bayer4x4[bayerCell.y * 4u + bayerCell.x] + (float)id.z * 0.38196601f);
+    float jitter = 0.5f;
+    if (FogDepth.w > 0.0f)
+    {
+        jitter = frac((float)frame * 0.61803399f + spatial);
+    }
     float2 uv = (id.xy + 0.5f) / FroxelExtent.xy;
     float3 rayDirection = ViewRay(uv);
-    float sliceStart = id.z == 0 ? 0 : SliceToDistance(id.z);
+    float sliceStart = id.z == 0 ? 0.0f : SliceToDistance(id.z);
     float sliceEnd = SliceToDistance(id.z + 1);
     float dist = lerp(sliceStart, sliceEnd, jitter);
     float3 origin = CameraRayOrigin(uv, CameraPosition.xyz, InvViewProjection);
@@ -669,13 +686,36 @@ bool TryFroxelHistory(float3 centerWorld, out float3 uvw)
         {
             continue;
         }
-        float visibility = 1;
+        float visibility = 1.0f;
         bool castShadow = light.Extras.z > 0.5f;
         if (castShadow && (type == 0 || shadowedLocal < 4))
         {
-            visibility = TraceVisibility(position, toLight, type == 0 ? 200.0f : lightDistance - 0.05f,
-                                         type == 0 ? (uint)light.IesProfile.z : 0u);
-            shadowedLocal += type == 0 ? 0 : 1;
+            if (type == 0)
+            {
+                uint directionalSlot = (uint)light.IesProfile.z;
+                if (PrevCameraPosition.w > 0.5f && FogDepth.w > 0.0f)
+                {
+                    // 時間蓄積が有効な間は 1 サンプルのジッター付きレイを複数フレームで平均し、
+                    // フロクセル全体の DXR 太陽影レイ数を半減する。
+                    visibility = TraceVisibility(position, toLight, 200.0f, directionalSlot);
+                }
+                else
+                {
+                    // 時間蓄積無効時・初回フレームはスライス内を前後 2 層に分割して層化サンプルを平均する。
+                    float u0 = 0.5f * jitter;
+                    float u1 = 0.5f + 0.5f * jitter;
+                    float3 pos0 = origin + rayDirection * lerp(sliceStart, sliceEnd, u0);
+                    float3 pos1 = origin + rayDirection * lerp(sliceStart, sliceEnd, u1);
+                    float v0 = TraceVisibility(pos0, toLight, 200.0f, directionalSlot);
+                    float v1 = TraceVisibility(pos1, toLight, 200.0f, directionalSlot);
+                    visibility = 0.5f * (v0 + v1);
+                }
+            }
+            else
+            {
+                visibility = TraceVisibility(position, toLight, lightDistance - 0.05f, 0u);
+                shadowedLocal += 1;
+            }
         }
         // シーンの影と雲の透過率を分け、霧の多重散乱にも遮光済みの入射光を渡す。
         float gasVisibility = visibility;
@@ -720,16 +760,19 @@ bool TryFroxelHistory(float3 centerWorld, out float3 uvw)
     scattering += heightFogScattering;
 
     float4 current = float4(scattering, extinction);
-    [branch] if (PrevCameraPosition.w > 0.5f && FogDepth.w > 0)
+    [branch] if (PrevCameraPosition.w > 0.5f && FogDepth.w > 0.0f)
     {
         float3 historyUv;
         float3 centerWorld = origin + rayDirection * (0.5f * (sliceStart + sliceEnd));
         if (TryFroxelHistory(centerWorld, historyUv))
         {
             float4 history = FroxelHistory.SampleLevel(LinearClamp, historyUv, 0);
-            if (CloudTrace.z > 0.5 && CloudTemporal.w > 0)
-                history.rgb = min(history.rgb, current.rgb * 2 + 1e-5);
-            current = lerp(current, history, FogDepth.w);
+            // 画面端 1 セル幅で履歴の重みを滑らかに落とし、カメラ回転時の端ポップを防ぐ。
+            // 1 サンプルの現在値で履歴を強制クランプすると影境界で点滅するため、通常の時間平均を使う。
+            float2 edgeDistance = min(historyUv.xy, 1.0f - historyUv.xy) * float2(FroxelExtent.xy);
+            float edgeFade = saturate(min(edgeDistance.x, edgeDistance.y));
+            float historyWeight = FogDepth.w * edgeFade;
+            current = lerp(current, history, historyWeight);
         }
     }
     FroxelOut[id] = float4(FogStorageRadiance(current.rgb), current.a);
@@ -792,10 +835,20 @@ float4 SampleIntegratedFog(float2 uv, float dist)
         float2 uv = (id.xy + 0.5f) / Extent.xy;
         float dist = depth <= 0.0f ? FogDepth.y
                                    : length(WorldFromDepth(uv, depth) - CameraRayOrigin(uv, CameraPosition.xyz, InvViewProjection));
-        // 画面空間の小さなディザーで、フロクセルの三線形補間の形状を目立たなくする。
-        uint sampleFrame = FogDepth.w > 0 ? Extent.z : 0;
-        float dither = (Hash(id.x + id.y * 4099u + sampleFrame * 7919u) - 0.5f) / Extent.x;
-        float4 fog = SampleIntegratedFog(uv + dither, dist);
+        // 時間固定の 4x4 Bayer 2D ディザーで、カメラ移動時のフレーム間ちらつきを出さずに
+        // フロクセル三線形補間の境界を目立たなくする。
+        const float bayer4x4[16] = {
+            0.03125f, 0.53125f, 0.15625f, 0.65625f,
+            0.78125f, 0.28125f, 0.90625f, 0.40625f,
+            0.21875f, 0.71875f, 0.09375f, 0.59375f,
+            0.96875f, 0.46875f, 0.84375f, 0.34375f
+        };
+        uint2 cellX = id.xy & 3u;
+        uint2 cellY = (id.xy + uint2(2u, 1u)) & 3u;
+        float2 ditherOffset = float2(bayer4x4[cellX.y * 4u + cellX.x] - 0.5f,
+                                     bayer4x4[cellY.y * 4u + cellY.x] - 0.5f) /
+                              float2(Extent.xy);
+        float4 fog = SampleIntegratedFog(uv + ditherOffset, dist);
         // 雲より遠い霧の散乱光は雲を通過した分だけ見える。雲の裏側の明るい
         // フロクセルをそのまま手前に合成すると、厚い雲の下まで光が届いてしまう。
         [branch] if ((Features.x & 4u) != 0 && CloudQuality.z == 0)
@@ -804,7 +857,7 @@ float4 SampleIntegratedFog(float2 uv, float dist)
             if (distances.y > 0 && distances.y < dist)
             {
                 float4 cloud = ResolvedCloud.SampleLevel(LinearClamp, uv, 0);
-                float4 front = SampleIntegratedFog(uv + dither, distances.y);
+                float4 front = SampleIntegratedFog(uv + ditherOffset, distances.y);
                 fog.rgb = lerp(front.rgb, fog.rgb, saturate(cloud.a));
                 // 雲自体の散乱光には手前の霧の減衰だけを適用する。
                 fog.rgb += max(front.a - fog.a, 0) * cloud.rgb;

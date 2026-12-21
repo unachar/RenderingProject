@@ -51,7 +51,7 @@ namespace
     std::unique_ptr<RenderMeasurement::Window> g_Window;
     std::unordered_map<uint64_t, Metadata> g_Metadata;
     std::filesystem::path g_Directory;
-    std::ofstream g_Frames, g_Passes;
+    std::ofstream g_Frames, g_Passes, g_ApiCalls;
     std::ofstream g_Streaming, g_Captures;
     bool g_FixedCamera = false;
     uint64_t g_PeakLocalUsage = 0;
@@ -258,6 +258,7 @@ namespace
         std::filesystem::create_directories(g_Directory);
         g_Frames.open(g_Directory / "frames.csv");
         g_Passes.open(g_Directory / "passes.csv");
+        g_ApiCalls.open(g_Directory / "api_calls.csv");
         g_Streaming.open(g_Directory / "streaming.csv");
         if (g_Plan.Captures > 1)
         {
@@ -295,7 +296,11 @@ namespace
         g_Frames
             << "Serial,FrameIndex,FrameMs,CpuFrameMs,CpuRenderMs,GpuMs,GpuValid,SceneSignature,InputWidth,InputHeight,OutputWidth,OutputHeight,ProcessLocalUsageBytes,LocalBudgetBytes,ManagedAllocationBytes,RayCount,HistoryRejectionRate,ReflectionRays,GiRays,RadianceShadowRays,ReSTIRVisibilityRays,ShadowRays,AoRays,RayTelemetryValid,RayActiveProviders,RayMeasuredProviders,DirectLightingMode,LocalLights,RtxdiHistoryValid,RtxdiBufferMB,GiResamplingMode,GiActive,LightSamplesPerPixel,LightSampleScale\n";
         g_Passes << "Serial,Name,CpuInclusiveMs,GpuInclusiveMs,GpuExclusiveMs,Events,ValidGpuEvents,DroppedGpuEvents\n";
-        if (!g_Frames || !g_Passes || !g_Streaming)
+        g_ApiCalls << "Serial,DrawCalls,IndexedDrawCalls,DrawnInstances,DispatchCalls,DispatchThreadGroups,"
+                      "ExecuteIndirectCalls,IndirectMaxCommands,PipelineStateBinds,GraphicsDescriptorTableBinds,"
+                      "ComputeDescriptorTableBinds,ResourceBarrierCalls,ResourceBarrierCount,CullCandidates,"
+                      "CullVisible,CullDispatches\n";
+        if (!g_Frames || !g_Passes || !g_ApiCalls || !g_Streaming)
         {
             throw std::runtime_error("Cannot open benchmark output files");
         }
@@ -421,6 +426,13 @@ namespace
                     << streaming.DiskBytes << ',' << streaming.PoolBytes << ',' << streaming.StagingBytes << ','
                     << streaming.IoMilliseconds << ',' << streaming.CopyMilliseconds << ',' << metadata.ClusteredBlas
                     << '\n';
+        const auto& calls = snapshot.Calls;
+        g_ApiCalls << sample.Serial << ',' << calls.DrawCalls << ',' << calls.IndexedDrawCalls << ','
+                   << calls.DrawnInstances << ',' << calls.DispatchCalls << ',' << calls.DispatchThreadGroups << ','
+                   << calls.ExecuteIndirectCalls << ',' << calls.IndirectMaxCommands << ',' << calls.PipelineStateBinds
+                   << ',' << calls.GraphicsDescriptorTableBinds << ',' << calls.ComputeDescriptorTableBinds << ','
+                   << calls.ResourceBarrierCalls << ',' << calls.ResourceBarrierCount << ',' << calls.CullCandidates
+                   << ',' << calls.CullVisible << ',' << calls.CullDispatches << '\n';
         for (const auto& pass : snapshot.Passes)
         {
             g_Passes << sample.Serial << ',';
@@ -656,9 +668,10 @@ bool RenderBenchmark::Finish()
     output << "}\n";
     g_Frames.close();
     g_Passes.close();
+    g_ApiCalls.close();
     g_Streaming.close();
     output.close();
-    const bool written = g_Frames.good() && g_Passes.good() && g_Streaming.good() && output.good();
+    const bool written = g_Frames.good() && g_Passes.good() && g_ApiCalls.good() && g_Streaming.good() && output.good();
     if (g_DebugVgStats)
     {
         const auto& counters = VirtualGeometryTraversal::DebugCounters();

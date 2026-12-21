@@ -95,6 +95,136 @@ namespace EditorWidgets
 
         if (mode == static_cast<int>(UpscaleMode::Tsr))
         {
+            struct TargetResolutionPreset
+            {
+                const char* Label;
+                UINT Width;
+                UINT Height;
+            };
+            static constexpr TargetResolutionPreset kPresets[] = {
+                {"ウィンドウに合わせる (自動)", 0, 0},
+                {"HD (1280 x 720)", 1280, 720},
+                {"Full HD (1920 x 1080)", 1920, 1080},
+                {"WQHD (2560 x 1440)", 2560, 1440},
+                {"4K UHD (3840 x 2160)", 3840, 2160},
+                {"カスタム", 0, 0},
+            };
+            static constexpr int kCustomPresetIndex = 5;
+
+            const UINT currentTargetWidth = TemporalUpscaler::GetTargetWidth();
+            const UINT currentTargetHeight = TemporalUpscaler::GetTargetHeight();
+            int presetIndex = kCustomPresetIndex;
+            if (!TemporalUpscaler::HasCustomTargetResolution())
+            {
+                presetIndex = 0;
+            }
+            else
+            {
+                for (int i = 1; i < kCustomPresetIndex; ++i)
+                {
+                    if (currentTargetWidth == kPresets[i].Width && currentTargetHeight == kPresets[i].Height)
+                    {
+                        presetIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            const char* presetLabels[] = {
+                kPresets[0].Label, kPresets[1].Label, kPresets[2].Label,
+                kPresets[3].Label, kPresets[4].Label, kPresets[5].Label,
+            };
+            static int s_DraftWidth = 0;
+            static int s_DraftHeight = 0;
+            static UINT s_SyncedWidth = 0;
+            static UINT s_SyncedHeight = 0;
+            if (s_SyncedWidth != currentTargetWidth || s_SyncedHeight != currentTargetHeight)
+            {
+                s_SyncedWidth = currentTargetWidth;
+                s_SyncedHeight = currentTargetHeight;
+                if (TemporalUpscaler::HasCustomTargetResolution())
+                {
+                    s_DraftWidth = static_cast<int>(currentTargetWidth);
+                    s_DraftHeight = static_cast<int>(currentTargetHeight);
+                }
+                else
+                {
+                    s_DraftWidth = static_cast<int>(GraphicsDevice::GetWidth());
+                    s_DraftHeight = static_cast<int>(GraphicsDevice::GetHeight());
+                }
+            }
+
+            if (ImGui::Combo(EditorProps::RowLabel("ターゲット解像度").c_str(), &presetIndex, presetLabels,
+                             IM_ARRAYSIZE(presetLabels)))
+            {
+                if (presetIndex == 0)
+                {
+                    TemporalUpscaler::SetTargetResolution(0, 0);
+                }
+                else if (presetIndex == kCustomPresetIndex)
+                {
+                    UINT initialWidth = currentTargetWidth;
+                    UINT initialHeight = currentTargetHeight;
+                    if (initialWidth == 0 || initialHeight == 0)
+                    {
+                        initialWidth = GraphicsDevice::GetWidth();
+                        initialHeight = GraphicsDevice::GetHeight();
+                    }
+                    TemporalUpscaler::SetTargetResolution(initialWidth, initialHeight);
+                    s_DraftWidth = static_cast<int>(TemporalUpscaler::GetTargetWidth());
+                    s_DraftHeight = static_cast<int>(TemporalUpscaler::GetTargetHeight());
+                }
+                else
+                {
+                    TemporalUpscaler::SetTargetResolution(kPresets[presetIndex].Width, kPresets[presetIndex].Height);
+                }
+            }
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("Custom TSR がアップスケールする出力解像度を指定します。\n"
+                                  "「ウィンドウに合わせる」ではバックバッファ解像度へアップスケールします。");
+            }
+
+            if (TemporalUpscaler::HasCustomTargetResolution())
+            {
+                int targetSize[2] = {s_DraftWidth, s_DraftHeight};
+                const bool enterPressed = ImGui::InputInt2(EditorProps::RowLabel("幅 x 高さ").c_str(), targetSize,
+                                                           ImGuiInputTextFlags_EnterReturnsTrue);
+                s_DraftWidth = std::clamp(targetSize[0], static_cast<int>(TemporalUpscaler::kMinTargetDimension),
+                                          static_cast<int>(TemporalUpscaler::kMaxTargetWidth));
+                s_DraftHeight = std::clamp(targetSize[1], static_cast<int>(TemporalUpscaler::kMinTargetDimension),
+                                           static_cast<int>(TemporalUpscaler::kMaxTargetHeight));
+                const bool applyRequested = enterPressed || ImGui::IsItemDeactivatedAfterEdit();
+                const bool draftDiffers = static_cast<UINT>(s_DraftWidth) != TemporalUpscaler::GetTargetWidth() ||
+                                          static_cast<UINT>(s_DraftHeight) != TemporalUpscaler::GetTargetHeight();
+                if (applyRequested && draftDiffers)
+                {
+                    TemporalUpscaler::SetTargetResolution(static_cast<UINT>(s_DraftWidth),
+                                                          static_cast<UINT>(s_DraftHeight));
+                }
+                if (draftDiffers)
+                {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("適用##TsrTargetRes"))
+                    {
+                        TemporalUpscaler::SetTargetResolution(static_cast<UINT>(s_DraftWidth),
+                                                              static_cast<UINT>(s_DraftHeight));
+                    }
+                }
+            }
+
+            const UINT resolvedOutputWidth = TemporalUpscaler::ResolveOutputWidth(GraphicsDevice::GetWidth());
+            const UINT resolvedOutputHeight = TemporalUpscaler::ResolveOutputHeight(GraphicsDevice::GetHeight());
+            const float currentScale = RenderConfiguration::GetResolutionScale();
+            const UINT resolvedSceneWidth =
+                max(static_cast<UINT>(roundf(resolvedOutputWidth * currentScale)), 1u);
+            const UINT resolvedSceneHeight =
+                max(static_cast<UINT>(roundf(resolvedOutputHeight * currentScale)), 1u);
+            const float upscaleRatio =
+                static_cast<float>(resolvedOutputWidth) / static_cast<float>(max(resolvedSceneWidth, 1u));
+            ImGui::TextDisabled("内部 %u x %u -> 出力 %u x %u (%.2fx)", resolvedSceneWidth, resolvedSceneHeight,
+                                resolvedOutputWidth, resolvedOutputHeight, upscaleRatio);
+
             bool detailStability = TemporalUpscaler::IsDetailStabilityEnabled();
             bool planarDepth = TemporalUpscaler::IsPlanarDepthEnabled();
             bool thinGeometry = TemporalUpscaler::IsThinGeometryEnabled();

@@ -358,12 +358,67 @@ void ResolveCurrentReflection(uint2 pixel, uint2 displayExtent, uint2 internalEx
     const bool inside = all(thread.xy < displayExtent);
     const uint2 pixel = min(thread.xy, displayExtent - 1u);
 
+#ifdef DISPLAY_DETAIL_RASTER_IDS
+    // ラスター版は DisplayDetailMask で細部候補の画素だけに三角形 ID が書かれている。
+    // 先に DisplayIds だけを確認し、空画素（空・静止面）と他マテリアル画素を即座に終了することで、
+    // 全画面 1+N 回の dispatch で TsrHistory / DetailHistory / PreviousTsrHistory の無駄な読み取りを省く。
+    const uint4 rasterId = inside ? DisplayIds.Load(int3(pixel, 0)) : uint4(0u, 0u, 0u, 0u);
+    bool rasterHasCandidate = IsTriangleId(rasterId);
+    uint rasterMaterial = 0u;
+    if (rasterHasCandidate)
+    {
+        rasterMaterial = gSceneInstances[rasterId.x].MaterialIndex;
+        if (DisplayDetailIndices.w != 0u && rasterMaterial + 1u != DisplayDetailIndices.w)
+        {
+            rasterHasCandidate = false;
+        }
+    }
+    if (!QuadAny(rasterHasCandidate))
+    {
+        return;
+    }
+#endif
+
     float animationWeight = 0.0f;
     float flickerWeight = 0.0f;
     float3 currentColor = 0.0f;
     float3 previousOffset = 0.0f;
     if (inside)
     {
+#ifdef DISPLAY_DETAIL_RASTER_IDS
+        if (rasterHasCandidate)
+        {
+            const float instability = DisplayDetailInstability(pixel) * DisplayDetailParams.z;
+            const float4 current = TsrHistory[pixel];
+            if (IsCurrentFrameMaterial(current.a))
+            {
+                // The generic dispatch owns the lightweight displacement reflection,
+                // including materials with a separate specialized graph dispatch.
+                if (DisplayDetailIndices.w == 0u && DisplayDetailParams.z > 0.0f)
+                {
+                    ResolveCurrentReflection(pixel, displayExtent, internalExtent, rasterId, float2(pixel) + 0.5f);
+                }
+            }
+            else
+            {
+                const float animation = DisplayDetailHasAnimatedGraph() ? DisplayDetailWeight(current.a) : 0.0f;
+                if (max(instability, animation) > 0.0f)
+                {
+                    currentColor = current.rgb;
+                    previousOffset = PreviousTsrHistory[pixel].rgb - currentColor;
+                    if (dot(previousOffset, previousOffset) >= kMinimumOutputChange * kMinimumOutputChange)
+                    {
+                        if (IsHandledByThisDispatch(rasterMaterial))
+                        {
+                            flickerWeight = instability;
+                            animationWeight =
+                                animation > 0.0f && MaterialAnimatesWithTime(rasterMaterial) ? animation : 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+#else
         const float instability = DisplayDetailInstability(pixel) * DisplayDetailParams.z;
         const float4 current = TsrHistory[pixel];
         if (IsCurrentFrameMaterial(current.a))
@@ -400,6 +455,7 @@ void ResolveCurrentReflection(uint2 pixel, uint2 displayExtent, uint2 internalEx
                 }
             }
         }
+#endif
     }
     if (!QuadAny(max(animationWeight, flickerWeight) > 0.0f))
     {
@@ -409,14 +465,22 @@ void ResolveCurrentReflection(uint2 pixel, uint2 displayExtent, uint2 internalEx
     // 1.〜2. 表示位置の三角形を復元し、quad 単位でマテリアルを評価する。
     uint4 chosenId;
     float2 shadePosition;
+#ifdef DISPLAY_DETAIL_RASTER_IDS
+    chosenId = rasterId;
+    shadePosition = float2(pixel) + 0.5f;
+    bool found = rasterHasCandidate;
+#else
     bool found = FindDisplayTriangle(pixel, displayExtent, internalExtent, chosenId, shadePosition);
+#endif
     // 表示の端でも補助レーンを隣の画素位置に置き、微分の間隔を保つ。
     shadePosition += float2(thread.xy - pixel);
+#ifndef DISPLAY_DETAIL_RASTER_IDS
     if (found && DisplayDetailIndices.w != 0u)
     {
         // 専用シェーダーの微分には、同じグラフを使う三角形の属性を渡す。
         found = gSceneInstances[chosenId.x].MaterialIndex + 1u == DisplayDetailIndices.w;
     }
+#endif
     const bool animateWithDetail = QuadAny(animationWeight > 0.0f) &&
                                    BlockHasDetail(pixel & ~1u, displayExtent, internalExtent);
     GBufferOutput display = (GBufferOutput)0;

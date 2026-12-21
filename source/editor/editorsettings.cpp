@@ -438,6 +438,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
     {
         ImGui::TextUnformatted("レンダリング API: DirectX 12");
         ImGui::Text("バックバッファ: %u x %u", GraphicsDevice::GetWidth(), GraphicsDevice::GetHeight());
+        ImGui::Text("出力解像度: %u x %u", GraphicsDevice::GetOutputWidth(), GraphicsDevice::GetOutputHeight());
         ImGui::Text("シーン解像度: %u x %u", GraphicsDevice::GetSceneWidth(), GraphicsDevice::GetSceneHeight());
         ImGui::TextUnformatted("描画パス: Deferred");
     }
@@ -528,11 +529,13 @@ void ImGuiManager::DrawProjectSettingsWindow()
 
     if (EditorPreferences::SectionHeader("表示とフレーム", ImGuiTreeNodeFlags_DefaultOpen))
     {
+        const UINT resolvedOutputWidth = TemporalUpscaler::ResolveOutputWidth(GraphicsDevice::GetWidth());
+        const UINT resolvedOutputHeight = TemporalUpscaler::ResolveOutputHeight(GraphicsDevice::GetHeight());
         ImGui::TextDisabled(
-            "適用後: %u x %u",
-            max(static_cast<UINT>(roundf(GraphicsDevice::GetWidth() * RenderConfiguration::GetResolutionScale())), 1u),
-            max(static_cast<UINT>(roundf(GraphicsDevice::GetHeight() * RenderConfiguration::GetResolutionScale())),
-                1u));
+            "適用後: 内部 %u x %u -> 出力 %u x %u",
+            max(static_cast<UINT>(roundf(resolvedOutputWidth * RenderConfiguration::GetResolutionScale())), 1u),
+            max(static_cast<UINT>(roundf(resolvedOutputHeight * RenderConfiguration::GetResolutionScale())), 1u),
+            resolvedOutputWidth, resolvedOutputHeight);
         bool vsync = World::IsVSyncEnabled();
         if (ImGui::Checkbox("垂直同期", &vsync))
         {
@@ -2166,6 +2169,20 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("tsr.Sharpness", TemporalUpscaler::Sharpness(), 0, 1);
     field("tsr.DisplayMaterialDetail", TemporalUpscaler::DisplayMaterialDetail(), 0, 1);
     field("tsr.DisplayMaterialDetailStrength", TemporalUpscaler::DisplayMaterialDetailStrength(), 0, 1);
+    int tsrTargetWidth = static_cast<int>(TemporalUpscaler::GetTargetWidth());
+    if (EditorConfig::Value(output, key, value, "tsr.TargetWidth", tsrTargetWidth, 0,
+                            static_cast<int>(TemporalUpscaler::kMaxTargetWidth)))
+    {
+        TemporalUpscaler::SetTargetWidth(static_cast<UINT>(tsrTargetWidth));
+        matched = true;
+    }
+    int tsrTargetHeight = static_cast<int>(TemporalUpscaler::GetTargetHeight());
+    if (EditorConfig::Value(output, key, value, "tsr.TargetHeight", tsrTargetHeight, 0,
+                            static_cast<int>(TemporalUpscaler::kMaxTargetHeight)))
+    {
+        TemporalUpscaler::SetTargetHeight(static_cast<UINT>(tsrTargetHeight));
+        matched = true;
+    }
     auto& mipBias = TextureMipBias::GetSettings();
     field("textureMipBias.Enabled", mipBias.Enabled, 0, 1);
     field("textureMipBias.ApplyToTsr", mipBias.ApplyToTsr, 0, 1);

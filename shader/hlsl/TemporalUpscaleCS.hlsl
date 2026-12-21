@@ -45,7 +45,27 @@ float3 ToY(float3 c)
 
 #define TSR_TILE_WIDTH 12
 #if TSR_USE_SHARED_TILE
-groupshared float4 CurrentTileColor[TSR_TILE_WIDTH * TSR_TILE_WIDTH];
+uint PackHalf2(float2 value)
+{
+    return f32tof16(value.x) | (f32tof16(value.y) << 16u);
+}
+
+float2 UnpackHalf2(uint packed)
+{
+    return float2(f16tof32(packed & 0xffffu), f16tof32(packed >> 16u));
+}
+
+uint2 PackHalf4(float4 value)
+{
+    return uint2(PackHalf2(value.xy), PackHalf2(value.zw));
+}
+
+float4 UnpackHalf4(uint2 packed)
+{
+    return float4(UnpackHalf2(packed.x), UnpackHalf2(packed.y));
+}
+
+groupshared uint2 CurrentTileColor[TSR_TILE_WIDTH * TSR_TILE_WIDTH];
 groupshared float CurrentTileDepth[TSR_TILE_WIDTH * TSR_TILE_WIDTH];
 groupshared int2 CurrentTileOrigin;
 
@@ -61,8 +81,8 @@ int CurrentTileEnd(float last, float inputSize)
 
 void PrepareCurrentTile(uint2 group, uint lane)
 {
-    // 8x8 の出力ピクセルには、バイキュービックと 3x3 の周辺領域を含めて
-    // 最大 12x12 の入力テクセルが必要。縮小時は元の直接読み取り経路を維持する。
+    // 8x8 の出力ピクセルが参照する近傍 3x3 領域（最大 12x12 入力テクセル）を共有メモリにキャッシュする。
+    // 色は FP16 にパックして共有メモリ使用量を半減し、SM の同時実行ワープ数を高める。
     if (all(Extent.xy <= Extent.zw))
     {
         float2 first = ((float2(group * 8) + .5) / Extent.zw + Jitter.xy) * Extent.xy;
@@ -79,7 +99,7 @@ void PrepareCurrentTile(uint2 group, uint lane)
             uint2 local = uint2(index % size.x, index / size.x);
             int2 pixel = origin + int2(local);
             uint slot = local.y * TSR_TILE_WIDTH + local.x;
-            CurrentTileColor[slot] = Color.Load(int3(pixel, 0));
+            CurrentTileColor[slot] = PackHalf4(Color.Load(int3(pixel, 0)));
             CurrentTileDepth[slot] = Depth.Load(int3(pixel, 0));
         }
         // このグループ内で一様なバリアは、不完全なグループの return より前に置く。
@@ -93,7 +113,7 @@ float4 LoadCurrentColor(int2 pixel)
     if (all(Extent.xy <= Extent.zw))
     {
         int2 local = pixel - CurrentTileOrigin;
-        return CurrentTileColor[local.y * TSR_TILE_WIDTH + local.x];
+        return UnpackHalf4(CurrentTileColor[local.y * TSR_TILE_WIDTH + local.x]);
     }
 #endif
     return Color.Load(int3(pixel, 0));
@@ -135,63 +155,55 @@ bool UseStaticAccumulation()
            all(Extent.xy <= halfExtent) && any(Extent.xy < Extent.zw);
 }
 
-float4 Reconstruct(float2 uv, out float highFrequency)
+float4 Reconstruct(float2 uv)
 {
+    // ハードウェアのバイリニア補間を使って Catmull-Rom の 4x4 を 5 タップへ縮約する
+    // （ReconstructHistory と同じ手法：中央 2x2 を 1 タップにまとめ、寄与の小さい 4 隅を省く）。
     float2 position = uv * Extent.xy - .5;
-    int2 base = int2(floor(position));
-    float2 fraction = frac(position);
+    float2 base = floor(position);
+    float2 fraction = position - base;
     float4 weightsX = CatmullRomWeights(fraction.x);
     float4 weightsY = CatmullRomWeights(fraction.y);
-    int2 maximumPixel = int2(Extent.xy) - 1;
-    float4 color = 0;
-    float4 supportMin = 1e20;
-    float4 supportMax = -1e20;
+    float2 middleWeight = float2(weightsX.y + weightsX.z, weightsY.y + weightsY.z);
+    float2 invExtent = rcp(Extent.xy);
+    float2 middleUv = (base + .5 + float2(weightsX.z, weightsY.z) / middleWeight) * invExtent;
+    float2 lowUv = (base - .5) * invExtent;
+    float2 highUv = (base + 2.5) * invExtent;
+
+    float4 tapCenter = Color.SampleLevel(LinearClamp, middleUv, 0);
+    float4 tapLeft = Color.SampleLevel(LinearClamp, float2(lowUv.x, middleUv.y), 0);
+    float4 tapRight = Color.SampleLevel(LinearClamp, float2(highUv.x, middleUv.y), 0);
+    float4 tapUp = Color.SampleLevel(LinearClamp, float2(middleUv.x, lowUv.y), 0);
+    float4 tapDown = Color.SampleLevel(LinearClamp, float2(middleUv.x, highUv.y), 0);
+
+    float4 color = tapCenter * (middleWeight.x * middleWeight.y) +
+                   tapLeft * (weightsX.x * middleWeight.y) +
+                   tapRight * (weightsX.w * middleWeight.y) +
+                   tapUp * (weightsY.x * middleWeight.x) +
+                   tapDown * (weightsY.w * middleWeight.x);
+    float totalWeight = 1 - (weightsX.x + weightsX.w) * (weightsY.x + weightsY.w);
+    color /= totalWeight;
+
     // 長く保持する最初の色に負のサイドローブによる明暗の縁を残さない。
     // 5 倍を超える場合は引き続き全フレームで制限する。
     bool limitRinging = any(Extent.xy < Extent.zw * .2) || (Parameters.x < .5 && UseStaticAccumulation());
-    float4 rowLuma[4];
-    [unroll] for (int y = 0; y < 4; ++y)
-    {
-        float4 row = 0;
-        [unroll] for (int x = 0; x < 4; ++x)
-        {
-            int2 pixel = clamp(base + int2(x - 1, y - 1), 0, maximumPixel);
-            float4 sampleColor = LoadCurrentColor(pixel);
-            rowLuma[y][x] = dot(sampleColor.rgb, float3(.2126, .7152, .0722));
-            row += sampleColor * weightsX[x];
-            if (x >= 1 && x <= 2 && y >= 1 && y <= 2 && limitRinging)
-            {
-                supportMin = min(supportMin, sampleColor);
-                supportMax = max(supportMax, sampleColor);
-            }
-        }
-        color += row * weightsY[y];
-    }
-    // キャットマル・ロムは 2 次式まで正確に再構築するので、ジッターで再構築値が揺れる量は
-    // 4x4 の 3 階差分（高周波成分）で抑えられる。滑らかなグラデーションではほぼ 0 になる。
-    highFrequency = 0;
-    [unroll] for (int tap = 0; tap < 4; ++tap)
-    {
-        const float4 column = float4(rowLuma[0][tap], rowLuma[1][tap], rowLuma[2][tap], rowLuma[3][tap]);
-        highFrequency = max(highFrequency, abs(dot(rowLuma[tap], float4(-1, 3, -3, 1))));
-        highFrequency = max(highFrequency, abs(dot(column, float4(-1, 3, -3, 1))));
-    }
     if (limitRinging)
     {
+        float4 supportMin = min(tapCenter, min(min(tapLeft, tapRight), min(tapUp, tapDown)));
+        float4 supportMax = max(tapCenter, max(max(tapLeft, tapRight), max(tapUp, tapDown)));
         color = clamp(color, supportMin, supportMax);
     }
     return max(color, 0);
 }
 
-float4 ReconstructHistory(float2 uv, float4 historyTexel)
+float4 ReconstructHistory(float2 uv, float4 historyTexel, bool alignedHistory)
 {
-    float2 position = uv * Extent.zw - .5;
-    float2 nearest = round(position);
-    [branch] if (all(abs(position - nearest) < .001))
+    [branch] if (alignedHistory)
     {
         // 画素中心付近では round(uv * size - .5) と履歴状態を読んだ int(uv * size) が一致する。
         return max(historyTexel, 0);
     }
+    float2 position = uv * Extent.zw - .5;
 
     float2 base = floor(position);
     float2 fraction = position - base;
@@ -378,16 +390,15 @@ bool UseDirectionalSupport()
 #if TSR_USE_SHARED_TILE
 // 近傍の統計は入力画素だけで決まる。拡大時は同じ入力画素を複数の出力画素が参照するため、
 // 8x8 グループが参照する入力画素ぶんだけ先に計算して共有する。拡大率 r で計算量はおよそ 1/r^2 になり、
-// 入力解像度を下げるほど TSR 自体の負荷も下がる。
+// 入力解像度を下げるほど TSR 自体の負荷も下がる。統計値は FP16 にパックして共有メモリを半減する。
 #define TSR_NEIGHBORHOOD_WIDTH 9
 #define TSR_NEIGHBORHOOD_COUNT (TSR_NEIGHBORHOOD_WIDTH * TSR_NEIGHBORHOOD_WIDTH)
-groupshared float3 CachedRawMinimum[TSR_NEIGHBORHOOD_COUNT];
-groupshared float3 CachedRawMaximum[TSR_NEIGHBORHOOD_COUNT];
-groupshared float3 CachedMean[TSR_NEIGHBORHOOD_COUNT];
-groupshared float3 CachedSigma[TSR_NEIGHBORHOOD_COUNT];
-groupshared float4 CachedCardinalLuma[TSR_NEIGHBORHOOD_COUNT];
-groupshared float3 CachedEdgeNormalNearest[TSR_NEIGHBORHOOD_COUNT]; // xy: 輪郭の法線、z: 最も近い深度。
-groupshared int2 CachedVelocityOffset[TSR_NEIGHBORHOOD_COUNT];
+groupshared uint3 CachedRawMinMax[TSR_NEIGHBORHOOD_COUNT];   // min.xyz + max.xyz (6 halfs)
+groupshared uint3 CachedMeanSigma[TSR_NEIGHBORHOOD_COUNT];   // mean.xyz + sigma.xyz (6 halfs)
+groupshared uint2 CachedCardinalLuma[TSR_NEIGHBORHOOD_COUNT]; // 4 halfs
+groupshared uint CachedEdgeNormal[TSR_NEIGHBORHOOD_COUNT];    // 2 halfs
+groupshared float CachedNearest[TSR_NEIGHBORHOOD_COUNT];      // 逆 Z 深度は FP32 のまま保持する
+groupshared int CachedVelocityOffset[TSR_NEIGHBORHOOD_COUNT]; // dx, dy を各 16 ビットにパック
 groupshared int2 NeighborhoodOrigin;
 groupshared int2 NeighborhoodSize;
 
@@ -418,13 +429,17 @@ void PrepareNeighborhoodCache(uint2 group, uint lane)
         const int2 pixel = origin + local;
         const Neighborhood neighborhood = GatherNeighborhood(pixel, LoadCurrentDepth(pixel), directionalSupport);
         const uint slot = local.y * TSR_NEIGHBORHOOD_WIDTH + local.x;
-        CachedRawMinimum[slot] = neighborhood.RawMinimumColor;
-        CachedRawMaximum[slot] = neighborhood.RawMaximumColor;
-        CachedMean[slot] = neighborhood.Mean;
-        CachedSigma[slot] = neighborhood.Sigma;
-        CachedCardinalLuma[slot] = neighborhood.CardinalLuma;
-        CachedEdgeNormalNearest[slot] = float3(neighborhood.EdgeNormal, neighborhood.Nearest);
-        CachedVelocityOffset[slot] = neighborhood.VelocityPixel - pixel;
+        CachedRawMinMax[slot] = uint3(PackHalf2(neighborhood.RawMinimumColor.xy),
+                                      PackHalf2(float2(neighborhood.RawMinimumColor.z, neighborhood.RawMaximumColor.x)),
+                                      PackHalf2(neighborhood.RawMaximumColor.yz));
+        CachedMeanSigma[slot] = uint3(PackHalf2(neighborhood.Mean.xy),
+                                      PackHalf2(float2(neighborhood.Mean.z, neighborhood.Sigma.x)),
+                                      PackHalf2(neighborhood.Sigma.yz));
+        CachedCardinalLuma[slot] = PackHalf4(neighborhood.CardinalLuma);
+        CachedEdgeNormal[slot] = PackHalf2(neighborhood.EdgeNormal);
+        CachedNearest[slot] = neighborhood.Nearest;
+        const int2 offset = neighborhood.VelocityPixel - pixel;
+        CachedVelocityOffset[slot] = ((offset.y + 16) << 8) | (offset.x + 16);
     }
     GroupMemoryBarrierWithGroupSync();
 }
@@ -440,22 +455,31 @@ Neighborhood LoadNeighborhood(int2 pixel, float depth, bool directionalSupport)
         {
             const uint slot = local.y * TSR_NEIGHBORHOOD_WIDTH + local.x;
             const int2 maximumPixel = int2(Extent.xy) - 1;
-            const float3 edgeNormalNearest = CachedEdgeNormalNearest[slot];
+            const uint3 rawMinMax = CachedRawMinMax[slot];
+            const float2 rawMinXy = UnpackHalf2(rawMinMax.x);
+            const float2 rawMinZMaxX = UnpackHalf2(rawMinMax.y);
+            const float2 rawMaxYz = UnpackHalf2(rawMinMax.z);
+            const uint3 meanSigma = CachedMeanSigma[slot];
+            const float2 meanXy = UnpackHalf2(meanSigma.x);
+            const float2 meanZSigmaX = UnpackHalf2(meanSigma.y);
+            const float2 sigmaYz = UnpackHalf2(meanSigma.z);
+            const int packedOffset = CachedVelocityOffset[slot];
+            const int2 velocityOffset = int2((packedOffset & 0xff) - 16, ((packedOffset >> 8) & 0xff) - 16);
             Neighborhood result;
-            result.VelocityPixel = pixel + CachedVelocityOffset[slot];
-            result.Nearest = edgeNormalNearest.z;
-            result.RawMinimumColor = CachedRawMinimum[slot];
-            result.RawMaximumColor = CachedRawMaximum[slot];
-            result.Mean = CachedMean[slot];
-            result.Sigma = CachedSigma[slot];
+            result.VelocityPixel = pixel + velocityOffset;
+            result.Nearest = CachedNearest[slot];
+            result.RawMinimumColor = float3(rawMinXy, rawMinZMaxX.x);
+            result.RawMaximumColor = float3(rawMinZMaxX.y, rawMaxYz);
+            result.Mean = float3(meanXy, meanZSigmaX.x);
+            result.Sigma = float3(meanZSigmaX.y, sigmaYz);
             result.CenterColor = LoadCurrentColor(pixel).rgb;
-            result.CardinalLuma = CachedCardinalLuma[slot];
+            result.CardinalLuma = UnpackHalf4(CachedCardinalLuma[slot]);
             // 深度は共有タイルから直接読むほうが、キャッシュへ保存するより安い。
             result.CardinalDepth = float4(LoadCurrentDepth(clamp(pixel - int2(1, 0), 0, maximumPixel)),
                                           LoadCurrentDepth(clamp(pixel + int2(1, 0), 0, maximumPixel)),
                                           LoadCurrentDepth(clamp(pixel - int2(0, 1), 0, maximumPixel)),
                                           LoadCurrentDepth(clamp(pixel + int2(0, 1), 0, maximumPixel)));
-            result.EdgeNormal = edgeNormalNearest.xy;
+            result.EdgeNormal = UnpackHalf2(CachedEdgeNormal[slot]);
             return CompleteNeighborhood(result);
         }
     }
@@ -530,9 +554,10 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     outputHistoryState = 0;
     float2 source = uv + Jitter.xy;
     int2 pixel = clamp(int2(source * Extent.xy), 0, int2(Extent.xy) - 1);
-    float highFrequency;
-    float4 current = Reconstruct(source, highFrequency);
-    float currentLuma = dot(current.rgb, float3(.2126, .7152, .0722));
+    // 静止面の高速蓄積経路では空間再構築色を使わないため、最初は 1 タップのバイリニアだけを読み、
+    // 5 タップ Catmull-Rom 再構築は本当に必要な分岐まで遅延する。
+    float4 bilinearCurrent = Color.SampleLevel(LinearClamp, source, 0);
+    float currentLuma = dot(bilinearCurrent.rgb, float3(.2126, .7152, .0722));
     float depth = LoadCurrentDepth(pixel);
     outputDepth = depth;
     outputDetail = float2(currentLuma, 0);
@@ -547,14 +572,14 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
             // current geometry coverage blends without Catmull-Rom ringing.
             if (!all(animated))
             {
-                return Color.SampleLevel(LinearClamp, source, 0);
+                return bilinearCurrent;
             }
-            return current;
+            return Reconstruct(source);
         }
     }
     if (Parameters.x < .5)
     {
-        return current;
+        return Reconstruct(source);
     }
 
     bool subpixelAA = Parameters.z > .5;
@@ -569,6 +594,9 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     float3 centerColor = neighborhood.CenterColor;
     float4 cardinalLuma = neighborhood.CardinalLuma;
     float4 cardinalDepth = neighborhood.CardinalDepth;
+    float centerLumaY = ToY(centerColor).x;
+    float highFrequency = max(abs(2 * centerLumaY - cardinalLuma.x - cardinalLuma.y),
+                              abs(2 * centerLumaY - cardinalLuma.z - cardinalLuma.w));
 
     // 速度には投影ジッターを含め、履歴はジッターなしで保存する。
     float2 motion = Velocity.Load(int3(velocityPixel, 0)).zw;
@@ -589,7 +617,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     float2 oldUv = uv - motion + Jitter.xy - Jitter.zw;
     if (!all(isfinite(motion)) || any(oldUv <= 0) || any(oldUv >= 1))
     {
-        return current;
+        return Reconstruct(source);
     }
     float motionPixels = length((motion - Jitter.xy + Jitter.zw) * Extent.zw);
     float reactive = 0;
@@ -613,18 +641,21 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     const float4 historyTexel = History.Load(int3(historyPixel, 0));
     if (IsCurrentFrameMaterial(historyTexel.a))
     {
-        return current;
+        return Reconstruct(source);
     }
     // アニメーションするマテリアルは、深度も速度も静止した面と同じに見える。
     // 前フレームの再構築輝度との差で実際の色変化を検出し、履歴を長く保つ経路（静止平面の高速経路、
     // 細部の保護、広げたクリップ、細い形状の保持）から外す。外さないとクリップされない履歴が残りゴーストになる。
+    float2 historyPosition = oldUv * Extent.zw - .5;
+    bool alignedHistory = all(abs(historyPosition - round(historyPosition)) < .001);
     float2 previousDetail = 0;
     uint previousHistoryState = 0;
     float shadingChange = 0;
     float animation = 0;
     if (subpixelAA)
     {
-        previousDetail = DetailHistory.SampleLevel(LinearClamp, oldUv, 0);
+        previousDetail = alignedHistory ? DetailHistory.Load(int3(historyPixel, 0))
+                                        : DetailHistory.SampleLevel(LinearClamp, oldUv, 0);
         previousHistoryState = DecodeHistoryState(historyTexel.a);
         // YCoCg の範囲から Rec.709 輝度の幅の上限を求める（L = Y + .0702 Co + .2152 Cg）。
         const float3 rawRange = neighborhood.RawMaximumColor - neighborhood.RawMinimumColor;
@@ -689,20 +720,20 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     float4 world = mul(float4(source * float2(2, -2) + float2(-1, 1), outputDepth, 1), InvCurrent);
     if (depth > 0 && world.w <= 0)
     {
-        return current;
+        return Reconstruct(source);
     }
     // 背景は w = 0 の方向のまま再投影し、カメラ移動による視差を与えない。
     float4 previous = mul(world, Previous);
     if (previous.w <= 0 || !all(isfinite(previous.zw)))
     {
-        return current;
+        return Reconstruct(source);
     }
     if (depth > 0)
     {
         expected = previous.z / previous.w;
         if (expected <= 0 || expected > 1 || !isfinite(expected))
         {
-            return current;
+            return Reconstruct(source);
         }
     }
 #endif
@@ -724,7 +755,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
                 float smallestScale = min(Extent.x / Extent.z, Extent.y / Extent.w);
                 float confidenceDecay = lerp(.72, .6, saturate((smallestScale - .15) / .05));
                 outputDetail.y = sign(thinMarker) * (1 + confidence * confidenceDecay);
-                return float4(lerp(current.rgb, retained.rgb, .8), current.a);
+                return float4(lerp(Reconstruct(source).rgb, retained.rgb, .8), bilinearCurrent.a);
             }
         }
     }
@@ -745,12 +776,12 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     }
     if (!depthMatches)
     {
-        return current;
+        return Reconstruct(source);
     }
-    float4 history = ReconstructHistory(oldUv, historyTexel);
+    float4 history = ReconstructHistory(oldUv, historyTexel, alignedHistory);
     if (!all(isfinite(history)))
     {
-        return current;
+        return Reconstruct(source);
     }
     float detailProtection = 0;
     float detailLock = 0;
@@ -855,7 +886,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
             // A sustained uniform neighborhood is evidence that it has actually disappeared.
             if (quietFrames >= 10)
             {
-                return current;
+                return Reconstruct(source);
             }
             uint observations = historyState >> 4;
             float2 sampleOffset = ((float2(pixel) + .5) / Extent.xy - source) * Extent.zw;
@@ -866,7 +897,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
             float update = lerp(.40, .05, convergence) * confidence;
             observations = min(observations + (confidence > .30 ? 1u : 0u), 9u);
             outputHistoryState = ((observations << 4) | (quietFrames + 1u)) / 255.0;
-            return float4(lerp(history.rgb, centerColor, update), current.a);
+            return float4(lerp(history.rgb, centerColor, update), bilinearCurrent.a);
         }
     }
     float3 historyY = ToY(history.rgb);
@@ -921,7 +952,15 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     currentWeight = max(currentWeight, .3 * animation);
     float historyLimit = (1 - reactive) * exp2(-motionPixels * .04);
     float weight = (1 - currentWeight) * historyLimit;
-    float3 temporalSample = lerp(current.rgb, centerColor, stillness * (1 - animation));
+    const float centerBlend = stillness * (1 - animation);
+    // 静止画素では centerBlend がほぼ 1.0 になり、5 タップ Catmull-Rom の寄与は 0.01 未満になる。
+    // 実際に空間再構築色を使う画素だけ Reconstruct(source) を実行してテクスチャ参照を大幅に削減する。
+    float4 current = bilinearCurrent;
+    [branch] if (centerBlend < .98f)
+    {
+        current = Reconstruct(source);
+    }
+    float3 temporalSample = lerp(current.rgb, centerColor, centerBlend);
 #if TSR_NEURAL_ASSIST
     // Keep depth rejection, thin-geometry retention and the static fast path
     // authoritative. Reuse the spatial reconstruction for AA on candidate edges.

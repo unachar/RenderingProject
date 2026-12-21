@@ -62,7 +62,16 @@ namespace
         }
         const auto& view = g_DynamicEmissionView;
         MaterialGraphGpu::DynamicEmissionRequest request;
-        request.Key = (static_cast<uint64_t>(entity) << 32) | static_cast<uint64_t>(slot & 0xFFFFFFFFu);
+        // 視点に依存しない動的発光はマテリアルアセット単位で共有し、同一マテリアルを持つ複数オブジェクトの重複ベイクを省く。
+        constexpr uint64_t kSharedMaterialKeyBit = 1ull << 62;
+        if (emission.UsesView)
+        {
+            request.Key = (static_cast<uint64_t>(entity) << 32) | static_cast<uint64_t>(slot & 0xFFFFFFFFu);
+        }
+        else
+        {
+            request.Key = kSharedMaterialKeyBit | static_cast<uint64_t>(handle);
+        }
         request.Program = emission.Program;
         request.ProgramHash = emission.Hash;
         request.UsesTime = emission.UsesTime;
@@ -115,9 +124,10 @@ namespace
             return;
         }
         MaterialGraphGpu::DynamicEmissionRequest request;
-        // 発光の動的ベイクと同じエンティティ + スロットでも別のテクスチャにするため、最上位ビットを立てる
+        // 不透明度マスクは視点非依存のためマテリアルアセット単位で共有し、発光キーと分離するため最上位ビットを立てる。
         constexpr uint64_t kOpacityKeyBit = 1ull << 63;
-        request.Key = kOpacityKeyBit | (static_cast<uint64_t>(entity) << 32) | static_cast<uint64_t>(slot & 0xFFFFFFFFu);
+        constexpr uint64_t kSharedMaterialKeyBit = 1ull << 62;
+        request.Key = kOpacityKeyBit | kSharedMaterialKeyBit | static_cast<uint64_t>(handle);
         request.BakeMode = MaterialGraphGpu::Mode::DynamicOpacity;
         request.Program = opacity.Program;
         request.ProgramHash = opacity.Hash;

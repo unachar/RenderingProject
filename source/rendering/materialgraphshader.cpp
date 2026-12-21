@@ -907,12 +907,29 @@ namespace MaterialGraphGpu
             it = s.Pending.erase(it);
         }
         std::vector<DynamicEntry*> dynamics;
+        DynamicEntry* deferredRefresh = nullptr;
         for (auto& [key, entry] : s.Dynamic)
         {
-            if (entry.LastFrame == frame && (!entry.Ready || entry.Upload || entry.PendingHash != entry.InputHash))
+            if (entry.LastFrame != frame)
+            {
+                continue;
+            }
+            if (!entry.Ready || entry.Upload)
             {
                 dynamics.push_back(&entry);
             }
+            else if (entry.PendingHash != entry.InputHash)
+            {
+                // 定常更新は 1 フレームあたり最も古い 1 件だけに分散し、同フレーム集中スパイクを抑える。
+                if (!deferredRefresh || entry.LastBake < deferredRefresh->LastBake)
+                {
+                    deferredRefresh = &entry;
+                }
+            }
+        }
+        if (deferredRefresh)
+        {
+            dynamics.push_back(deferredRefresh);
         }
         if (draws.empty() && jobs.empty() && dynamics.empty())
         {
@@ -1036,56 +1053,86 @@ namespace MaterialGraphGpu
         commands->SetPipelineState(s.Pipeline.Get());
 
         // ---- 発光の動的ベイク（GI / 反射 / Lumen が読む発光テクスチャを焼き直す）
-        for (auto* entry : dynamics)
+        if (!dynamics.empty())
         {
-            // 焼いていない間の状態。発光は PIXEL_SHADER_RESOURCE（RayReflections の前提）。
-            // 不透明度マスクは MegaLights / DXR の影（コンピュート）でも読むので、マテリアルのテクスチャと同じ両方の状態
-            D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            if (entry->Constants.Mode == static_cast<uint32_t>(Mode::DynamicOpacity))
+            struct DynamicBakeTarget
             {
-                readState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            }
-            bool created = false;
-            if (!entry->Texture)
+                DynamicEntry* Entry = nullptr;
+                D3D12_RESOURCE_STATES ReadState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            };
+            std::vector<DynamicBakeTarget> targets;
+            targets.reserve(dynamics.size());
+            std::vector<D3D12_RESOURCE_BARRIER> enterBarriers;
+            enterBarriers.reserve(dynamics.size());
+            std::vector<D3D12_RESOURCE_BARRIER> exitBarriers;
+            exitBarriers.reserve(dynamics.size());
+
+            for (auto* entry : dynamics)
             {
-                const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-                const UINT resolution = entry->Constants.Resolution;
-                auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT, resolution, resolution, 1, 1);
-                desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-                entry->Uav = EditorDescriptors::Allocate();
-                if (!entry->Uav ||
-                    FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                           D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), nullptr,
-                                                           IID_PPV_ARGS(&entry->Texture))))
+                // 焼いていない間の状態。発光は PIXEL_SHADER_RESOURCE（RayReflections の前提）。
+                // 不透明度マスクは MegaLights / DXR の影（コンピュート）でも読むので、マテリアルのテクスチャと同じ両方の状態
+                D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                if (entry->Constants.Mode == static_cast<uint32_t>(Mode::DynamicOpacity))
                 {
-                    entry->Texture.Reset();
-                    entry->Uav.reset();
-                    continue;
+                    readState =
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 }
-                entry->Texture->SetName(L"MaterialGraphDynamicEmission");
-                D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-                uavDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-                uavDesc.Texture2DArray.ArraySize = 1;
-                device->CreateUnorderedAccessView(entry->Texture.Get(), nullptr, &uavDesc, entry->Uav->Cpu);
-                created = true;
+                bool created = false;
+                if (!entry->Texture)
+                {
+                    const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+                    const UINT resolution = entry->Constants.Resolution;
+                    auto desc =
+                        CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT, resolution, resolution, 1, 1);
+                    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    entry->Uav = EditorDescriptors::Allocate();
+                    if (!entry->Uav ||
+                        FAILED(device->CreateCommittedResource(
+                            &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                            D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), nullptr,
+                            IID_PPV_ARGS(&entry->Texture))))
+                    {
+                        entry->Texture.Reset();
+                        entry->Uav.reset();
+                        continue;
+                    }
+                    entry->Texture->SetName(L"MaterialGraphDynamicEmission");
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+                    uavDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    uavDesc.Texture2DArray.ArraySize = 1;
+                    device->CreateUnorderedAccessView(entry->Texture.Get(), nullptr, &uavDesc, entry->Uav->Cpu);
+                    created = true;
+                }
+                if (!created)
+                {
+                    enterBarriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
+                        entry->Texture.Get(), readState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                }
+                exitBarriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
+                    entry->Texture.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, readState));
+                targets.push_back({entry, readState});
             }
-            if (!created)
+
+            if (!enterBarriers.empty())
             {
-                auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(
-                    entry->Texture.Get(), readState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(1, &barrier);
+                commands->ResourceBarrier(static_cast<UINT>(enterBarriers.size()), enterBarriers.data());
             }
-            commands->SetComputeRootDescriptorTable(3, entry->Uav->Gpu);
-            commands->SetComputeRoot32BitConstants(0, sizeof(GpuConstants) / 4, &entry->Constants, 0);
-            const UINT groups = (entry->Constants.Resolution + 7u) / 8u;
-            commands->Dispatch(groups, groups, 1);
-            auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(
-                entry->Texture.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, readState);
-            commands->ResourceBarrier(1, &barrier);
-            entry->InputHash = entry->PendingHash;
-            entry->Ready = true;
-            ++entry->Revision;
+            for (const auto& target : targets)
+            {
+                auto* entry = target.Entry;
+                commands->SetComputeRootDescriptorTable(3, entry->Uav->Gpu);
+                commands->SetComputeRoot32BitConstants(0, sizeof(GpuConstants) / 4, &entry->Constants, 0);
+                const UINT groups = (entry->Constants.Resolution + 7u) / 8u;
+                commands->Dispatch(groups, groups, 1);
+                entry->InputHash = entry->PendingHash;
+                entry->Ready = true;
+                ++entry->Revision;
+            }
+            if (!exitBarriers.empty())
+            {
+                commands->ResourceBarrier(static_cast<UINT>(exitBarriers.size()), exitBarriers.data());
+            }
         }
 
         // ---- ベイク / ノードを焼く

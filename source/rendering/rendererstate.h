@@ -59,6 +59,8 @@ class RendererState
     static UINT m_FrameIndex;
     static UINT m_Width;
     static UINT m_Height;
+    static UINT m_OutputWidth;
+    static UINT m_OutputHeight;
     static UINT m_SceneWidth;
     static UINT m_SceneHeight;
     static float m_ResolutionScale;

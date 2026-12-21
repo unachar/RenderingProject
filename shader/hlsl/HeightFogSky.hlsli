@@ -100,8 +100,7 @@ float HeightFogCloudTap(inout CloudShaftPath path, float3 start, float3 span, fl
         [branch] if (w > 0) grid = CloudShaftColumnVisibility(coord, path.relativeSpacing, w);
         if (w >= 1) return grid;
     }
-    // 9/10 点の格子から外れる時も直接追跡は最大 8 点。等距離のアンカーを残すと
-    // 濃霧の全サンプルが同じ遠方の雲影になってしまう。受光点と同じ測度で補間する。
+    // 格子から外れる時も直接追跡は最大 4 点に抑え、受光点と同じ測度で滑らかに補間する。
     // どちらの座標も単調増加するので、混ぜても一度通過したセルへ戻らない。
     float q = 0;
     if (path.count > 1)
@@ -109,9 +108,9 @@ float HeightFogCloudTap(inout CloudShaftPath path, float3 start, float3 span, fl
         float coord = (oldT - path.active.x) / max(path.active.y - path.active.x, 1e-7f);
         [branch] if (blend > 0)
             coord = lerp(coord, (u - activeMass.x) / max(activeMass.y - activeMass.x, 1e-7f), blend);
-        q = clamp(coord * 8.0f - 0.5f, 0.0f, 7.0f);
+        q = clamp(coord * 4.0f - 0.5f, 0.0f, 3.0f);
     }
-    int cell = min((int)q, 6);
+    int cell = min((int)q, 2);
     [branch] if (path.count == 1 || cell != path.cell)
     {
         bool advance = cell == path.cell + 1;
@@ -121,7 +120,7 @@ float HeightFogCloudTap(inout CloudShaftPath path, float3 start, float3 span, fl
             float3 source = p;
             if (path.count > 1)
             {
-                float k = (cell + j + 0.5f) * 0.125f;
+                float k = (cell + j + 0.5f) * 0.25f;
                 source = path.start + path.span * k;
                 [branch] if (blend > 0)
                 {
@@ -146,7 +145,7 @@ float HeightFogCloudVisibility(float3 start, float3 ray, float lengthToEnd, floa
     if (sun.y <= 0.0f) return 0.0f;
     if (start.y >= CloudHeightBounds().y && ray.y >= 0.0f) return 1.0f;
 
-    int count = CloudSunGridMatches(sun) ? clamp((int)CloudSunSampling.z / 4, 8, 10) : 8;
+    int count = CloudSunGridMatches(sun) ? clamp((int)CloudSunSampling.z / 6, 4, 6) : 4;
     float3 span = ray * lengthToEnd;
     CloudShaftPath path = PrepareCloudShaftPath(start, start + span, sun, count);
     if (path.count == 0) return 1;

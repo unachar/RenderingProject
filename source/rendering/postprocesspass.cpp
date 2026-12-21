@@ -139,9 +139,11 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
     // OCIO is initialized explicitly by consumers of its CPU/GPU transforms.
     // The editor output does not use those transforms yet; exposure is already
     // applied by the final shader and must not reload an OCIO config each frame.
+    const UINT outputWidth = GraphicsDevice::GetOutputWidth();
+    const UINT outputHeight = GraphicsDevice::GetOutputHeight();
     const uint64_t historyConfiguration =
         static_cast<uint64_t>(m_AntiAliasingMode) |
-        (static_cast<uint64_t>(ResolveUpscaleMode(m_SceneWidth, m_SceneHeight, m_Width, m_Height)) << 8) |
+        (static_cast<uint64_t>(ResolveUpscaleMode(m_SceneWidth, m_SceneHeight, outputWidth, outputHeight)) << 8) |
         (uint64_t(TemporalUpscaler::IsInputTaaEnabled()) << 16);
     g_CurrentTaaState = TemporalHistory::Context::Capture(Camera::GetCameraEntity(), m_SceneWidth, m_SceneHeight,
                                                           historyConfiguration, ImGuiManager::GetExposure());
@@ -171,6 +173,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
         }
 
         m_CommandList->OMSetRenderTargets(1, &targetRtv, FALSE, nullptr);
+        RenderFrame::SetDescriptorHeap();
         m_CommandList->SetPipelineState(pso);
         m_CommandList->SetGraphicsRootSignature(m_PostProcessRootSignature.Get());
         m_CommandList->SetGraphicsRootDescriptorTable(23,
@@ -189,8 +192,6 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
         m_CommandList->SetGraphicsRootDescriptorTable(
             38, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
                                               RendererState::g_kTEXTURE_SRV_START_INDEX, m_CbvIncrementSize));
-
-        RenderFrame::SetDescriptorHeap();
 
         D3D12_GPU_VIRTUAL_ADDRESS constantAddress = 0;
         if (m_pPostProcessCbvDataBegin)
@@ -356,15 +357,6 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             m_GBufferTargets[atmosphereIndex].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_RENDER_TARGET);
         m_CommandList->ResourceBarrier(1, &atmosphereToRt);
-        const float atmosphereClear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-        m_CommandList->ClearRenderTargetView(m_GBufferRtvHandles[atmosphereIndex], atmosphereClear, 0, nullptr);
-        const D3D12_RESOURCE_DESC atmosphereDesc = m_GBufferTargets[atmosphereIndex]->GetDesc();
-        const CD3DX12_VIEWPORT atmosphereViewport(0.0f, 0.0f, static_cast<float>(atmosphereDesc.Width),
-                                                  static_cast<float>(atmosphereDesc.Height));
-        const CD3DX12_RECT atmosphereScissor(0, 0, static_cast<LONG>(atmosphereDesc.Width),
-                                             static_cast<LONG>(atmosphereDesc.Height));
-        m_CommandList->RSSetViewports(1, &atmosphereViewport);
-        m_CommandList->RSSetScissorRects(1, &atmosphereScissor);
         // フロクセルボリュームはピクセル単位の大気レイマーチを置き換える。クリア済みターゲットは
         // 入射散乱なし、透過率1を表す。実際の適用はライティング後に行う。
         // フロクセルが有効でも、その先の高さフォグと遠景の大気のかすみは大気パスが描く
@@ -372,15 +364,29 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
         const bool planetGlobeActive = ProceduralScene::WantsGpuGlobe();
         const bool planetAtmosphereActive =
             planetGlobeActive && UnifiedField::PlanetGlobe::GetSettings().EnableAtmosphere;
-        if (!planetAtmosphereActive &&
-            (!AdvancedEffects::IsFroxelFogActive() || HeightFogShader::NeedsDistantMedia(Atmosphere::GetParameters())))
+        const bool drawAtmosphere =
+            !planetAtmosphereActive &&
+            (!AdvancedEffects::IsFroxelFogActive() || HeightFogShader::NeedsDistantMedia(Atmosphere::GetParameters()));
+        if (drawAtmosphere)
         {
+            const D3D12_RESOURCE_DESC atmosphereDesc = m_GBufferTargets[atmosphereIndex]->GetDesc();
+            const CD3DX12_VIEWPORT atmosphereViewport(0.0f, 0.0f, static_cast<float>(atmosphereDesc.Width),
+                                                      static_cast<float>(atmosphereDesc.Height));
+            const CD3DX12_RECT atmosphereScissor(0, 0, static_cast<LONG>(atmosphereDesc.Width),
+                                                 static_cast<LONG>(atmosphereDesc.Height));
+            m_CommandList->RSSetViewports(1, &atmosphereViewport);
+            m_CommandList->RSSetScissorRects(1, &atmosphereScissor);
             RenderProfiler::ScopedEvent profile("Atmosphere", m_CommandList.Get());
             DrawFullscreenPass(atmospherePso, m_GBufferRtvHandles[atmosphereIndex],
                                m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)], 1.0f, 1.0f, 1.35f);
+            m_CommandList->RSSetViewports(1, &m_Viewport);
+            m_CommandList->RSSetScissorRects(1, &m_ScissorRect);
         }
-        m_CommandList->RSSetViewports(1, &m_Viewport);
-        m_CommandList->RSSetScissorRects(1, &m_ScissorRect);
+        else
+        {
+            const float atmosphereClear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            m_CommandList->ClearRenderTargetView(m_GBufferRtvHandles[atmosphereIndex], atmosphereClear, 0, nullptr);
+        }
         D3D12_RESOURCE_BARRIER atmosphereToSrv = CD3DX12_RESOURCE_BARRIER::Transition(
             m_GBufferTargets[atmosphereIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -410,8 +416,6 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                               AdvancedEffects::IsFroxelFogActive());
         }
         m_CommandList->ResourceBarrier(1, &toSceneRt);
-        m_CommandList->ClearRenderTargetView(GetRenderTargetRtvHandle(RenderTargetType::Scene), m_kSceneClearColor, 0,
-                                             nullptr);
 
         // マテリアル対応の DXR 影レイ（アルファテスト / 透過率）は、ライティング中に頂点・インデックス・テクスチャを読む。
         // RayReflections などが同じバッファを遷移させるので、読み取り状態はこのライティングの間だけにする。
@@ -584,8 +588,6 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
         GetRenderTarget(RenderTargetType::PostProcess).Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         D3D12_RESOURCE_STATE_RENDER_TARGET);
     m_CommandList->ResourceBarrier(1, &postToRt);
-    m_CommandList->ClearRenderTargetView(GetRenderTargetRtvHandle(RenderTargetType::PostProcess), m_kSceneClearColor, 0,
-                                         nullptr);
     m_CommandList->RSSetViewports(1, &m_Viewport);
     m_CommandList->RSSetScissorRects(1, &m_ScissorRect);
     {
@@ -618,8 +620,8 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     m_CommandList->ResourceBarrier(1, &postToSrv);
 
-    const bool needsUpscale = m_SceneWidth != m_Width || m_SceneHeight != m_Height;
-    const UpscaleMode upscaleMode = ResolveUpscaleMode(m_SceneWidth, m_SceneHeight, m_Width, m_Height);
+    const bool needsUpscale = m_SceneWidth != outputWidth || m_SceneHeight != outputHeight;
+    const UpscaleMode upscaleMode = ResolveUpscaleMode(m_SceneWidth, m_SceneHeight, outputWidth, outputHeight);
 
     D3D12_GPU_DESCRIPTOR_HANDLE upscaleSourceSrv = GetRenderTargetSrvHandle(RenderTargetType::PostProcess);
     ID3D12Resource* upscaleSource = GetRenderTarget(RenderTargetType::PostProcess).Get();
@@ -656,8 +658,6 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                 GetRenderTarget(RenderTargetType::PreUpscaleAa).Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_RENDER_TARGET);
             m_CommandList->ResourceBarrier(1, &preAaToRt);
-            m_CommandList->ClearRenderTargetView(GetRenderTargetRtvHandle(RenderTargetType::PreUpscaleAa),
-                                                 m_kSceneClearColor, 0, nullptr);
             m_CommandList->OMSetRenderTargets(1, &GetRenderTargetRtvHandle(RenderTargetType::PreUpscaleAa), FALSE,
                                               nullptr);
             m_CommandList->SetPipelineState(aaPso);
@@ -772,23 +772,35 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             m_GBufferTargets[static_cast<UINT>(GBufferType::VELOCITY)].Get(),
             TransparencyEffects::GetReactiveRevealage(), baseColor, editorScene, ImGuiManager::GetExposure(),
             sharpnessStops >= 0.0f && SpatialUpscaler::IsRcasReady() ? &sharpen : nullptr);
+        const bool runDisplayDetail = TemporalUpscaler::DisplayMaterialDetail();
+        bool editorSceneInUav = false;
         if (tsrRendered && sharpen.Heap)
         {
             RenderProfiler::ScopedEvent profile("TSR Sharpen (RCAS)", m_CommandList.Get());
             D3D12_RESOURCE_BARRIER editorToUav = CD3DX12_RESOURCE_BARRIER::Transition(
                 editorScene, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             m_CommandList->ResourceBarrier(1, &editorToUav);
-            tsrRendered = SpatialUpscaler::ExecuteRcas(m_CommandList.Get(), sharpen, m_Width, m_Height, sharpnessStops);
-            swap(editorToUav.Transition.StateBefore, editorToUav.Transition.StateAfter);
-            m_CommandList->ResourceBarrier(1, &editorToUav);
+            tsrRendered =
+                SpatialUpscaler::ExecuteRcas(m_CommandList.Get(), sharpen, outputWidth, outputHeight, sharpnessStops);
+            if (tsrRendered && runDisplayDetail)
+            {
+                // 後続の Display Material Detail も UAV として書き込むため、間の SRV 往復遷移を省く。
+                editorSceneInUav = true;
+            }
+            else
+            {
+                swap(editorToUav.Transition.StateBefore, editorToUav.Transition.StateAfter);
+                m_CommandList->ResourceBarrier(1, &editorToUav);
+            }
         }
-        if (tsrRendered && TemporalUpscaler::DisplayMaterialDetail())
+        if (tsrRendered && runDisplayDetail)
         {
             // 明滅する浅い角度の面とアニメーションする面を表示画素の位置で再評価する。
             // シャープン後に足すので、足した細部は RCAS で強調されない。
             GPUDrivenRenderer::DisplayMaterialDetailInputs detail;
             detail.Output = editorScene;
-            detail.OutputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            detail.OutputState = editorSceneInUav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                                                  : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             detail.TsrHistory = TemporalUpscaler::GetLatestHistoryColor();
             detail.TsrDetailHistory = TemporalUpscaler::GetLatestDetailHistory();
             detail.TsrPreviousHistory = TemporalUpscaler::GetPreviousHistoryColor();
@@ -807,6 +819,12 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             detail.Strength = TemporalUpscaler::DisplayMaterialDetailStrength();
             detail.Exposure = static_cast<float>(ImGuiManager::GetExposure());
             GPUDrivenRenderer::ResolveDisplayMaterialDetail(m_CommandList.Get(), detail);
+        }
+        if (editorSceneInUav)
+        {
+            const auto editorToSrv = CD3DX12_RESOURCE_BARRIER::Transition(
+                editorScene, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            m_CommandList->ResourceBarrier(1, &editorToSrv);
         }
         ++m_TaaFrameIndex;
         RenderFrame::SetDescriptorHeap();
@@ -837,8 +855,9 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             // RCAS でスクラッチ → EditorScene へ書く。コピーは増えない（RCAS が出力を兼ねる）。
             const float sharpnessStops = DlssUpscaler::GetSharpnessStops();
             ID3D12Resource* sharpenScratch =
-                sharpnessStops >= 0.0f ? SpatialUpscaler::GetSharpenScratch(m_Width, m_Height, m_SceneColorFormat)
-                                       : nullptr;
+                sharpnessStops >= 0.0f
+                    ? SpatialUpscaler::GetSharpenScratch(outputWidth, outputHeight, m_SceneColorFormat)
+                    : nullptr;
             if (sharpenScratch)
             {
                 const auto toUav = CD3DX12_RESOURCE_BARRIER::Transition(
@@ -863,8 +882,8 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                 if (dlssRendered)
                 {
                     RenderProfiler::ScopedEvent profile("DLSS Sharpen (RCAS)", m_CommandList.Get());
-                    dlssRendered = SpatialUpscaler::ExecuteRcas(m_CommandList.Get(), m_EditorSceneUavHandle, m_Width,
-                                                                m_Height, sharpnessStops);
+                    dlssRendered = SpatialUpscaler::ExecuteRcas(m_CommandList.Get(), m_EditorSceneUavHandle,
+                                                                outputWidth, outputHeight, sharpnessStops);
                 }
             }
             for (auto& barrier : barriers)
@@ -904,8 +923,6 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             GetRenderTarget(RenderTargetType::EditorScene).Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_RENDER_TARGET);
         m_CommandList->ResourceBarrier(1, &editorToRt);
-        m_CommandList->ClearRenderTargetView(GetRenderTargetRtvHandle(RenderTargetType::EditorScene),
-                                             m_kSceneClearColor, 0, nullptr);
         m_CommandList->RSSetViewports(1, &m_FullViewport);
         m_CommandList->RSSetScissorRects(1, &m_FullScissorRect);
 
@@ -925,6 +942,11 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                                                                     GetPostProcessFrameOffset());
             m_CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             m_CommandList->DrawInstanced(3, 1, 0, 0);
+        }
+        else
+        {
+            m_CommandList->ClearRenderTargetView(GetRenderTargetRtvHandle(RenderTargetType::EditorScene),
+                                                 m_kSceneClearColor, 0, nullptr);
         }
         D3D12_RESOURCE_BARRIER editorToSrv = CD3DX12_RESOURCE_BARRIER::Transition(
             GetRenderTarget(RenderTargetType::EditorScene).Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -946,7 +968,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             {
                 upscalerLabel = "FSR 1 EASU + RCAS";
             }
-            else if (SpatialUpscaler::NisPassCount(m_SceneWidth, m_SceneHeight, m_Width, m_Height) > 1)
+            else if (SpatialUpscaler::NisPassCount(m_SceneWidth, m_SceneHeight, outputWidth, outputHeight) > 1)
             {
                 upscalerLabel = "NVIDIA Image Scaling (multi-pass)";
             }
@@ -957,7 +979,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             RenderProfiler::ScopedEvent profile(upscalerLabel, m_CommandList.Get());
             SpatialUpscaler::Execute(m_CommandList.Get(), upscaleSourceSrv,
                                      GetRenderTarget(RenderTargetType::EditorScene).Get(), m_EditorSceneUavHandle,
-                                     m_SceneWidth, m_SceneHeight, m_Width, m_Height, upscaleMode, upscaleSource,
+                                     m_SceneWidth, m_SceneHeight, outputWidth, outputHeight, upscaleMode, upscaleSource,
                                      GetRenderTargetSrvHandle(RenderTargetType::EditorScene));
         }
         barriers[0] = CD3DX12_RESOURCE_BARRIER::Transition(
@@ -1018,10 +1040,12 @@ void PostProcessPass::ApplyAntiAliasing()
     {
         return;
     }
-    const bool nativeResolution = m_SceneWidth == m_Width && m_SceneHeight == m_Height;
+    const UINT outputWidth = GraphicsDevice::GetOutputWidth();
+    const UINT outputHeight = GraphicsDevice::GetOutputHeight();
+    const bool nativeResolution = m_SceneWidth == outputWidth && m_SceneHeight == outputHeight;
     const bool usesPreUpscaleAa =
         !nativeResolution &&
-        ResolveUpscaleMode(m_SceneWidth, m_SceneHeight, m_Width, m_Height) != UpscaleMode::Bilateral;
+        ResolveUpscaleMode(m_SceneWidth, m_SceneHeight, outputWidth, outputHeight) != UpscaleMode::Bilateral;
     if (usesPreUpscaleAa)
     {
 
@@ -1094,8 +1118,8 @@ void PostProcessPass::ApplyAntiAliasing()
             float rcpHeight;
         } cb;
 
-        cb.rcpWidth = 1.0f / (float)m_Width;
-        cb.rcpHeight = 1.0f / (float)m_Height;
+        cb.rcpWidth = 1.0f / static_cast<float>(outputWidth);
+        cb.rcpHeight = 1.0f / static_cast<float>(outputHeight);
         m_CommandList->SetGraphicsRoot32BitConstants(4, 2, &cb, 0);
     }
     else if (mode == AntiAliasingMode::TAA)
@@ -1126,8 +1150,8 @@ void PostProcessPass::ApplyAntiAliasing()
         float cbData[21] = {};
         memcpy(cbData, &prevViewProj, 64);
         cbData[16] = 0.90f;
-        cbData[17] = 1.0f / (float)m_Width;
-        cbData[18] = 1.0f / (float)m_Height;
+        cbData[17] = 1.0f / static_cast<float>(outputWidth);
+        cbData[18] = 1.0f / static_cast<float>(outputHeight);
         cbData[19] = static_cast<float>(historyValid);
         cbData[20] = static_cast<float>(m_RenderMode == RenderMode::DEFERRED);
         m_CommandList->SetGraphicsRoot32BitConstants(4, _countof(cbData), cbData, 0);

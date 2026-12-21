@@ -8,6 +8,7 @@
 #include "psomanager.h"
 #include "postprocessmaterial.h"
 #include "renderersettings.h"
+#include "temporalupscaler.h"
 
 void RenderConfiguration::Resize(UINT width, UINT height)
 {
@@ -71,12 +72,16 @@ void RenderConfiguration::Resize(UINT width, UINT height)
         rtvHandle.Offset(1, rtvSize);
     }
 
-    UINT sceneWidth = max((UINT)roundf(width * m_ResolutionScale), 1u);
-    UINT sceneHeight = max((UINT)roundf(height * m_ResolutionScale), 1u);
+    const UINT outputWidth = TemporalUpscaler::ResolveOutputWidth(width);
+    const UINT outputHeight = TemporalUpscaler::ResolveOutputHeight(height);
+    const UINT sceneWidth = max((UINT)roundf(outputWidth * m_ResolutionScale), 1u);
+    const UINT sceneHeight = max((UINT)roundf(outputHeight * m_ResolutionScale), 1u);
+    const UINT depthWidth = (std::max)(width, (std::max)(outputWidth, sceneWidth));
+    const UINT depthHeight = (std::max)(height, (std::max)(outputHeight, sceneHeight));
     D3D12_RESOURCE_DESC depthDesc{};
     depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    depthDesc.Width = width;
-    depthDesc.Height = height;
+    depthDesc.Width = depthWidth;
+    depthDesc.Height = depthHeight;
     depthDesc.DepthOrArraySize = 1;
     depthDesc.MipLevels = 1;
     depthDesc.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -124,13 +129,15 @@ void RenderConfiguration::Resize(UINT width, UINT height)
 
     m_Width = width;
     m_Height = height;
+    m_OutputWidth = outputWidth;
+    m_OutputHeight = outputHeight;
     m_SceneWidth = sceneWidth;
     m_SceneHeight = sceneHeight;
 
     m_Viewport = CD3DX12_VIEWPORT(0.0f, 0.0f, (float)m_SceneWidth, (float)m_SceneHeight);
     m_ScissorRect = CD3DX12_RECT(0, 0, m_SceneWidth, m_SceneHeight);
-    m_FullViewport = CD3DX12_VIEWPORT(0.0f, 0.0f, (float)m_Width, (float)m_Height);
-    m_FullScissorRect = CD3DX12_RECT(0, 0, m_Width, m_Height);
+    m_FullViewport = CD3DX12_VIEWPORT(0.0f, 0.0f, (float)m_OutputWidth, (float)m_OutputHeight);
+    m_FullScissorRect = CD3DX12_RECT(0, 0, m_OutputWidth, m_OutputHeight);
 
     RenderTargets::CreateSceneRenderTarget();
 }
@@ -229,16 +236,29 @@ void RenderConfiguration::ApplyPendingResolutionScale()
     {
         SetResolutionScale(minimumScale);
     }
-    if (!m_HasPendingResolutionScale)
+
+    float targetScale = m_ResolutionScale;
+    if (m_HasPendingResolutionScale)
     {
+        targetScale = m_PendingResolutionScale;
+    }
+
+    if (m_Width == 0 || m_Height == 0)
+    {
+        m_ResolutionScale = targetScale;
+        m_HasPendingResolutionScale = false;
         return;
     }
 
-    const UINT sceneWidth = max((UINT)roundf(m_Width * m_PendingResolutionScale), 1u);
-    const UINT sceneHeight = max((UINT)roundf(m_Height * m_PendingResolutionScale), 1u);
-    if (sceneWidth == m_SceneWidth && sceneHeight == m_SceneHeight)
+    const UINT outputWidth = TemporalUpscaler::ResolveOutputWidth(m_Width);
+    const UINT outputHeight = TemporalUpscaler::ResolveOutputHeight(m_Height);
+    const UINT sceneWidth = max((UINT)roundf(outputWidth * targetScale), 1u);
+    const UINT sceneHeight = max((UINT)roundf(outputHeight * targetScale), 1u);
+    const bool outputChanged = outputWidth != m_OutputWidth || outputHeight != m_OutputHeight;
+    const bool sceneChanged = sceneWidth != m_SceneWidth || sceneHeight != m_SceneHeight;
+    if (!outputChanged && !sceneChanged)
     {
-        m_ResolutionScale = m_PendingResolutionScale;
+        m_ResolutionScale = targetScale;
         m_HasPendingResolutionScale = false;
         return;
     }
@@ -249,12 +269,20 @@ void RenderConfiguration::ApplyPendingResolutionScale()
         return;
     }
 
-    m_ResolutionScale = m_PendingResolutionScale;
+    m_ResolutionScale = targetScale;
     m_HasPendingResolutionScale = false;
+    m_OutputWidth = outputWidth;
+    m_OutputHeight = outputHeight;
     m_SceneWidth = sceneWidth;
     m_SceneHeight = sceneHeight;
     m_Viewport = CD3DX12_VIEWPORT(0.0f, 0.0f, (float)m_SceneWidth, (float)m_SceneHeight);
     m_ScissorRect = CD3DX12_RECT(0, 0, m_SceneWidth, m_SceneHeight);
+    m_FullViewport = CD3DX12_VIEWPORT(0.0f, 0.0f, (float)m_OutputWidth, (float)m_OutputHeight);
+    m_FullScissorRect = CD3DX12_RECT(0, 0, m_OutputWidth, m_OutputHeight);
+
+    const UINT depthWidth = (std::max)(m_Width, (std::max)(m_OutputWidth, m_SceneWidth));
+    const UINT depthHeight = (std::max)(m_Height, (std::max)(m_OutputHeight, m_SceneHeight));
+    RenderTargets::EnsureDepthBufferSize(depthWidth, depthHeight);
     RenderTargets::CreateSceneRenderTarget();
 }
 

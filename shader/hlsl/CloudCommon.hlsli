@@ -486,10 +486,10 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     float occupiedDistance = 0;
     const float extinction = max(CloudShape.w, 0.000001);
     const bool towardDisc = sunLit && dot(ray, sunDirection) > 0.9998;
-    // 層を横切る距離が厚みの 2 倍を超える角度では、4 点おきの探索で薄い雲を飛び越えやすい。
-    const bool allowSkipping = !towardDisc && abs(ray.y) >= 0.5;
+    // 粗探索の飛ばし幅は 2 ステップに抑え、雲に当たったら 1 点戻ることで薄い雲底を保ちつつ空の空間を速く進める。
+    const bool allowSkipping = !towardDisc && abs(ray.y) >= 0.15;
     // 太陽円盤は高輝度なので、通常の早期終了で残るわずかな透過率も光漏れになる。
-    const float cutoff = towardDisc ? 1e-6 : 0.001;
+    const float cutoff = towardDisc ? 1e-6 : 0.01;
     [loop] for (uint interval = 0; interval < intervalCount; ++interval)
     {
         float intervalStart = intervals[interval].x;
@@ -508,8 +508,7 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
         }
 #endif
         occupiedDistance += intervalLength;
-        // 粗い探索では 4 点おきに基本形状を調べ、雲に当たったら未評価の 3 点に戻る。
-        // 細かいステップは従来と同じ長さ（区間 / ステップ数）なので、密な部分の品質は落ちない。
+        // 粗い探索では 2 点おきに基本形状を調べ、雲に当たったら未評価の 1 点に戻る。
         // 遠くの薄い雲でも距離の加算誤差でサンプル数が変わらないよう整数で区間をたどる。
         const uint sampleCount = max(CLOUD_VIEW_STEPS, 1u);
         const float fineStep = intervalLength / float(sampleCount);
@@ -519,6 +518,7 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
         float cachedDensity = 0;
         bool fine = !allowSkipping;
         uint emptyRun = 0;
+        bool previousWasEmpty = true;
         [loop] while (sampleIndex < sampleCount)
         {
             float distance = intervalStart + (float(sampleIndex) + offset) * fineStep;
@@ -538,23 +538,23 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
                 ++steps;
                 if (densities.x < kCloudViewDensityThreshold && CloudQuality.z != 3)
                 {
+                    previousWasEmpty = true;
                     // 次の探索点が区間外なら、戻る機会がないので残りを順に調べる。
-                    if (sampleIndex + 4 >= sampleCount)
+                    if (sampleIndex + 2 >= sampleCount)
                     {
                         fine = true;
                         ++sampleIndex;
                         continue;
                     }
-                    sampleIndex += 4;
-                    skipped = 3;
+                    sampleIndex += 2;
+                    skipped = 1;
                     continue;
                 }
-                // 実際に飛ばした 3 点だけを戻す。細かい探索から切り替えた直後は再評価しない。
+                // 実際に飛ばした 1 点だけを戻す。細かい探索から切り替えた直後は再評価しない。
                 fine = true;
                 emptyRun = 0;
                 if (skipped != 0 || !detail)
                 {
-                    // 戻る距離は最大 3 点で、再び粗探索へ移る前（連続 6 点）に必ず同じ点へ戻る。
                     if (detail)
                     {
                         cachedIndex = sampleIndex;
@@ -569,8 +569,9 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
             float density = densities.y;
             if (density < kCloudViewDensityThreshold && CloudQuality.z != 3)
             {
+                previousWasEmpty = true;
                 // 連続して空なら粗い探索へ戻る
-                if (++emptyRun >= 6 && allowSkipping)
+                if (++emptyRun >= 4 && allowSkipping)
                 {
                     fine = false;
                 }
@@ -578,86 +579,161 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
                 continue;
             }
             emptyRun = 0;
-            float heightFraction = saturate((position.y - heightBounds.x) / layerThickness);
-            float3 solarIncident = 0;
-            float3 moonIncident = 0;
 
-            // 光マーチで光学的厚さを求め、散乱される光に変える。
-            float sunLight = 0;
-            float moonLight = 0;
-            [branch] if (sunLit)
+#ifndef CLOUD_MAX_SUBSTEPS
+#define CLOUD_MAX_SUBSTEPS 4u
+#endif
+            // 下から見上げたとき等に 1 ステップの光学的厚さ τ が大きくなると、
+            // 雲表面の薄い層を飛ばして水平スライス状の縞模様（等高線影）になる。
+            // 表面への侵入ステップと高光学厚さステップを適応的にサブ分割して密度と透過率を連続積分し、
+            // 重い太陽光・環境光の評価はステップ内の不透明度加重重心で 1 回だけ行う。
+            const float coarseTau = density * extinction * fineStep;
+            uint subSteps = 1u;
+            float subSpanStart = intervalStart + float(sampleIndex) * fineStep;
+            float subSpanLength = fineStep;
+            if (CloudQuality.z != 3 && CLOUD_MAX_SUBSTEPS > 1u && (previousWasEmpty || coarseTau > 0.45))
             {
-                float solarFraction = heightFraction;
-                float visibleDisc = 1;
-                [branch] if (nearHorizon)
+                uint desiredSubSteps = (uint)ceil(coarseTau / 0.45);
+                if (previousWasEmpty)
                 {
-                    float h = (position.y - ground) * metersPerUnit;
-                    solarFraction = saturate((h - solarAltitude.x) * inverseSolarSpan);
-                    visibleDisc = CloudSunDiscFraction(h, sunDirection.y);
+                    desiredSubSteps = max(desiredSubSteps, 2u);
                 }
-                solarIncident = lerp(solarBottom, solarTop, solarFraction) * visibleDisc;
-#ifdef CLOUD_USE_SKY_AMBIENT_LUT
-                [branch] if (useDiscSolar && visibleDisc > 0)
+                subSteps = clamp(desiredSubSteps, 2u, CLOUD_MAX_SUBSTEPS);
+                if (previousWasEmpty && sampleIndex > 0u)
                 {
-                    const float h = (position.y - ground) * metersPerUnit;
-                    const float x = CloudSunDiscHorizonImmersion(h, sunDirection.y);
-                    [branch] if (x > -1 && x < kCloudSunDiscFadeEnd && CloudSunDiscInAtmosphere(h))
+                    // 直前の空サンプルと現在ヒット点の間にある雲表面の立ち上がりを含めて積分する。
+                    subSpanStart = max(intervalStart, distance - fineStep);
+                    subSpanLength = (intervalStart + float(sampleIndex + 1u) * fineStep) - subSpanStart;
+                    subSteps = clamp(max(subSteps, 3u), 2u, CLOUD_MAX_SUBSTEPS);
+                }
+            }
+            previousWasEmpty = false;
+
+            const float subStepLength = subSpanLength / float(subSteps);
+            float stepWeightSum = 0.0;
+            float stepWeightedDistance = 0.0;
+            [loop] for (uint subIndex = 0u; subIndex < subSteps; ++subIndex)
+            {
+                float subDistance = distance;
+                float subDensity = density;
+                if (subSteps > 1u)
+                {
+                    // サブ区間内でもフレームごとの位相を少しずらし、残差の段差を時間蓄積で完全に消す。
+                    float subOffset = frac(offset + float(subIndex) * 0.61803399);
+                    subDistance = subSpanStart + (float(subIndex) + lerp(0.5, subOffset, 0.35 * CloudLighting.w)) * subStepLength;
+                    float3 subPosition = origin + ray * subDistance;
+                    CloudSampleFootprint = CloudFootprintAtDistance(pixelSpread, subDistance);
+                    subDensity = CloudDensityPair(subPosition, true, false).y;
+                    if (subDensity < kCloudViewDensityThreshold)
                     {
-                        const float u = ((x + 1) * ((kCloudSunDiscCount - 1.0) / (kCloudSunDiscFadeEnd + 1)) +
-                                         0.5) / kCloudSunDiscCount;
-                        const float3 disc = CloudSkyAmbientLut.SampleLevel(SkyLutSampler, float2(u, 0.75), 0).rgb;
-                        const float weight = discSunWeight * CloudSunDiscImmersionWeight(x);
-                        solarIncident = lerp(solarIncident, solarSource * disc * visibleDisc, weight);
+                        continue;
                     }
                 }
-#endif
-                float nearDepth;
-                float sunDepth = CloudSunOpticalDepthSplit(position, sunDirection, sunNearDistance,
-                                                           2 * CloudSolarRadius, nearDepth) * CloudSunDepthScale();
-                // パウダー効果の強調：光の入口の縁で、多重散乱をさらに弱める（設定で 0 なら近似どおり）。
-                float buildUp = 1 - exp(-2 * nearDepth * CloudSunDepthScale());
-                float sunMultiple = multipleScale * lerp(1, buildUp, saturate(CloudLighting.z));
-                sunLight = CloudLightScattering(sunPhase, sunDepth, diffuseG, sunMultiple);
-            }
-            [branch] if (moonLit)
-            {
-                moonIncident = lerp(moonBottom, moonTop, heightFraction);
-                float moonDepth = CloudMarchOpticalDepth(position, moonDirection, lightMarchLength) * extinction;
-                moonLight = CloudLightScattering(moonPhase, moonDepth, diffuseG, multipleScale);
-            }
-            // 空の光は真上の雲を、地表の照り返しは真下の雲を通って届く。基本形状で光学的厚さを見積もる。
-            float aboveDistance = max(heightBounds.y - position.y, 0);
-            float belowDistance = max(position.y - heightBounds.x, 0);
-            // Two Gauss-Legendre probes: exact for constant, linear, quadratic and cubic density
-            // profiles in a segment, using the same two upper probes and single lower midpoint.
-            float aboveDensity = 0.5 * (CloudDensityLod(position + float3(0, aboveDistance * 0.211324865, 0), false) +
-                                        CloudDensityLod(position + float3(0, aboveDistance * 0.788675135, 0), false));
-            float belowDensity = CloudDensityLod(position - float3(0, belowDistance * 0.5, 0), false);
-            float2 diffuseDepth = float2(aboveDensity * aboveDistance, belowDensity * belowDistance) * extinction;
-            [branch] if (CloudUsesSimulation())
-            {
-                diffuseDepth *= CloudSimulationVertical.w; // 「上の雲による空の光の遮り」の強さ
-            }
-            float3 sampleSkyScattering = skyScattering;
-#ifdef CLOUD_USE_SKY_AMBIENT_LUT
-            sampleSkyScattering = lerp(intervalSkyStart, intervalSkyEnd, (float(sampleIndex) + offset) / sampleCount);
-#endif
-            float3 ambientSample = sampleSkyScattering * CloudDiffuseTransmittance(diffuseDepth.x, diffuseG) +
-                                   groundScattering * CloudDiffuseTransmittance(diffuseDepth.y, diffuseG);
-            float3 lighting = solarIncident * sunLight + moonIncident * moonLight + ambientSample;
 
-            // ---- ステップ内の解析積分（散乱アルベド 1）：ステップ長が変わっても明るさが変わらない
-            float tau = density * extinction * fineStep;
-            float sampleT = exp(-tau);
-            float weight = transmittance * (1 - sampleT);
-            scattering += weight * lighting;
-            debugLighting += lighting;
-            densityIntegral += density * fineStep;
-            // 密度の評価位置はジッターさせても、再投影用の距離には区間の重心を使う。
-            float depthFraction = CloudSegmentCentroid(tau, sampleT);
-            weightedDepth += (intervalStart + (float(sampleIndex) + depthFraction) * fineStep) * weight;
-            depthWeight += weight;
-            transmittance *= sampleT;
+                // ---- ステップ内の解析積分（散乱アルベド 1）：ステップ長が変わっても明るさが変わらない
+                float tau = subDensity * extinction * subStepLength;
+                float sampleT = exp(-tau);
+                float weight = transmittance * (1 - sampleT);
+                densityIntegral += subDensity * subStepLength;
+                // 密度の評価位置はジッターさせても、再投影用の距離には区間の重心を使う。
+                float depthFraction = CloudSegmentCentroid(tau, sampleT);
+                float subSegmentStart = subSpanStart + float(subIndex) * subStepLength;
+                float centroidDistance = subSegmentStart + depthFraction * subStepLength;
+                weightedDepth += centroidDistance * weight;
+                depthWeight += weight;
+                stepWeightSum += weight;
+                stepWeightedDistance += centroidDistance * weight;
+                transmittance *= sampleT;
+                if (transmittance < cutoff)
+                {
+                    break;
+                }
+            }
+
+            if (stepWeightSum > 0.0 || CloudQuality.z == 3)
+            {
+                float lightingDistance = (subSteps > 1u && stepWeightSum > 0.0)
+                    ? (stepWeightedDistance / stepWeightSum)
+                    : distance;
+                float3 lightingPosition = origin + ray * lightingDistance;
+                CloudSampleFootprint = CloudFootprintAtDistance(pixelSpread, lightingDistance);
+
+                float heightFraction = saturate((lightingPosition.y - heightBounds.x) / layerThickness);
+                float3 solarIncident = 0;
+                float3 moonIncident = 0;
+
+                // 光マーチで光学的厚さを求め、散乱される光に変える。
+                float sunLight = 0;
+                float moonLight = 0;
+                [branch] if (sunLit)
+                {
+                    float solarFraction = heightFraction;
+                    float visibleDisc = 1;
+                    [branch] if (nearHorizon)
+                    {
+                        float h = (lightingPosition.y - ground) * metersPerUnit;
+                        solarFraction = saturate((h - solarAltitude.x) * inverseSolarSpan);
+                        visibleDisc = CloudSunDiscFraction(h, sunDirection.y);
+                    }
+                    solarIncident = lerp(solarBottom, solarTop, solarFraction) * visibleDisc;
+#ifdef CLOUD_USE_SKY_AMBIENT_LUT
+                    [branch] if (useDiscSolar && visibleDisc > 0)
+                    {
+                        const float h = (lightingPosition.y - ground) * metersPerUnit;
+                        const float x = CloudSunDiscHorizonImmersion(h, sunDirection.y);
+                        [branch] if (x > -1 && x < kCloudSunDiscFadeEnd && CloudSunDiscInAtmosphere(h))
+                        {
+                            const float u = ((x + 1) * ((kCloudSunDiscCount - 1.0) / (kCloudSunDiscFadeEnd + 1)) +
+                                             0.5) / kCloudSunDiscCount;
+                            const float3 disc = CloudSkyAmbientLut.SampleLevel(SkyLutSampler, float2(u, 0.75), 0).rgb;
+                            const float weight = discSunWeight * CloudSunDiscImmersionWeight(x);
+                            solarIncident = lerp(solarIncident, solarSource * disc * visibleDisc, weight);
+                        }
+                    }
+#endif
+                    float nearDepth;
+                    float sunDepth = CloudSunOpticalDepthSplit(lightingPosition, sunDirection, sunNearDistance,
+                                                               2 * CloudSolarRadius, nearDepth) * CloudSunDepthScale();
+                    // パウダー効果の強調：光の入口の縁で、多重散乱をさらに弱める（設定で 0 なら近似どおり）。
+                    float buildUp = 1 - exp(-2 * nearDepth * CloudSunDepthScale());
+                    float sunMultiple = multipleScale * lerp(1, buildUp, saturate(CloudLighting.z));
+                    sunLight = CloudLightScattering(sunPhase, sunDepth, diffuseG, sunMultiple);
+                }
+                [branch] if (moonLit)
+                {
+                    moonIncident = lerp(moonBottom, moonTop, heightFraction);
+                    float moonDepth = CloudMarchOpticalDepth(lightingPosition, moonDirection, lightMarchLength) * extinction;
+                    moonLight = CloudLightScattering(moonPhase, moonDepth, diffuseG, multipleScale);
+                }
+                // 空の光は真上の雲を、地表の照り返しは真下の雲を通って届く。
+                // 局所距離に制限しつつ横方向からの空の回り込みを残し、雲底が暗い灰色へ極端に二層分離するのを防ぐ。
+                float aboveDistance = min(max(heightBounds.y - lightingPosition.y, 0), lightMarchLength);
+                float belowDistance = min(max(lightingPosition.y - heightBounds.x, 0), lightMarchLength);
+#ifdef CLOUD_SIMPLE_AMBIENT
+                float aboveDensity = CloudDensityLod(lightingPosition + float3(0, aboveDistance * 0.45, 0), false);
+                float belowDensity = density * 0.5;
+#else
+                float aboveDensity = CloudDensityLod(lightingPosition + float3(0, aboveDistance * 0.45, 0), false);
+                float belowDensity = CloudDensityLod(lightingPosition - float3(0, belowDistance * 0.5, 0), false);
+#endif
+                float2 diffuseDepth = float2(aboveDensity * aboveDistance, belowDensity * belowDistance) * extinction;
+                [branch] if (CloudUsesSimulation())
+                {
+                    diffuseDepth *= CloudSimulationVertical.w; // 「上の雲による空の光の遮り」の強さ
+                }
+                float3 sampleSkyScattering = skyScattering;
+#ifdef CLOUD_USE_SKY_AMBIENT_LUT
+                float intervalProgress = saturate((lightingDistance - intervalStart) / max(intervalLength, 1e-5));
+                sampleSkyScattering = lerp(intervalSkyStart, intervalSkyEnd, intervalProgress);
+#endif
+                float skyVisibility = lerp(0.18, 1.0, CloudDiffuseTransmittance(diffuseDepth.x, diffuseG));
+                float groundVisibility = CloudDiffuseTransmittance(diffuseDepth.y, diffuseG);
+                float3 ambientSample = sampleSkyScattering * skyVisibility + groundScattering * groundVisibility;
+                float3 lighting = solarIncident * sunLight + moonIncident * moonLight + ambientSample;
+
+                scattering += stepWeightSum * lighting;
+                debugLighting += lighting;
+            }
             ++sampleIndex;
             if (transmittance < cutoff)
             {

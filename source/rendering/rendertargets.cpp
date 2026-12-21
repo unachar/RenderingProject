@@ -130,6 +130,77 @@ bool RenderTargets::CreateDepthBuffer()
     return true;
 }
 
+bool RenderTargets::EnsureDepthBufferSize(UINT width, UINT height)
+{
+    if (width == 0 || height == 0 || !m_Device || !m_DsvHeap || !m_CbvHeap)
+    {
+        return false;
+    }
+
+    if (m_DepthStencilBuffer)
+    {
+        const D3D12_RESOURCE_DESC currentDesc = m_DepthStencilBuffer->GetDesc();
+        if (currentDesc.Width == width && currentDesc.Height == height)
+        {
+            return true;
+        }
+    }
+
+    D3D12_RESOURCE_DESC depthDesc{};
+    depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    depthDesc.Width = width;
+    depthDesc.Height = height;
+    depthDesc.DepthOrArraySize = 1;
+    depthDesc.MipLevels = 1;
+    depthDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+    depthDesc.SampleDesc.Count = 1;
+    depthDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+    D3D12_CLEAR_VALUE clearValue{};
+    clearValue.Format = DXGI_FORMAT_D32_FLOAT;
+    clearValue.DepthStencil.Depth = 0.0f;
+    clearValue.DepthStencil.Stencil = 0;
+
+    auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+    ComPtr<ID3D12Resource> replacement;
+    const HRESULT hr = m_Device->CreateCommittedResource(
+        &heapProps, D3D12_HEAP_FLAG_NONE, &depthDesc,
+        D3D12FixBufferState(&heapProps, &depthDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &clearValue,
+        IID_PPV_ARGS(&replacement));
+    if (FAILED(hr))
+    {
+        Debug::Log("ERROR: EnsureDepthBufferSize CreateCommittedResource(Depth %u x %u) failed\n", width, height);
+        return false;
+    }
+
+    const UINT dsvIncrement = m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+    dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    m_Device->CreateDepthStencilView(replacement.Get(), &dsvDesc,
+                                     m_DsvHeap->GetCPUDescriptorHandleForHeapStart());
+    dsvDesc.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+    m_Device->CreateDepthStencilView(
+        replacement.Get(), &dsvDesc,
+        CD3DX12_CPU_DESCRIPTOR_HANDLE(m_DsvHeap->GetCPUDescriptorHandleForHeapStart(), g_kFULL_DEPTH_READ_DSV_INDEX,
+                                      dsvIncrement));
+
+    const UINT cbvIncrement = m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_SHADER_RESOURCE_VIEW_DESC depthSrvDesc{};
+    depthSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    depthSrvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    depthSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    depthSrvDesc.Texture2D.MipLevels = 1;
+    m_Device->CreateShaderResourceView(
+        replacement.Get(), &depthSrvDesc,
+        CD3DX12_CPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetCPUDescriptorHandleForHeapStart(),
+                                      RendererState::g_kDEPTH_SRV_INDEX, cbvIncrement));
+
+    m_DepthStencilBuffer = move(replacement);
+    m_DepthStencilState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    return true;
+}
+
 bool RenderTargets::CreateShadowDepthBuffer(UINT layers, UINT resolution)
 {
     D3D12_CLEAR_VALUE clearValue{};
@@ -295,10 +366,15 @@ bool RenderTargets::CreateSceneRenderTarget()
     m_TransparentAaAliased = false;
     m_SceneRtvHeap.Reset();
 
+    const UINT outputWidth = GraphicsDevice::GetOutputWidth();
+    const UINT outputHeight = GraphicsDevice::GetOutputHeight();
+    m_FullViewport = CD3DX12_VIEWPORT(0.0f, 0.0f, static_cast<float>(outputWidth), static_cast<float>(outputHeight));
+    m_FullScissorRect = CD3DX12_RECT(0, 0, static_cast<LONG>(outputWidth), static_cast<LONG>(outputHeight));
+
     auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
     auto resDesc = CD3DX12_RESOURCE_DESC::Tex2D(m_SceneColorFormat, m_SceneWidth, m_SceneHeight, 1, 1, 1, 0,
                                                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-    auto fullResDesc = CD3DX12_RESOURCE_DESC::Tex2D(m_SceneColorFormat, m_Width, m_Height, 1, 1, 1, 0,
+    auto fullResDesc = CD3DX12_RESOURCE_DESC::Tex2D(m_SceneColorFormat, outputWidth, outputHeight, 1, 1, 1, 0,
                                                     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
@@ -453,7 +529,7 @@ bool RenderTargets::CreateSceneRenderTarget()
     m_Device->CreateShaderResourceView(m_TransparentSceneCopy.Get(), &srvDesc, transparentSceneSrvCpuHandle);
 
     {
-        auto aaDesc = CD3DX12_RESOURCE_DESC::Tex2D(m_SceneColorFormat, m_Width, m_Height, 1, 1, 1, 0,
+        auto aaDesc = CD3DX12_RESOURCE_DESC::Tex2D(m_SceneColorFormat, outputWidth, outputHeight, 1, 1, 1, 0,
                                                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
         D3D12_CLEAR_VALUE aaClear{};
         aaClear.Format = m_SceneColorFormat;
@@ -513,8 +589,10 @@ bool RenderTargets::CreateSceneRenderTarget()
         CD3DX12_CPU_DESCRIPTOR_HANDLE gbufferRtvHandle(rtvHeapStart, 4, rtvIncrement);
         for (UINT i = 0; i < g_kGBUFFER_COUNT; ++i)
         {
+            // DeferredLightingPS は 3x3 深度考慮バイラテラル再構成を持つため、一定以上の解像度では
+            // 解像度スケールに依らず大気バッファを半解像度で生成してピクセル数を 1/4 に抑える。
             const bool halfResolutionAtmosphere =
-                i == static_cast<UINT>(GBufferType::ATMOSPHERE) && m_ResolutionScale >= 0.75f;
+                i == static_cast<UINT>(GBufferType::ATMOSPHERE) && gbufferWidth >= 320u && gbufferHeight >= 180u;
             const bool halfResolutionBloom = i == static_cast<UINT>(GBufferType::BLOOM);
             UINT targetWidth;
             if ((halfResolutionAtmosphere || halfResolutionBloom))
@@ -586,10 +664,10 @@ bool RenderTargets::CreateSceneRenderTarget()
         }
     }
 
-    if (!SpatialUpscaler::Resize(m_Width, m_Height, m_SceneColorFormat))
+    if (!SpatialUpscaler::Resize(outputWidth, outputHeight, m_SceneColorFormat))
     {
-        Debug::Log("WARNING: SpatialUpscaler::Resize(%u, %u) failed; FSR1 falls back to bilateral.\n", m_Width,
-                   m_Height);
+        Debug::Log("WARNING: SpatialUpscaler::Resize(%u, %u) failed; FSR1 falls back to bilateral.\n", outputWidth,
+                   outputHeight);
     }
     if (!ScreenSpaceEffects::Resize(m_SceneWidth, m_SceneHeight, m_SceneColorFormat))
     {

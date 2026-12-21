@@ -64,6 +64,7 @@ class RenderTargets : protected RendererState
     using RendererState::GetSceneColorFormat;
 
     static bool CreateDepthBuffer();
+    static bool EnsureDepthBufferSize(UINT width, UINT height);
     static bool CreateShadowDepthBuffer(UINT layers = g_kMAX_SHADOW_LIGHTS, UINT resolution = g_kSHADOW_MAP_SIZE);
     static bool ConfigureShadowDepthBuffer(UINT layers, UINT resolution);
     static bool CreateSceneRenderTarget();

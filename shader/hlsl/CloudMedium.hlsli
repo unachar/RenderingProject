@@ -496,9 +496,13 @@ float2 CloudRaymarchLayerDensityPair(float3 worldPosition, CloudLayerParameters 
         }
         detailNoise = lerp(0.5, detailNoise, detailVisibility);
     }
-    // 下側は細かく（ちぎれた雲底）、上側はふくらんだ（反転した）詳細で浸食する
-    float detailModifier = lerp(detailNoise, 1.0 - detailNoise, saturate(height * 3.5));
-    float density = saturate(coverageShape - detailModifier * layer.Shape.z * (1.0 - coverageShape)) * layer.Layer.w;
+    // 下側と上側で詳細ノイズを反転補間すると高度 0.14 付近で 0.5 固定の平坦帯（二層の境目）が生じる。
+    // 同じ位相の浸食を保ちつつ、下側ほど柔らかく強めに削ることで滑らかな雲底と丸い雲頂を両立する。
+    float detailModifier = 1.0 - detailNoise;
+    float heightErosionScale = lerp(1.15, 0.90, smoothstep(0.0, 0.35, height));
+    float density =
+        saturate(coverageShape - detailModifier * layer.Shape.z * heightErosionScale * (1.0 - coverageShape)) *
+        layer.Layer.w;
     return float2(upper, density);
 }
 
@@ -796,10 +800,16 @@ float CloudSunOpticalDepth(float3 position, float3 towardSun, float angularDiame
 #ifndef CLOUD_SUN_NEAR_STEPS
 #define CLOUD_SUN_NEAR_STEPS CloudQuality.y
 #endif
+#ifndef CLOUD_SUN_NEAR_STEPS_MIN
+#define CLOUD_SUN_NEAR_STEPS_MIN 6u
+#endif
 float CloudSunOpticalDepthSplit(float3 position, float3 towardSun, float nearDistance, float angularDiameter,
                                 out float nearDepth)
 {
-    const uint stepCount = clamp(CLOUD_SUN_NEAR_STEPS, 1u, 32u);
+    // 低仰角の太陽では近距離区間が長くなり、6 ステップだと自己遮蔽に等高線状の段差が出やすい。
+    // 画面の雲では下限を 10 ステップに引き上げて手前区間の影を滑らかに積分し、パノラマなど粗い用途は
+    // CLOUD_SUN_NEAR_STEPS_MIN で下限を指定できるようにする。
+    const uint stepCount = clamp(max(CLOUD_SUN_NEAR_STEPS, CLOUD_SUN_NEAR_STEPS_MIN), CLOUD_SUN_NEAR_STEPS_MIN, 32u);
     const float footprint = CloudSampleFootprint;
     float2 intervals[4];
     uint count = CloudIntervals(position, towardSun, nearDistance, intervals);

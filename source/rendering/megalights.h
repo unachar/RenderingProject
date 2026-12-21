@@ -1443,8 +1443,7 @@ class MegaLights final
         uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         s_Device->CreateUnorderedAccessView(s_NrdNoisy.Get(), nullptr, &uav, cpu(2));
 
-        const D3D12_RESOURCE_STATES pixelRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        const D3D12_RESOURCE_STATES bothRead = pixelRead | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const D3D12_RESOURCE_STATES computeRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         const UINT groupsX = (s_Width + 7) / 8, groupsY = (s_Height + 7) / 8;
         auto bind = [&]() {
             ID3D12DescriptorHeap* heaps[] = {s_NrdHeap.Get()};
@@ -1458,31 +1457,35 @@ class MegaLights final
             commands->SetComputeRootUnorderedAccessView(4, s_FilterA->GetGPUVirtualAddress());
         };
 
-        // 1) Raw → NRD 入力
+        // 1) Raw → NRD 入力（guides[2] は常時 NON_PIXEL_SHADER_RESOURCE のため遷移不要）
         static vector<D3D12_RESOURCE_BARRIER> barriers;
         barriers.clear();
         barriers.reserve(16);
-        Transition(barriers, s_Raw.Get(), s_RawState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Transition(barriers, s_Raw.Get(), s_RawState, computeRead);
         Transition(barriers, s_NrdNoisy.Get(), s_NrdNoisyState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(guides[2], pixelRead, bothRead));
-        commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        if (!barriers.empty())
+        {
+            commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        }
         bind();
         commands->SetPipelineState(s_NrdPack.Get());
         commands->Dispatch(groupsX, groupsY, 1);
         barriers.clear();
-        Transition(barriers, s_NrdNoisy.Get(), s_NrdNoisyState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(guides[2], bothRead, pixelRead));
-        commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        Transition(barriers, s_NrdNoisy.Get(), s_NrdNoisyState, computeRead);
+        if (!barriers.empty())
+        {
+            commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        }
 
-        // 2) REBLUR（ガイドは Raytracing と共有。状態は Execute が元に戻す）
+        // 2) REBLUR（ガイドは Raytracing と共有し、NON_PIXEL_SHADER_RESOURCE のまま使う）
         frame.FrameIndex = s_Slot;
         frame.ResetHistory = frame.ResetHistory || !historyValid || s_NrdLastFrame + 1 != s_FrameCounter;
         const bool executed = s_Nrd->Execute(commands,
-                                             {{guides[0], pixelRead},
-                                              {guides[1], pixelRead},
-                                              {guides[2], pixelRead},
-                                              {s_NrdNoisy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}},
-                                             frame);
+                                             {{guides[0], computeRead},
+                                              {guides[1], computeRead},
+                                              {guides[2], computeRead},
+                                              {s_NrdNoisy.Get(), computeRead}},
+                                             frame, computeRead);
         if (!executed)
         {
             // Execute は記録前に検証して失敗する（状態は変わっていない）。ヒープは呼び出し側で戻る
@@ -1490,21 +1493,22 @@ class MegaLights final
             return false;
         }
 
-        // 3) NRD 出力 → デノイズ済みバッファ（FilterA）
-        ID3D12Resource* output = s_Nrd->GetOutput();
+        // 3) NRD 出力 → デノイズ済みバッファ（FilterA）。出力は NON_PIXEL_SHADER_RESOURCE で返る
         barriers.clear();
-        barriers.push_back(
-            CD3DX12_RESOURCE_BARRIER::Transition(output, pixelRead, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
         Transition(barriers, s_FilterA.Get(), s_FilterAState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        if (!barriers.empty())
+        {
+            commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        }
         bind();
         commands->SetPipelineState(s_NrdUnpack.Get());
         commands->Dispatch(groupsX, groupsY, 1);
         barriers.clear();
-        barriers.push_back(
-            CD3DX12_RESOURCE_BARRIER::Transition(output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, pixelRead));
         Transition(barriers, s_FilterA.Get(), s_FilterAState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        if (!barriers.empty())
+        {
+            commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        }
         return true;
     }
 

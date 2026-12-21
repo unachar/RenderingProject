@@ -2402,8 +2402,10 @@ namespace
         constexpr auto computeRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto anyRead = pixelRead | computeRead;
         constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        D3D12_RESOURCE_BARRIER barriers[] = {
-            CD3DX12_RESOURCE_BARRIER::Transition(inputs.Output, inputs.OutputState, uav),
+        D3D12_RESOURCE_BARRIER barriers[15] = {
+            inputs.OutputState == uav
+                ? CD3DX12_RESOURCE_BARRIER::UAV(inputs.Output)
+                : CD3DX12_RESOURCE_BARRIER::Transition(inputs.Output, inputs.OutputState, uav),
             CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrHistory, inputs.TsrHistoryState, uav),
             CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrPreviousHistory, computeRead, uav),
             CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrDetailHistory, computeRead, anyRead),
@@ -2416,21 +2418,45 @@ namespace
             CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalDisplayColor, pixelRead, anyRead),
             CD3DX12_RESOURCE_BARRIER::Transition(GpuScene::InstanceBuffer(), computeRead, anyRead),
             CD3DX12_RESOURCE_BARRIER::Transition(GpuScene::MaterialBuffer(), computeRead, anyRead),
-            CD3DX12_RESOURCE_BARRIER::Transition(GPUVisibility::ResultBuffer(), computeRead, anyRead)};
-        commands->ResourceBarrier(_countof(barriers), barriers);
+            CD3DX12_RESOURCE_BARRIER::Transition(GPUVisibility::ResultBuffer(), computeRead, anyRead),
+            {}};
+        constexpr UINT kSharedBarrierCount = 14;
+        UINT enterBarrierCount = kSharedBarrierCount;
         if (data.DisplayIdsState != D3D12_RESOURCE_STATE_RENDER_TARGET)
         {
-            const auto toTarget = CD3DX12_RESOURCE_BARRIER::Transition(data.DisplayIds.Get(), data.DisplayIdsState,
-                                                                       D3D12_RESOURCE_STATE_RENDER_TARGET);
-            commands->ResourceBarrier(1, &toTarget);
+            barriers[enterBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                data.DisplayIds.Get(), data.DisplayIdsState, D3D12_RESOURCE_STATE_RENDER_TARGET);
             data.DisplayIdsState = D3D12_RESOURCE_STATE_RENDER_TARGET;
         }
+        commands->ResourceBarrier(enterBarrierCount, barriers);
         {
             RenderProfiler::ScopedEvent profile("Display Detail Triangle IDs", commands);
-            ScopedBufferState arguments(commands, Frame().Commands, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-            ScopedBufferState count(commands, Frame().Count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-            ScopedBufferState vertices(commands, data.Vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-            ScopedBufferState indices(commands, data.Indices, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+            struct BufferTransition
+            {
+                GpuSceneBuffer* Buffer;
+                D3D12_RESOURCE_STATES Previous;
+                D3D12_RESOURCE_STATES Target;
+            };
+            BufferTransition rasterBuffers[4] = {
+                {&Frame().Commands, Frame().Commands.State, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT},
+                {&Frame().Count, Frame().Count.State, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT},
+                {&data.Vertices, data.Vertices.State, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER},
+                {&data.Indices, data.Indices.State, D3D12_RESOURCE_STATE_INDEX_BUFFER}};
+            D3D12_RESOURCE_BARRIER rasterEnter[4]{};
+            UINT rasterEnterCount = 0;
+            for (auto& entry : rasterBuffers)
+            {
+                if (entry.Buffer && entry.Buffer->Resource() && entry.Previous != entry.Target)
+                {
+                    rasterEnter[rasterEnterCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                        entry.Buffer->Resource(), entry.Previous, entry.Target);
+                    entry.Buffer->State = entry.Target;
+                }
+            }
+            if (rasterEnterCount > 0)
+            {
+                commands->ResourceBarrier(rasterEnterCount, rasterEnter);
+            }
             const auto rtv = data.DisplayIdsRtvHeap->GetCPUDescriptorHandleForHeapStart();
             const auto dsv = data.DisplayDepthDsvHeap->GetCPUDescriptorHandleForHeapStart();
             const float noTriangle[4] = {};
@@ -2478,6 +2504,21 @@ namespace
             commands->IASetIndexBuffer(&ib);
             commands->ExecuteIndirect(data.Signature.Get(), Frame().Commands.Capacity(), Frame().Commands.Resource(), 0,
                                       Frame().Count.Resource(), 0);
+            D3D12_RESOURCE_BARRIER rasterExit[4]{};
+            UINT rasterExitCount = 0;
+            for (auto& entry : rasterBuffers)
+            {
+                if (entry.Buffer && entry.Buffer->Resource() && entry.Previous != entry.Target)
+                {
+                    rasterExit[rasterExitCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                        entry.Buffer->Resource(), entry.Target, entry.Previous);
+                    entry.Buffer->State = entry.Previous;
+                }
+            }
+            if (rasterExitCount > 0)
+            {
+                commands->ResourceBarrier(rasterExitCount, rasterExit);
+            }
         }
         {
             const auto toRead = CD3DX12_RESOURCE_BARRIER::Transition(
@@ -2506,11 +2547,21 @@ namespace
                 commands->Dispatch(groupsX, groupsY, 1);
             }
         }
-        for (auto& barrier : barriers)
+        D3D12_RESOURCE_BARRIER exitBarriers[14]{};
+        UINT exitBarrierCount = 0;
+        for (UINT index = 0; index < kSharedBarrierCount; ++index)
         {
-            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            if (barriers[index].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+            {
+                D3D12_RESOURCE_BARRIER restored = barriers[index];
+                std::swap(restored.Transition.StateBefore, restored.Transition.StateAfter);
+                exitBarriers[exitBarrierCount++] = restored;
+            }
         }
-        commands->ResourceBarrier(_countof(barriers), barriers);
+        if (exitBarrierCount > 0)
+        {
+            commands->ResourceBarrier(exitBarrierCount, exitBarriers);
+        }
     }
 }
 
@@ -2577,7 +2628,9 @@ bool GPUDrivenRenderer::ResolveDisplayMaterialDetail(ID3D12GraphicsCommandList* 
     constexpr auto anyRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     D3D12_RESOURCE_BARRIER barriers[] = {
-        CD3DX12_RESOURCE_BARRIER::Transition(inputs.Output, inputs.OutputState, uav),
+        inputs.OutputState == uav
+            ? CD3DX12_RESOURCE_BARRIER::UAV(inputs.Output)
+            : CD3DX12_RESOURCE_BARRIER::Transition(inputs.Output, inputs.OutputState, uav),
         CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrHistory, inputs.TsrHistoryState, uav),
         CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrPreviousHistory,
                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, uav),
@@ -2603,11 +2656,21 @@ bool GPUDrivenRenderer::ResolveDisplayMaterialDetail(ID3D12GraphicsCommandList* 
         commands->SetComputeRootDescriptorTable(11, gpuFirst);
         commands->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
     }
-    for (auto& barrier : barriers)
+    D3D12_RESOURCE_BARRIER exitBarriers[_countof(barriers)]{};
+    UINT exitBarrierCount = 0;
+    for (const auto& barrier : barriers)
     {
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+        {
+            D3D12_RESOURCE_BARRIER restored = barrier;
+            std::swap(restored.Transition.StateBefore, restored.Transition.StateAfter);
+            exitBarriers[exitBarrierCount++] = restored;
+        }
     }
-    commands->ResourceBarrier(_countof(barriers), barriers);
+    if (exitBarrierCount > 0)
+    {
+        commands->ResourceBarrier(exitBarrierCount, exitBarriers);
+    }
     return true;
 }
 

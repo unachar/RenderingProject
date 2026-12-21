@@ -56,24 +56,27 @@ void RenderFrame::BeginDraw()
         MaterialManager::UpdateGraphPrograms();
         TextureManager::UpdateStreaming(m_CommandList.Get());
     }
-    NoiseCacheBindings::BeginFrame(m_CommandList.Get());
+    {
+        RenderProfiler::ScopedEvent profile("Backbuffer Clear", m_CommandList.Get());
+        NoiseCacheBindings::BeginFrame(m_CommandList.Get());
 
-    m_CommandList->RSSetViewports(1, &m_Viewport);
-    m_CommandList->RSSetScissorRects(1, &m_ScissorRect);
+        m_CommandList->RSSetViewports(1, &m_Viewport);
+        m_CommandList->RSSetScissorRects(1, &m_ScissorRect);
 
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = m_RenderTargets[m_FrameIndex].Get();
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    m_CommandList->ResourceBarrier(1, &barrier);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = m_RenderTargets[m_FrameIndex].Get();
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        m_CommandList->ResourceBarrier(1, &barrier);
 
-    CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(m_RtvHeap->GetCPUDescriptorHandleForHeapStart(), m_FrameIndex,
-                                            m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
-    CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle(m_DsvHeap->GetCPUDescriptorHandleForHeapStart());
+        CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(m_RtvHeap->GetCPUDescriptorHandleForHeapStart(), m_FrameIndex,
+                                                m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+        CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle(m_DsvHeap->GetCPUDescriptorHandleForHeapStart());
 
-    m_CommandList->ClearRenderTargetView(rtvHandle, m_kSceneClearColor, 0, nullptr);
-    m_CommandList->OMSetRenderTargets(1, &rtvHandle, FALSE, &dsvHandle);
+        m_CommandList->ClearRenderTargetView(rtvHandle, m_kSceneClearColor, 0, nullptr);
+        m_CommandList->OMSetRenderTargets(1, &rtvHandle, FALSE, &dsvHandle);
+    }
 
     m_DynamicVertexOffset = 0;
 
@@ -139,21 +142,27 @@ void RenderFrame::BeginDraw()
     LightingResources::BeginFrame();
     // このフレームの空 LUT は直ちに非同期コンピュートキューへ記録・送信し、前フレームの
     // グラフィックス処理と重ねる。グラフィックスキューは GPU 上で完了を待つ。
-    AtmosphereLut::Update(m_CommandList.Get(), m_CommandQueue.Get(), m_FrameIndex);
+    {
+        RenderProfiler::ScopedEvent profile("Atmosphere LUT", m_CommandList.Get());
+        AtmosphereLut::Update(m_CommandList.Get(), m_CommandQueue.Get(), m_FrameIndex);
+    }
 }
 
 void RenderFrame::EndDraw()
 {
-    NiagaraRenderer::RenderPreview();
-    AnimationPreviewWindow::Render();
-    MaterialPreview::Render();
-    // マテリアルグラフの GPU 評価（ノードプレビュー / ベイク）。UI の後、ImGui の描画の前に記録する
-    MaterialGraphGpu::Execute(m_CommandList.Get());
-    NeuralMaterial::Execute(m_CommandList.Get());
-    SetDescriptorHeap();
-    UnifiedField::FieldVolumeEditorPreview::RecordBeforeEditorDraw();
-    UnifiedField::FieldMeshEditorBake::RecordBeforeEditorDraw();
-    AssetThumbnailManager::ProcessGenerationBudget();
+    {
+        RenderProfiler::ScopedEvent profile("EndDraw: Previews / MaterialGraph", m_CommandList.Get());
+        NiagaraRenderer::RenderPreview();
+        AnimationPreviewWindow::Render();
+        MaterialPreview::Render();
+        // マテリアルグラフの GPU 評価（ノードプレビュー / ベイク）。UI の後、ImGui の描画の前に記録する
+        MaterialGraphGpu::Execute(m_CommandList.Get());
+        NeuralMaterial::Execute(m_CommandList.Get());
+        SetDescriptorHeap();
+        UnifiedField::FieldVolumeEditorPreview::RecordBeforeEditorDraw();
+        UnifiedField::FieldMeshEditorBake::RecordBeforeEditorDraw();
+        AssetThumbnailManager::ProcessGenerationBudget();
+    }
     {
         RenderProfiler::ScopedEvent profile("Procedural Color Tile Update", m_CommandList.Get());
         NoiseCacheBindings::FinishFrame(m_CommandList.Get());
@@ -171,21 +180,24 @@ void RenderFrame::EndDraw()
         ImGuiManager::Draw(m_CommandList.Get());
     }
 
-    if (m_DepthStencilState != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
     {
-        D3D12_RESOURCE_BARRIER depthBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
-            m_DepthStencilBuffer.Get(), m_DepthStencilState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        m_CommandList->ResourceBarrier(1, &depthBarrier);
-        m_DepthStencilState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        RenderProfiler::ScopedEvent profile("Backbuffer Present Barrier", m_CommandList.Get());
+        D3D12_RESOURCE_BARRIER endBarriers[2]{};
+        UINT endBarrierCount = 0;
+        if (m_DepthStencilState != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+        {
+            endBarriers[endBarrierCount] = CD3DX12_RESOURCE_BARRIER::Transition(
+                m_DepthStencilBuffer.Get(), m_DepthStencilState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            ++endBarrierCount;
+            m_DepthStencilState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+
+        endBarriers[endBarrierCount] = CD3DX12_RESOURCE_BARRIER::Transition(
+            m_RenderTargets[m_FrameIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+        ++endBarrierCount;
+
+        m_CommandList->ResourceBarrier(endBarrierCount, endBarriers);
     }
-
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = m_RenderTargets[m_FrameIndex].Get();
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-
-    m_CommandList->ResourceBarrier(1, &barrier);
 
     RenderProfiler::EndFrame(m_CommandList.Get());
     const HRESULT closeHr = m_CommandList->Close();

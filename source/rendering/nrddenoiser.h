@@ -45,7 +45,7 @@ struct NrdFrame
 };
 
 // NVIDIA NRD のネイティブ D3D12 統合。信号とライトごとに時間履歴を所有する。
-// Execute は入力状態を復元し、結果を PIXEL_SHADER_RESOURCE 状態で返す。
+// Execute は入力状態を復元し、結果を指定状態（既定は PIXEL_SHADER_RESOURCE）で返す。
 class NrdDenoiser
 {
   public:
@@ -54,7 +54,8 @@ class NrdDenoiser
     NrdDenoiser(const NrdDenoiser&) = delete;
     NrdDenoiser& operator=(const NrdDenoiser&) = delete;
     bool Initialize(ID3D12Device* device, NrdSignal signal, UINT width, UINT height);
-    bool Execute(ID3D12GraphicsCommandList* commands, const NrdInputs& inputs, const NrdFrame& frame);
+    bool Execute(ID3D12GraphicsCommandList* commands, const NrdInputs& inputs, const NrdFrame& frame,
+                 D3D12_RESOURCE_STATES outputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     ID3D12Resource* GetOutput() const;
     UINT GetDispatchCount() const;
     bool DidRestartHistory() const;

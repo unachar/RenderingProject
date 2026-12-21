@@ -471,6 +471,30 @@ namespace ProcStudio
         return image;
     }
 
+    namespace
+    {
+        float EvaluateFractalCloudVolumeSample(const TextureParams& p, float x, float y, float z)
+        {
+            NoiseParams baseNoiseParams = p.Noise;
+            baseNoiseParams.Fractal = FractalType::FBm;
+            const float base = FractalNoise(baseNoiseParams, x, y, z, true);
+
+            NoiseParams cellNoiseParams = baseNoiseParams;
+            cellNoiseParams.BasisType = Basis::Worley;
+            cellNoiseParams.Seed ^= 0x7f4a7c15u;
+            const float billows = 1.0f - FractalNoise(cellNoiseParams, x, y, z, true);
+            const float shape = base * 0.65f + billows * 0.35f;
+
+            // 3D 雲ベースノイズはシェーダー側で被覆率と 3 オクターブ合成を行うため、
+            // 2D プレビュー用の急峻な Smooth で 0/1 に二極化させず連続な密度分布を保つ。
+            const float coverageShift = (p.Coverage - 0.55f) * 0.35f;
+            const float softnessGain = std::clamp(0.75f / (std::max)(p.Softness, 0.35f), 0.75f, 1.55f);
+            const float contrastGain = std::clamp(p.Contrast, 0.5f, 1.6f);
+            const float centered = (shape - 0.5f + coverageShift) * softnessGain * contrastGain + p.Bias * 0.35f;
+            return Saturate(0.5f + 0.45f * std::tanh(centered * 2.0f));
+        }
+    }
+
     Volume GenerateVolume(const TextureParams& p, int extent)
     {
         Volume volume;
@@ -479,6 +503,7 @@ namespace ProcStudio
         volume.Density.resize(n * n * n);
         TextureParams params = p;
         params.Tileable = true;
+        const bool isFractalCloud = params.Kind == TextureKind::FractalCloud;
         const float invExtent = 1.0f / static_cast<float>(n);
         ParallelFor(static_cast<int>(n), [&](int zi) {
             const size_t z = static_cast<size_t>(zi);
@@ -490,8 +515,15 @@ namespace ProcStudio
                 for (size_t x = 0; x < n; ++x)
                 {
                     const float fx = (static_cast<float>(x) + 0.5f) * invExtent;
-                    // 第 3 座標を格子軸として 2D スカラーを評価し、3 軸すべてでタイル化可能にする。
-                    rowDensity[x] = TextureScalar(params, fx, fy, fz, false);
+                    if (isFractalCloud)
+                    {
+                        rowDensity[x] = EvaluateFractalCloudVolumeSample(params, fx, fy, fz);
+                    }
+                    else
+                    {
+                        // 第 3 座標を格子軸として 2D スカラーを評価し、3 軸すべてでタイル化可能にする。
+                        rowDensity[x] = TextureScalar(params, fx, fy, fz, false);
+                    }
                 }
             }
         });

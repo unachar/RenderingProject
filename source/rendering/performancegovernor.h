@@ -90,6 +90,23 @@ class PerformanceGovernor final
             AbsorbUserChanges();
         }
 
+        const float dt = std::clamp(World::GetRawDeltaTime(), 0.0f, 0.1f);
+        const int targetFps = (std::max)(World::GetTargetFrameRate(), 30);
+        s_BudgetMs = 1000.0f / static_cast<float>(targetFps) * s_Options.BudgetHeadroom;
+
+        if (RenderProfiler::HasLatest())
+        {
+            const auto& latest = RenderProfiler::GetLatest();
+            if (latest.Serial != s_LastSerial)
+            {
+                s_LastSerial = latest.Serial;
+                // GPU時間で判定する（品質段階はGPU負荷にしか効かないため）。GPU計測がない時だけCPU記録時間を使う。
+                const float costMs =
+                    static_cast<float>(latest.GpuTimingValid ? latest.GpuRenderMs : latest.CpuRenderMs);
+                s_SmoothedMs = s_SmoothedMs <= 0.0f ? costMs : s_SmoothedMs + (costMs - s_SmoothedMs) * 0.15f;
+            }
+        }
+
         if (!s_Options.Enabled)
         {
             if (s_Tier != 0 || s_ResolutionReduced)
@@ -101,22 +118,6 @@ class PerformanceGovernor final
             return;
         }
 
-        const float dt = std::clamp(World::GetRawDeltaTime(), 0.0f, 0.1f);
-        const int targetFps = (std::max)(World::GetTargetFrameRate(), 30);
-        s_BudgetMs = 1000.0f / static_cast<float>(targetFps) * s_Options.BudgetHeadroom;
-
-        float costMs = 0.0f;
-        if (RenderProfiler::HasLatest())
-        {
-            const auto& latest = RenderProfiler::GetLatest();
-            if (latest.Serial != s_LastSerial)
-            {
-                s_LastSerial = latest.Serial;
-                // GPU時間で判定する（品質段階はGPU負荷にしか効かないため）。GPU計測がない時だけCPU記録時間を使う。
-                costMs = static_cast<float>(latest.GpuTimingValid ? latest.GpuRenderMs : latest.CpuRenderMs);
-                s_SmoothedMs = s_SmoothedMs <= 0.0f ? costMs : s_SmoothedMs + (costMs - s_SmoothedMs) * 0.15f;
-            }
-        }
         if (s_SmoothedMs <= 0.0f)
         {
             return; // 計測値がまだない

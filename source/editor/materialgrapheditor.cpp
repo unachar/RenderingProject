@@ -24,6 +24,7 @@
 #include "proceduralio.h"
 #include "imguimanager.h"
 #include "proceduralscene.h"
+#include "cloud/cloudrenderer.h"
 #include "materialgraphmath.h"
 #include "assetthumbnailmanager.h"
 #include "texturemanager.h"
@@ -240,9 +241,25 @@ namespace
         float FieldStep = 0.01f;
         float SolidTerrainHeight = 2.5f;
         float SolidTerrainBaseDepth = 0.5f;
+        bool CloudApplyRequested = false;
+        std::future<MaterialGraphBake::CloudVolumeResult> CloudJob;
+        std::string CloudJobLabel;
+        std::string CloudStatus;
+        int CloudResolution = 1; // 0 = 64^3, 1 = 128^3
+        int CloudChannel = static_cast<int>(MaterialGraphBake::CloudVolumeChannel::Auto);
+        int CloudSampling = static_cast<int>(MaterialGraphBake::CloudVolumeSampling::Auto);
+        float CloudScale = 1.0f;
 
         ~GraphDocument()
         {
+            if (CloudJob.valid())
+            {
+                CloudJob.wait();
+            }
+            if (SolidTerrainJob.valid())
+            {
+                SolidTerrainJob.wait();
+            }
             if (NodeJob.valid())
             {
                 NodeJob.wait();
@@ -1229,6 +1246,75 @@ namespace
             for (const auto& warning : document.BakeWarnings)
             {
                 ImGui::TextColored(ImVec4(0.98f, 0.72f, 0.20f, 1.0f), "⚠ %s", warning.c_str());
+            }
+        }
+        // ---- フラクタル雲（プロシージャルクラウドのベースノイズとして配置）
+        if (EditorPreferences::SectionHeader("フラクタル雲に適用"))
+        {
+            ImGui::TextWrapped("このマテリアルグラフを 3D 雲ベースノイズとして生成し、プロシージャルクラウドへ配置します。");
+            const auto currentChannel = static_cast<MaterialGraphBake::CloudVolumeChannel>(document.CloudChannel);
+            ImGui::SetNextItemWidth(width);
+            if (ImGui::BeginCombo("参照チャンネル##GraphCloud",
+                                  MaterialGraphBake::CloudVolumeChannelName(currentChannel)))
+            {
+                constexpr int kChannelCount = static_cast<int>(MaterialGraphBake::CloudVolumeChannel::Count);
+                for (int i = 0; i < kChannelCount; ++i)
+                {
+                    const auto option = static_cast<MaterialGraphBake::CloudVolumeChannel>(i);
+                    const bool selected = (i == document.CloudChannel);
+                    if (ImGui::Selectable(MaterialGraphBake::CloudVolumeChannelName(option), selected))
+                    {
+                        document.CloudChannel = i;
+                    }
+                    if (selected)
+                    {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            const auto currentSampling = static_cast<MaterialGraphBake::CloudVolumeSampling>(document.CloudSampling);
+            ImGui::SetNextItemWidth(width);
+            if (ImGui::BeginCombo("評価方式##GraphCloud",
+                                  MaterialGraphBake::CloudVolumeSamplingName(currentSampling)))
+            {
+                constexpr int kSamplingCount = static_cast<int>(MaterialGraphBake::CloudVolumeSampling::Count);
+                for (int i = 0; i < kSamplingCount; ++i)
+                {
+                    const auto option = static_cast<MaterialGraphBake::CloudVolumeSampling>(i);
+                    const bool selected = (i == document.CloudSampling);
+                    if (ImGui::Selectable(MaterialGraphBake::CloudVolumeSamplingName(option), selected))
+                    {
+                        document.CloudSampling = i;
+                    }
+                    if (selected)
+                    {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SetNextItemWidth(width);
+            ImGui::Combo("解像度##GraphCloud", &document.CloudResolution, "64^3 (高速)\000128^3\0");
+            ImGui::SetNextItemWidth(width);
+            ImGui::DragFloat("評価スケール##GraphCloud", &document.CloudScale, 0.05f, 0.1f, 16.0f, "%.2f",
+                             ImGuiSliderFlags_AlwaysClamp);
+            const bool cloudRunning = document.CloudJob.valid() || document.CloudApplyRequested;
+            ImGui::BeginDisabled(cloudRunning);
+            const char* buttonText = "フラクタル雲に適用";
+            if (cloudRunning)
+            {
+                buttonText = "雲ノイズを生成中...";
+            }
+            if (ImGui::Button(buttonText, ImVec2(width, 0.0f)))
+            {
+                document.CloudApplyRequested = true;
+            }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("編集中のグラフ（保存前でも可）を評価し、プロシージャルクラウドのベース形状へ適用します。");
+            if (!document.CloudStatus.empty())
+            {
+                ImGui::TextWrapped("%s", document.CloudStatus.c_str());
             }
         }
         // ---- ライブ更新（Time を使う式をマテリアル上で動かす）
@@ -6333,6 +6419,77 @@ namespace
                                             : "OBJ を書き出しました。アセット登録失敗: " + error;
     }
 
+    void PollCloudJob(GraphDocument& document)
+    {
+        if (!document.CloudJob.valid())
+        {
+            return;
+        }
+        if (document.CloudJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            return;
+        }
+        const MaterialGraphBake::CloudVolumeResult result = document.CloudJob.get();
+        if (!result.Success)
+        {
+            document.CloudStatus = "フラクタル雲への適用失敗: " + result.Error;
+            return;
+        }
+        CloudRenderer::SetCustomBaseNoise(result.Density, result.Extent, document.CloudJobLabel);
+        const char* modeText = "2D→3D変換";
+        if (result.EvaluatedIn3D)
+        {
+            modeText = "3D直接評価";
+        }
+        char timing[64]{};
+        snprintf(timing, sizeof(timing), "%.2f 秒", result.Seconds);
+        std::string status = "フラクタル雲に適用しました (" +
+                             std::string(MaterialGraphBake::CloudVolumeChannelName(result.ResolvedChannel)) + " / " +
+                             modeText + " / " + timing + ")";
+        if (!CloudRenderer::GetSettings().Enabled)
+        {
+            status += "（プロシージャルクラウドで Enable clouds を有効にしてください）";
+        }
+        document.CloudStatus = std::move(status);
+    }
+
+    void StartCloudApplyJob(AssetHandle material, GraphDocument& document)
+    {
+        if (document.CloudJob.valid())
+        {
+            return;
+        }
+        MaterialGraphBake::CloudVolumeRequest request;
+        request.Graph = document.Graph;
+        if (document.CloudResolution == 0)
+        {
+            request.Extent = 64;
+        }
+        else
+        {
+            request.Extent = 128;
+        }
+        request.Time = document.Graph.Settings.BakeTime;
+        request.Scale = document.CloudScale;
+        request.Channel = static_cast<MaterialGraphBake::CloudVolumeChannel>(document.CloudChannel);
+        request.Sampling = static_cast<MaterialGraphBake::CloudVolumeSampling>(document.CloudSampling);
+        request.Seed = CloudRenderer::GetSettings().Seed;
+        request.TexturePaths = MaterialGraphBake::CollectTexturePaths(request.Graph);
+
+        std::string displayName = "マテリアル";
+        const std::filesystem::path materialPath = MaterialManager::Registry().Resolve(material);
+        if (!materialPath.empty())
+        {
+            displayName = ProceduralIO::ToUtf8(materialPath.stem());
+        }
+        document.CloudJobLabel = "マテリアルグラフ: " + displayName;
+        document.CloudStatus = "フラクタル雲ノイズを生成中...";
+        document.CloudJob = std::async(std::launch::async, [request = std::move(request)]() {
+            BackgroundTasks::Scope task("フラクタル雲ノイズの生成");
+            return MaterialGraphBake::GenerateCloudVolume(request);
+        });
+    }
+
     bool PrepareHeightNode(const MaterialGraph& graph, bool solidTerrain, MaterialGraphBake::NodeRequest& request,
                            std::string& status)
     {
@@ -8074,6 +8231,12 @@ void MaterialGraphEditor::Draw(AssetHandle material)
         {
             document.SolidTerrainRequested = false;
             ScheduleDisplacementBake(material, document, 0, true);
+        }
+        PollCloudJob(document);
+        if (document.CloudApplyRequested)
+        {
+            document.CloudApplyRequested = false;
+            StartCloudApplyJob(material, document);
         }
         // 左パネルの「選択ノードをプレビュー」用に、単一選択のノードを記録する
         if (document.AutoApply)

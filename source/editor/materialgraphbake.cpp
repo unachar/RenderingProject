@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cwctype>
 #include <memory>
 #include <thread>
 #ifdef _WIN32
@@ -1319,6 +1320,834 @@ namespace MaterialGraphBake
             return result;
         }
         result.File = request.File;
+        result.Success = true;
+        result.Seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        return result;
+    }
+
+    namespace
+    {
+        bool EndsWithCaseInsensitive(const std::wstring& text, const std::wstring& suffix)
+        {
+            if (text.size() < suffix.size())
+            {
+                return false;
+            }
+            const size_t offset = text.size() - suffix.size();
+            for (size_t i = 0; i < suffix.size(); ++i)
+            {
+                const wchar_t left = std::towlower(text[offset + i]);
+                const wchar_t right = std::towlower(suffix[i]);
+                if (left != right)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        std::string StripCloudGraphSuffix(const std::filesystem::path& path)
+        {
+            std::wstring name = path.filename().wstring();
+            const std::wstring materialGraphSuffix = L".material.graph.json";
+            const std::wstring graphSuffix = L".graph.json";
+            const std::wstring materialSuffix = L".material";
+            if (EndsWithCaseInsensitive(name, materialGraphSuffix))
+            {
+                name.resize(name.size() - materialGraphSuffix.size());
+            }
+            else if (EndsWithCaseInsensitive(name, graphSuffix))
+            {
+                name.resize(name.size() - graphSuffix.size());
+            }
+            else if (EndsWithCaseInsensitive(name, materialSuffix))
+            {
+                name.resize(name.size() - materialSuffix.size());
+            }
+            if (name.empty())
+            {
+                return ProceduralIO::ToUtf8(path.filename());
+            }
+            return ProceduralIO::ToUtf8(std::filesystem::path(name));
+        }
+
+        bool ResolveCloudOutputPin(const MaterialGraph& graph, const MaterialGraphNode& output,
+                                   CloudVolumeChannel requested, Pin& resolvedPin, CloudVolumeChannel& resolvedChannel,
+                                   std::string& error)
+        {
+            const auto hasSource = [&](Pin pin) -> bool {
+                return MaterialGraphEval::ResolveSource(graph, output, PinIndex(pin)) != nullptr;
+            };
+
+            if (requested == CloudVolumeChannel::Auto)
+            {
+                if (graph.Settings.IsField())
+                {
+                    if (hasSource(Pin::Density))
+                    {
+                        resolvedPin = Pin::Density;
+                        resolvedChannel = CloudVolumeChannel::Density;
+                        return true;
+                    }
+                    if (hasSource(Pin::SignedDistance))
+                    {
+                        resolvedPin = Pin::SignedDistance;
+                        resolvedChannel = CloudVolumeChannel::SignedDistance;
+                        return true;
+                    }
+                    if (hasSource(Pin::BaseColor))
+                    {
+                        resolvedPin = Pin::BaseColor;
+                        resolvedChannel = CloudVolumeChannel::BaseColor;
+                        return true;
+                    }
+                }
+                else
+                {
+                    if (hasSource(Pin::Opacity))
+                    {
+                        resolvedPin = Pin::Opacity;
+                        resolvedChannel = CloudVolumeChannel::Opacity;
+                        return true;
+                    }
+                    if (hasSource(Pin::OpacityMask))
+                    {
+                        resolvedPin = Pin::OpacityMask;
+                        resolvedChannel = CloudVolumeChannel::OpacityMask;
+                        return true;
+                    }
+                    if (hasSource(Pin::BaseColor))
+                    {
+                        resolvedPin = Pin::BaseColor;
+                        resolvedChannel = CloudVolumeChannel::BaseColor;
+                        return true;
+                    }
+                    if (hasSource(Pin::Height))
+                    {
+                        resolvedPin = Pin::Height;
+                        resolvedChannel = CloudVolumeChannel::Height;
+                        return true;
+                    }
+                    if (hasSource(Pin::Displacement))
+                    {
+                        resolvedPin = Pin::Displacement;
+                        resolvedChannel = CloudVolumeChannel::Height;
+                        return true;
+                    }
+                    if (hasSource(Pin::Emissive))
+                    {
+                        resolvedPin = Pin::Emissive;
+                        resolvedChannel = CloudVolumeChannel::Emissive;
+                        return true;
+                    }
+                }
+                error = "Material Output に雲へ変換できる入力が接続されていません。";
+                return false;
+            }
+
+            switch (requested)
+            {
+                case CloudVolumeChannel::BaseColor:
+                    resolvedPin = Pin::BaseColor;
+                    break;
+                case CloudVolumeChannel::Opacity:
+                    resolvedPin = Pin::Opacity;
+                    break;
+                case CloudVolumeChannel::OpacityMask:
+                    resolvedPin = Pin::OpacityMask;
+                    break;
+                case CloudVolumeChannel::Density:
+                    resolvedPin = Pin::Density;
+                    break;
+                case CloudVolumeChannel::SignedDistance:
+                    resolvedPin = Pin::SignedDistance;
+                    break;
+                case CloudVolumeChannel::Height:
+                    if (hasSource(Pin::Height))
+                    {
+                        resolvedPin = Pin::Height;
+                    }
+                    else if (hasSource(Pin::Displacement))
+                    {
+                        resolvedPin = Pin::Displacement;
+                    }
+                    else
+                    {
+                        resolvedPin = Pin::Height;
+                    }
+                    break;
+                case CloudVolumeChannel::Emissive:
+                    resolvedPin = Pin::Emissive;
+                    break;
+                default:
+                    resolvedPin = Pin::BaseColor;
+                    break;
+            }
+            resolvedChannel = requested;
+            if (!hasSource(resolvedPin))
+            {
+                error = std::string(CloudVolumeChannelName(requested)) + " が Material Output に接続されていません。";
+                return false;
+            }
+            return true;
+        }
+
+        float ExtractCloudScalar(const Value& value, Pin pin)
+        {
+            float scalar = 0.0f;
+            if (pin == Pin::BaseColor || pin == Pin::Emissive)
+            {
+                if (value.N <= 1)
+                {
+                    scalar = value.V[0];
+                }
+                else
+                {
+                    scalar = 0.2126f * value.V[0] + 0.7152f * value.V[1] + 0.0722f * value.V[2];
+                }
+            }
+            else if (pin == Pin::SignedDistance)
+            {
+                // SignedDistance は負の値が内部を表すため、反転して内部ほど高密度にする。
+                scalar = -value.V[0];
+            }
+            else
+            {
+                scalar = value.V[0];
+            }
+            if (!std::isfinite(scalar))
+            {
+                return 0.0f;
+            }
+            return scalar;
+        }
+
+        bool NormalizeRawCloudScalars(std::vector<float>& values, Pin pin, std::string& error)
+        {
+            if (values.empty())
+            {
+                error = "評価結果が空です。";
+                return false;
+            }
+            float minValue = values[0];
+            float maxValue = values[0];
+            for (const float v : values)
+            {
+                if (v < minValue)
+                {
+                    minValue = v;
+                }
+                if (v > maxValue)
+                {
+                    maxValue = v;
+                }
+            }
+            const float span = maxValue - minValue;
+            if (span < 1e-5f)
+            {
+                error = "出力値が一定のため雲形状を生成できません。ノイズやテクスチャを接続してください。";
+                return false;
+            }
+
+            if (pin == Pin::SignedDistance || (pin == Pin::Density && minValue < -1e-3f))
+            {
+                // 0 を境界とする符号付きフィールドは tanh で 0 付近を中心に [0, 1] へ写像する。
+                const float maxAbs = (std::max)(std::fabs(minValue), std::fabs(maxValue));
+                const float halfScale = (std::max)(maxAbs * 0.5f, 1e-4f);
+                for (float& v : values)
+                {
+                    v = Saturate(0.5f + 0.5f * std::tanh(v / halfScale));
+                }
+                return true;
+            }
+
+            if (pin == Pin::Emissive && maxValue > 1.001f)
+            {
+                const float invPeak = 1.0f / maxValue;
+                for (float& v : values)
+                {
+                    v = Saturate(v * invPeak);
+                }
+                return true;
+            }
+
+            if (minValue < -1e-3f || maxValue > 1.001f)
+            {
+                const float invSpan = 1.0f / span;
+                for (float& v : values)
+                {
+                    v = Saturate((v - minValue) * invSpan);
+                }
+                return true;
+            }
+
+            for (float& v : values)
+            {
+                v = Saturate(v);
+            }
+            return true;
+        }
+
+        bool HasBoundarySeam2D(const ProcStudio::Image& image)
+        {
+            const int width = image.Width;
+            const int height = image.Height;
+            if (width < 4 || height < 4)
+            {
+                return false;
+            }
+            double boundarySumSq = 0.0;
+            size_t boundaryCount = 0;
+            double interiorSumSq = 0.0;
+            size_t interiorCount = 0;
+
+            for (int y = 0; y < height; ++y)
+            {
+                const size_t row = static_cast<size_t>(y) * static_cast<size_t>(width);
+                const double edgeDiff = static_cast<double>(image.Pixels[row].X) -
+                                        static_cast<double>(image.Pixels[row + static_cast<size_t>(width - 1)].X);
+                boundarySumSq += edgeDiff * edgeDiff;
+                ++boundaryCount;
+
+                const double midDiff = static_cast<double>(image.Pixels[row + static_cast<size_t>(width / 2)].X) -
+                                       static_cast<double>(image.Pixels[row + static_cast<size_t>(width / 2 - 1)].X);
+                interiorSumSq += midDiff * midDiff;
+                ++interiorCount;
+            }
+            for (int x = 0; x < width; ++x)
+            {
+                const size_t col = static_cast<size_t>(x);
+                const size_t bottomRow = static_cast<size_t>(height - 1) * static_cast<size_t>(width);
+                const double edgeDiff = static_cast<double>(image.Pixels[col].X) -
+                                        static_cast<double>(image.Pixels[bottomRow + col].X);
+                boundarySumSq += edgeDiff * edgeDiff;
+                ++boundaryCount;
+
+                const size_t midRow = static_cast<size_t>(height / 2) * static_cast<size_t>(width);
+                const size_t prevMidRow = static_cast<size_t>(height / 2 - 1) * static_cast<size_t>(width);
+                const double midDiff = static_cast<double>(image.Pixels[midRow + col].X) -
+                                       static_cast<double>(image.Pixels[prevMidRow + col].X);
+                interiorSumSq += midDiff * midDiff;
+                ++interiorCount;
+            }
+
+            if (boundaryCount == 0 || interiorCount == 0)
+            {
+                return false;
+            }
+            const double boundaryRms = std::sqrt(boundarySumSq / static_cast<double>(boundaryCount));
+            const double interiorRms = std::sqrt(interiorSumSq / static_cast<double>(interiorCount));
+            return boundaryRms > interiorRms * 1.35 + 0.015;
+        }
+
+        bool HasBoundarySeam3D(const std::vector<float>& values, int extent)
+        {
+            if (extent < 4)
+            {
+                return false;
+            }
+            const size_t n = static_cast<size_t>(extent);
+            const size_t half = n / 2;
+            const auto at = [&](size_t x, size_t y, size_t z) -> double {
+                return static_cast<double>(values[(z * n + y) * n + x]);
+            };
+
+            double boundarySumSq = 0.0;
+            size_t boundaryCount = 0;
+            double interiorSumSq = 0.0;
+            size_t interiorCount = 0;
+
+            for (size_t z = 0; z < n; ++z)
+            {
+                for (size_t y = 0; y < n; ++y)
+                {
+                    const double edgeDiff = at(0, y, z) - at(n - 1, y, z);
+                    boundarySumSq += edgeDiff * edgeDiff;
+                    ++boundaryCount;
+
+                    const double midDiff = at(half, y, z) - at(half - 1, y, z);
+                    interiorSumSq += midDiff * midDiff;
+                    ++interiorCount;
+                }
+            }
+            for (size_t z = 0; z < n; ++z)
+            {
+                for (size_t x = 0; x < n; ++x)
+                {
+                    const double edgeDiff = at(x, 0, z) - at(x, n - 1, z);
+                    boundarySumSq += edgeDiff * edgeDiff;
+                    ++boundaryCount;
+
+                    const double midDiff = at(x, half, z) - at(x, half - 1, z);
+                    interiorSumSq += midDiff * midDiff;
+                    ++interiorCount;
+                }
+            }
+            for (size_t y = 0; y < n; ++y)
+            {
+                for (size_t x = 0; x < n; ++x)
+                {
+                    const double edgeDiff = at(x, y, 0) - at(x, y, n - 1);
+                    boundarySumSq += edgeDiff * edgeDiff;
+                    ++boundaryCount;
+
+                    const double midDiff = at(x, y, half) - at(x, y, half - 1);
+                    interiorSumSq += midDiff * midDiff;
+                    ++interiorCount;
+                }
+            }
+
+            if (boundaryCount == 0 || interiorCount == 0)
+            {
+                return false;
+            }
+            const double boundaryRms = std::sqrt(boundarySumSq / static_cast<double>(boundaryCount));
+            const double interiorRms = std::sqrt(interiorSumSq / static_cast<double>(interiorCount));
+            return boundaryRms > interiorRms * 1.35 + 0.015;
+        }
+
+        // 非周期の 3D ボリュームを、分散を保ちながら半周期ブレンドで 3 軸とも継ぎ目なしにする。
+        void MakeSeamlessVolume3D(std::vector<float>& values, int extent)
+        {
+            if (extent < 4)
+            {
+                return;
+            }
+            const size_t n = static_cast<size_t>(extent);
+            const size_t half = n / 2;
+            double sum = 0.0;
+            for (const float v : values)
+            {
+                sum += static_cast<double>(v);
+            }
+            const float mean = static_cast<float>(sum / static_cast<double>(values.size()));
+
+            const std::vector<float> source = values;
+            const auto at = [&](size_t x, size_t y, size_t z) -> float {
+                const size_t wx = x % n;
+                const size_t wy = y % n;
+                const size_t wz = z % n;
+                return source[(wz * n + wy) * n + wx];
+            };
+
+            constexpr float kPi = 3.14159265f;
+            std::vector<float> axisWeight(n, 0.0f);
+            for (size_t i = 0; i < n; ++i)
+            {
+                const float s = std::sin(kPi * (static_cast<float>(i) + 0.5f) / static_cast<float>(n));
+                axisWeight[i] = s * s;
+            }
+
+            for (size_t z = 0; z < n; ++z)
+            {
+                const float wz0 = axisWeight[z];
+                const float wz1 = 1.0f - wz0;
+                const size_t zShift = (z + half) % n;
+                for (size_t y = 0; y < n; ++y)
+                {
+                    const float wy0 = axisWeight[y];
+                    const float wy1 = 1.0f - wy0;
+                    const size_t yShift = (y + half) % n;
+                    for (size_t x = 0; x < n; ++x)
+                    {
+                        const float wx0 = axisWeight[x];
+                        const float wx1 = 1.0f - wx0;
+                        const size_t xShift = (x + half) % n;
+
+                        const float weights[8] = {
+                            wx0 * wy0 * wz0,
+                            wx1 * wy0 * wz0,
+                            wx0 * wy1 * wz0,
+                            wx1 * wy1 * wz0,
+                            wx0 * wy0 * wz1,
+                            wx1 * wy0 * wz1,
+                            wx0 * wy1 * wz1,
+                            wx1 * wy1 * wz1
+                        };
+                        const float samples[8] = {
+                            at(x, y, z),
+                            at(xShift, y, z),
+                            at(x, yShift, z),
+                            at(xShift, yShift, z),
+                            at(x, y, zShift),
+                            at(xShift, y, zShift),
+                            at(x, yShift, zShift),
+                            at(xShift, yShift, zShift)
+                        };
+
+                        float normSq = 0.0f;
+                        float accum = 0.0f;
+                        for (int i = 0; i < 8; ++i)
+                        {
+                            normSq += weights[i] * weights[i];
+                            accum += weights[i] * (samples[i] - mean);
+                        }
+                        const float norm = std::sqrt((std::max)(normSq, 1e-8f));
+                        values[(z * n + y) * n + x] = Saturate(accum / norm + mean);
+                    }
+                }
+            }
+        }
+    } // namespace
+
+    const char* CloudVolumeChannelName(CloudVolumeChannel channel)
+    {
+        switch (channel)
+        {
+            case CloudVolumeChannel::Auto:
+                return "自動";
+            case CloudVolumeChannel::BaseColor:
+                return "BaseColor";
+            case CloudVolumeChannel::Opacity:
+                return "Opacity";
+            case CloudVolumeChannel::OpacityMask:
+                return "OpacityMask";
+            case CloudVolumeChannel::Density:
+                return "Density";
+            case CloudVolumeChannel::SignedDistance:
+                return "SignedDistance";
+            case CloudVolumeChannel::Height:
+                return "Height / Displacement";
+            case CloudVolumeChannel::Emissive:
+                return "Emissive";
+            default:
+                return "自動";
+        }
+    }
+
+    const char* CloudVolumeSamplingName(CloudVolumeSampling sampling)
+    {
+        switch (sampling)
+        {
+            case CloudVolumeSampling::Auto:
+                return "自動 (3D対応ノードは直接評価)";
+            case CloudVolumeSampling::Direct3D:
+                return "3D 座標で直接評価";
+            case CloudVolumeSampling::Lift2DTo3D:
+                return "2D 評価 → 3D 周期ボリューム変換";
+            default:
+                return "自動 (3D対応ノードは直接評価)";
+        }
+    }
+
+    std::unordered_map<AssetHandle, std::filesystem::path> CollectTexturePaths(const MaterialGraph& graph)
+    {
+        return GraphTexturePaths(graph);
+    }
+
+    bool LoadGraphForCloudVolume(const std::filesystem::path& path, MaterialGraph& graph,
+                                 std::unordered_map<AssetHandle, std::filesystem::path>& texturePaths,
+                                 std::string& displayName, std::string& error)
+    {
+        error.clear();
+        texturePaths.clear();
+        displayName = StripCloudGraphSuffix(path);
+
+        const std::wstring filename = path.filename().wstring();
+        const bool isGraphFile = EndsWithCaseInsensitive(filename, L".graph.json");
+        if (isGraphFile)
+        {
+            if (!MaterialGraph::Load(path, graph, error))
+            {
+                return false;
+            }
+            texturePaths = GraphTexturePaths(graph);
+            return true;
+        }
+
+        std::filesystem::path graphPath = path;
+        graphPath += ".graph.json";
+        std::error_code fsError;
+        const bool hasGraphSidecar = std::filesystem::exists(graphPath, fsError) && !fsError;
+        if (hasGraphSidecar)
+        {
+            if (!MaterialGraph::Load(graphPath, graph, error))
+            {
+                return false;
+            }
+            texturePaths = GraphTexturePaths(graph);
+            return true;
+        }
+
+        MaterialAssetData materialAsset;
+        if (!MaterialSerializer::Load(path, materialAsset, error))
+        {
+            return false;
+        }
+        graph = MaterialGraph::FromMaterial(materialAsset);
+        texturePaths = GraphTexturePaths(graph);
+        return true;
+    }
+
+    CloudVolumeResult GenerateCloudVolume(const CloudVolumeRequest& request)
+    {
+        const auto start = std::chrono::steady_clock::now();
+        CloudVolumeResult result;
+
+#ifdef _WIN32
+        const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        struct ComScope
+        {
+            bool Active;
+            ~ComScope()
+            {
+                if (Active)
+                {
+                    CoUninitialize();
+                }
+            }
+        } comScope{SUCCEEDED(apartment)};
+#endif
+
+        MaterialGraph expandedGraph;
+        const MaterialGraph* activeGraph = &request.Graph;
+        if (request.Graph.NeedsExpansion())
+        {
+            if (!request.Graph.Expand(expandedGraph, result.Error))
+            {
+                return result;
+            }
+            activeGraph = &expandedGraph;
+        }
+        if (!activeGraph->Validate(result.Error))
+        {
+            return result;
+        }
+
+        const MaterialGraphNode* output = FindOutputNode(*activeGraph);
+        if (!output || output->InputPins.size() < PinIndex(Pin::Count))
+        {
+            result.Error = "Material Output ノードがありません。";
+            return result;
+        }
+
+        Pin targetPin = Pin::BaseColor;
+        CloudVolumeChannel resolvedChannel = CloudVolumeChannel::BaseColor;
+        if (!ResolveCloudOutputPin(*activeGraph, *output, request.Channel, targetPin, resolvedChannel, result.Error))
+        {
+            return result;
+        }
+        result.ResolvedChannel = resolvedChannel;
+
+        const MaterialGraphNode* sourceNode = MaterialGraphEval::ResolveSource(*activeGraph, *output, PinIndex(targetPin));
+        if (sourceNode != nullptr && activeGraph->UsesCustomHlsl(sourceNode->Id))
+        {
+            result.Error = "CustomHLSL ノードは CPU 評価の雲ボリューム生成に対応していません。";
+            return result;
+        }
+
+        MaterialGraphEval::Topology topology;
+        MaterialGraphEval::BuildTopology(*activeGraph, topology);
+
+        bool sourceIsSpatial = false;
+        if (sourceNode != nullptr)
+        {
+            const auto foundIndex = topology.Index.find(sourceNode->Id);
+            if (foundIndex != topology.Index.end())
+            {
+                sourceIsSpatial = topology.Spatial[foundIndex->second] != 0;
+            }
+        }
+
+        bool evaluateIn3D = false;
+        if (request.Sampling == CloudVolumeSampling::Direct3D)
+        {
+            evaluateIn3D = true;
+        }
+        else if (request.Sampling == CloudVolumeSampling::Lift2DTo3D)
+        {
+            evaluateIn3D = false;
+        }
+        else
+        {
+            evaluateIn3D = sourceIsSpatial;
+        }
+        result.EvaluatedIn3D = evaluateIn3D;
+
+        const int extent = std::clamp(request.Extent, 16, 128);
+        const float scale = std::clamp(request.Scale, 0.05f, 32.0f);
+        const int textureLimit = std::clamp(extent * 4, 256, 1024);
+
+        TextureCache textures;
+        LoadTextures(request.TexturePaths, textureLimit, textures, nullptr);
+        const auto sampler = MakeSampler(textures);
+
+        int threads = request.Threads;
+        if (threads <= 0)
+        {
+            threads = (std::max)(1, static_cast<int>(std::thread::hardware_concurrency()) / 2);
+        }
+        threads = std::clamp(threads, 1, 32);
+
+        const size_t pinIndex = PinIndex(targetPin);
+
+        if (evaluateIn3D)
+        {
+            const size_t n = static_cast<size_t>(extent);
+            std::vector<float> density(n * n * n, 0.0f);
+            const float invExtent = 1.0f / static_cast<float>(extent);
+            const int workerCount = (std::min)(threads, extent);
+            std::atomic<int> nextSlice{0};
+
+            const auto worker = [&]() {
+                Evaluator evaluator(*activeGraph, topology, sampler);
+                for (int z = nextSlice.fetch_add(1); z < extent; z = nextSlice.fetch_add(1))
+                {
+                    if (MaterialGraphGpu::IsCancelled())
+                    {
+                        break;
+                    }
+                    const float fz = (static_cast<float>(z) + 0.5f) * invExtent;
+                    const float pz = (fz * 2.0f - 1.0f) * scale;
+                    for (int y = 0; y < extent; ++y)
+                    {
+                        const float fy = (static_cast<float>(y) + 0.5f) * invExtent;
+                        const float py = (fy * 2.0f - 1.0f) * scale;
+                        float* row = density.data() + (static_cast<size_t>(z) * n + static_cast<size_t>(y)) * n;
+                        for (int x = 0; x < extent; ++x)
+                        {
+                            const float fx = (static_cast<float>(x) + 0.5f) * invExtent;
+                            const float px = (fx * 2.0f - 1.0f) * scale;
+
+                            Context context;
+                            context.UV[0] = fx * scale;
+                            context.UV[1] = fz * scale;
+                            context.Position[0] = px;
+                            context.Position[1] = py;
+                            context.Position[2] = pz;
+                            context.Normal[0] = 0.0f;
+                            context.Normal[1] = 1.0f;
+                            context.Normal[2] = 0.0f;
+                            context.Camera[0] = 0.0f;
+                            context.Camera[1] = 0.0f;
+                            context.Camera[2] = -1.0f;
+                            context.Time = request.Time;
+                            context.PixelSize = invExtent * scale;
+                            evaluator.Reset(context);
+
+                            const Value value = evaluator.Input(*output, pinIndex, 0);
+                            row[x] = ExtractCloudScalar(value, targetPin);
+                        }
+                    }
+                }
+            };
+
+            std::vector<std::thread> pool;
+            for (int i = 1; i < workerCount; ++i)
+            {
+                pool.emplace_back(worker);
+            }
+            worker();
+            for (auto& thread : pool)
+            {
+                thread.join();
+            }
+
+            if (MaterialGraphGpu::IsCancelled())
+            {
+                result.Error = "アプリの終了により雲ボリューム生成を中止しました。";
+                return result;
+            }
+            if (!NormalizeRawCloudScalars(density, targetPin, result.Error))
+            {
+                return result;
+            }
+            if (HasBoundarySeam3D(density, extent))
+            {
+                MakeSeamlessVolume3D(density, extent);
+            }
+            result.Density = std::move(density);
+            result.Extent = extent;
+        }
+        else
+        {
+            const int imageResolution = std::clamp(extent * 2, 128, 256);
+            const size_t pixelCount = static_cast<size_t>(imageResolution) * static_cast<size_t>(imageResolution);
+            std::vector<float> scalars(pixelCount, 0.0f);
+            const float invResolution = 1.0f / static_cast<float>(imageResolution);
+            const int workerCount = (std::min)(threads, imageResolution);
+            std::atomic<int> nextRow{0};
+
+            const auto worker = [&]() {
+                Evaluator evaluator(*activeGraph, topology, sampler);
+                for (int y = nextRow.fetch_add(1); y < imageResolution; y = nextRow.fetch_add(1))
+                {
+                    if (MaterialGraphGpu::IsCancelled())
+                    {
+                        break;
+                    }
+                    const float fy = (static_cast<float>(y) + 0.5f) * invResolution;
+                    for (int x = 0; x < imageResolution; ++x)
+                    {
+                        const float fx = (static_cast<float>(x) + 0.5f) * invResolution;
+
+                        Context context;
+                        context.UV[0] = fx * scale;
+                        context.UV[1] = fy * scale;
+                        context.Position[0] = (fx * 2.0f - 1.0f) * scale;
+                        context.Position[1] = (1.0f - fy * 2.0f) * scale;
+                        context.Position[2] = 0.0f;
+                        context.Normal[0] = 0.0f;
+                        context.Normal[1] = 0.0f;
+                        context.Normal[2] = -1.0f;
+                        context.Camera[0] = 0.0f;
+                        context.Camera[1] = 0.0f;
+                        context.Camera[2] = -1.0f;
+                        context.Time = request.Time;
+                        context.PixelSize = invResolution * scale;
+                        evaluator.Reset(context);
+
+                        const Value value = evaluator.Input(*output, pinIndex, 0);
+                        const size_t pixelIndex = static_cast<size_t>(y) * static_cast<size_t>(imageResolution) +
+                                                  static_cast<size_t>(x);
+                        scalars[pixelIndex] = ExtractCloudScalar(value, targetPin);
+                    }
+                }
+            };
+
+            std::vector<std::thread> pool;
+            for (int i = 1; i < workerCount; ++i)
+            {
+                pool.emplace_back(worker);
+            }
+            worker();
+            for (auto& thread : pool)
+            {
+                thread.join();
+            }
+
+            if (MaterialGraphGpu::IsCancelled())
+            {
+                result.Error = "アプリの終了により雲ボリューム生成を中止しました。";
+                return result;
+            }
+            if (!NormalizeRawCloudScalars(scalars, targetPin, result.Error))
+            {
+                return result;
+            }
+
+            ProcStudio::Image image;
+            image.Width = imageResolution;
+            image.Height = imageResolution;
+            image.Pixels.resize(pixelCount);
+            for (size_t i = 0; i < pixelCount; ++i)
+            {
+                const float v = scalars[i];
+                image.Pixels[i] = {v, v, v, 1.0f};
+            }
+            if (HasBoundarySeam2D(image))
+            {
+                MakeSeamless(image);
+            }
+
+            const int octaves = std::clamp(request.Octaves, 1, 6);
+            const float verticalVariation = std::clamp(request.VerticalVariation, 0.0f, 4.0f);
+            ProcStudio::Volume volume =
+                ProcStudio::VolumeFromImage(image, extent, octaves, verticalVariation, request.Seed);
+            result.Density = std::move(volume.Density);
+            result.Extent = volume.Extent;
+        }
+
         result.Success = true;
         result.Seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         return result;
