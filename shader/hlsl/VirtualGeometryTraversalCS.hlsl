@@ -462,10 +462,18 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, VGInst
                 continue;
             }
             bool resident = true;
+            // このディスパッチ中に常駐状態は変わらず、使用・要求ビットは立つだけ。
+            // 同じページが連続すれば最初の実要求で予測分の昇格まで済む。
+            uint previousPage = 0u;
             for (uint child = 0; child < node.ChildCount; ++child)
             {
                 uint indexInAsset = Hierarchy[asset.HierarchyIndexOffset + node.FirstChild + child];
                 VirtualGeometryGPUCluster cluster = Clusters[asset.ClusterOffset + indexInAsset];
+                if (child != 0u && previousPage == cluster.PageIndex)
+                {
+                    continue;
+                }
+                previousPage = cluster.PageIndex;
                 if (!PageResident(asset, cluster))
                 {
                     resident = false;
@@ -546,9 +554,7 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, VGInst
         record.Flags = assetId;
         Visible[OutputBase + offset] = record;
         VirtualGeometryGPUCluster cluster = Clusters[record.ClusterIndex];
-        uint page = asset.VertexOffset + cluster.PageIndex;
-        uint unused;
-        PageUsage.InterlockedOr((page / 32) * 4, 1u << (page & 31u), unused);
+        // ルートも細分化した子も PageResident が成功したときに使用ビットを立てている。
         localTriangles += cluster.TriangleCount;
         Stat(32 + cluster.Level * 4);
     }
