@@ -67,10 +67,6 @@ groupshared float3 LumenMaximum[8];
     uint u = (axis + 1) % 3;
     uint v = (axis + 2) % 3;
     uint2 texel = id.xy + uint2(face * 16, work.y * 16);
-    LumenPosition[texel] = 0;
-    LumenNormal[texel] = 0;
-    LumenDiffuse[texel] = 0;
-    LumenEmission[texel] = 0;
     LumenTotalRead[texel] = LumenTotalWrite[texel] = 0;
     LumenIndirectRead[texel] = LumenIndirectWrite[texel] = 0;
     LumenBounds bounds = LumenMeshBounds[work.y];
@@ -100,6 +96,11 @@ groupshared float3 LumenMaximum[8];
     }
     if (query.CommittedStatus() == COMMITTED_NOTHING)
     {
+        // Hit texels replace all four attributes below. Only misses need the zero payload.
+        LumenPosition[texel] = 0;
+        LumenNormal[texel] = 0;
+        LumenDiffuse[texel] = 0;
+        LumenEmission[texel] = 0;
         return;
     }
     uint primitive = REFLECTION_COMMITTED_PRIMITIVE(query);
