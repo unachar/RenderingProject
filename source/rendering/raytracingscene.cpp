@@ -272,11 +272,11 @@ namespace
         {
             geometry.TextureIndex = modelTexture;
         }
-        geometry.Texture = TextureManager::GetTextureResource(geometry.TextureIndex);
+        geometry.Texture = TextureManager::GetTextureResource(geometry.TextureIndex, &geometry.TextureResidentMip,
+                                                         nullptr, &geometry.TextureAllowsComputeRead);
         if (geometry.Texture)
         {
             TextureManager::TouchTexture(geometry.TextureIndex);
-            geometry.TextureResidentMip = TextureManager::GetTextureResidentMip(geometry.TextureIndex);
         }
         ApplyDynamicShadowMask(geometry, entity, slot);
     }

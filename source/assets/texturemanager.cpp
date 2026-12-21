@@ -1366,6 +1366,7 @@ int TextureManager::LoadIesProfile(const filesystem::path& fileName)
             data.Resource = LoadTextureToDevice(GraphicsDevice::GetDevice(), image.GetMetadata(), image,
                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            data.AllowComputeRead = true;
             if (data.Resource)
             {
                 lock_guard<mutex> lock(g_TextureMutex);
@@ -1515,12 +1516,17 @@ int TextureManager::GetDefaultTextureIndex()
     return -1;
 }
 
-ComPtr<ID3D12Resource> TextureManager::GetTextureResource(int srvIndex, UINT* residentMip, uint64_t* contentRevision)
+ComPtr<ID3D12Resource> TextureManager::GetTextureResource(int srvIndex, UINT* residentMip, uint64_t* contentRevision,
+                                                          bool* allowComputeRead)
 {
     lock_guard<mutex> lock(g_TextureMutex);
     const auto* entry = FindTextureBySrv(srvIndex);
     if (!entry)
     {
+        if (allowComputeRead)
+        {
+            *allowComputeRead = false;
+        }
         return {};
     }
     const auto& texture = entry->second;
@@ -1531,6 +1537,10 @@ ComPtr<ID3D12Resource> TextureManager::GetTextureResource(int srvIndex, UINT* re
     if (contentRevision)
     {
         *contentRevision = texture.ContentRevision;
+    }
+    if (allowComputeRead)
+    {
+        *allowComputeRead = texture.AllowComputeRead;
     }
     return texture.Resource;
 }
@@ -1964,6 +1974,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                 auto& texture = found->second;
                 ReleaseReplacedStreamingPixels(texture.Streaming);
                 texture.Resource = move(replacement);
+                texture.AllowComputeRead = false;
                 texture.Streaming.reset();
                 texture.CommittedBytes.reset();
                 texture.CompressionCacheKey = 0;
@@ -2165,6 +2176,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                     texture.Resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 commandList->ResourceBarrier(1, &toRead);
+                texture.AllowComputeRead = true;
             }
         }
     }
@@ -2214,6 +2226,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
             }
             ReleaseReplacedStreamingPixels(texture.Streaming);
             texture.Resource = move(replacement);
+            texture.AllowComputeRead = false;
             texture.Streaming = move(streaming);
             texture.CommittedBytes.reset();
             texture.CompressionCacheKey = 0;

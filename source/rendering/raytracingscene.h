@@ -35,6 +35,7 @@ struct RaytracingGeometry
     XMFLOAT4X4 World{};
     ComPtr<ID3D12Resource> Texture;
     int TextureIndex = -1;
+    bool TextureAllowsComputeRead = false;
     UINT TextureResidentMip = 0;
     // マテリアルグラフの不透明度マスク（Dissolve など）を動的ベイクしたテクスチャ（RGBA16F、a = マスク）。
     // あれば影レイ / ガラスの表（RayShadowMaterial.hlsli）は Texture の代わりにこれを読む。null = Texture を使う

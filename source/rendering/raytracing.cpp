@@ -56,6 +56,8 @@ namespace
     // 最後の要素は VG のレイ用メッシュの版（差分更新でバッファのアドレスが変わらなくても BLAS を作り直す）。
     using GeometryKey = tuple<UINT64, UINT64, UINT, UINT, UINT, UINT, bool, UINT64, UINT64>;
 
+    bool UsesClusteredGeometry(const GeometryKey& key) { return std::get<6>(key); }
+
     // 要素範囲の割り当て（先頭から最初に入る空きを使い、解放時に隣の空きと結合する）。
     struct RangeAllocator
     {
@@ -299,6 +301,8 @@ namespace
         ComPtr<ID3D12Resource> GlassMetadata;
         vector<GlassDescriptorRecord> GlassDescriptors;
         bool GlassReady = false;
+        vector<pair<UINT, bool>> BinaryShadowAlphaSlots; // Accepted instance ID and possible cluster remap.
+        bool BinaryShadowNeedsMaterial = false;
         bool HasTransmittanceShadowCasters = false; // このフレームの TLAS に透過率の影キャスターがある
         bool GlassReading = false;
         vector<D3D12_RESOURCE_BARRIER> GlassRestore;
@@ -640,6 +644,30 @@ XMFLOAT4 g_PreviousShadowDistances{};
         vector<D3D12_RESOURCE_BARRIER> m_ReadBarriers;
         vector<D3D12_RESOURCE_BARRIER> m_FinishBarriers;
     };
+
+    void PrepareBinaryShadowInputs(GeometryReadBatch& reads, const FrameResources& frame)
+    {
+        for (const auto& [slot, clustered] : frame.BinaryShadowAlphaSlots)
+        {
+            const auto& entry = frame.SceneGeometry[slot];
+            const bool hasTexture = entry.ShadowTexture || entry.Texture;
+            const bool readsUv = hasTexture && entry.VertexView.StrideInBytes >= 32;
+            if (readsUv)
+            {
+                reads.Add(entry.Vertices.Get(), entry.VertexState);
+            }
+            if (readsUv || clustered)
+            {
+                // Cached CLAS may remap the primitive via this buffer even without any UV lookup.
+                reads.Add(entry.Indices.Get(), entry.IndexState);
+            }
+            if (!entry.ShadowTexture && !entry.TextureAllowsComputeRead)
+            {
+                // A dynamic opacity bake is already shader-readable. A static base map usually isn't.
+                reads.Add(entry.Texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
+        }
+    }
 
     bool EnsureQuantizePipeline()
     {
@@ -1821,7 +1849,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         // A failed allocation can already have replaced the result resource. Never reuse
         // an older write token for a partially prepared or failed submission.
         level.SkinVertexWriteVersion = 0;
-        if (std::get<6>(key) &&
+        if (UsesClusteredGeometry(key) &&
             (UseStandardClusters()
                  ? (BuildCachedClusteredBottomLevel(commandList, *geometry.ClusterSource, level, frame) ||
                     BuildStandardClusteredBottomLevel(commandList, *geometry.ClusterSource, level, frame))
@@ -2691,6 +2719,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
         };
         frame.GlassReady = false;
         frame.HasTransmittanceShadowCasters = false;
+        frame.BinaryShadowAlphaSlots.clear();
+        frame.BinaryShadowNeedsMaterial = false;
         frame.SceneGeometry.clear();
         auto& instances = frame.PendingInstances;
         instances.clear();
@@ -2823,6 +2853,17 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 frame.HasTransmittanceShadowCasters |= entry.ShadowMode == 3u;
             }
             instance.AccelerationStructure = bottom.Result->GetGPUVirtualAddress();
+            if (shadowMaterial)
+            {
+                // Even unusual transmittance geometry carrying the opaque bit must go through any-hit.
+                frame.BinaryShadowNeedsMaterial |=
+                    (instance.InstanceMask & (DxrShadowMask::Opaque | DxrShadowMask::AlphaTest)) != 0;
+                if (entry.ShadowMode == 2u)
+                {
+                    frame.BinaryShadowAlphaSlots.emplace_back(static_cast<UINT>(instance.InstanceID),
+                                                            UsesClusteredGeometry(key));
+                }
+            }
             instances.push_back(instance);
             entry.ClusterSource = nullptr;
             if (!keepGathered)
@@ -3409,8 +3450,9 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
     constants.SunDirection = g_SunDirection;
     // w = マテリアル対応の影レイが読める表のインスタンス数（0 = 無効：従来どおり不透明だけを判定）
     const bool materialShadows = UsesRaytracedShadows() && UsesMaterialRayShadows() && frame.GlassReady;
+    const bool binaryMaterialShadows = materialShadows && frame.BinaryShadowNeedsMaterial;
     constants.Stability = {g_Settings.StableSampling ? 1.f : 0.f, 0, 0,
-                           materialShadows ? static_cast<float>(frame.SceneGeometry.size()) : 0.0f};
+                           binaryMaterialShadows ? static_cast<float>(frame.SceneGeometry.size()) : 0.0f};
     constants.ExtentSamples = {frame.Width, frame.Height, static_cast<UINT>(clamp(g_Settings.Samples, 1, 8)),
                                static_cast<UINT>(g_Serial)};
     constants.Distances = {clamp(g_Settings.ShadowDistance, 1.0f, 50000.0f),
@@ -3557,15 +3599,19 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
     }
     {
         RenderProfiler::ScopedEvent traceProfile("DXR Shadow / AO Trace", commandList);
-        // アルファテストの影キャスターの UV / テクスチャを読むので、頂点・インデックスを読み取り可能な状態にする
-        if (materialShadows)
+        // This trace records before g_Active is published. Its resource scope belongs to
+        // the current accepted alpha instances, not to the later pixel-shader glass pass.
+        const auto trace = [&] { commandList->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1); };
+        if (materialShadows && !frame.BinaryShadowAlphaSlots.empty())
         {
-            BeginGlassRead(commandList);
-        }
-        commandList->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
-        if (materialShadows)
+            GeometryReadBatch reads(commandList);
+            PrepareBinaryShadowInputs(reads, frame);
+            reads.Begin();
+            trace();
+        } // Restores source states before NRD or any subsequent graphics consumer.
+        else
         {
-            EndGlassRead(commandList);
+            trace();
         }
     }
     if (NrdDenoiser::IsCompiled())

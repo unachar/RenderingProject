@@ -48,6 +48,7 @@ struct TextureStreamingState {
     uint64_t ResidentBytes = 3;
 };
 struct TextureData {
+    bool AllowComputeRead = false;
     MockResource Resource;
     shared_ptr<TextureStreamingState> Streaming;
     int SrvIndex = 7;

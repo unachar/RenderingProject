@@ -9,6 +9,7 @@ FILE = "source/rendering/raytracing.cpp"
 source = (ROOT / FILE).read_text(encoding="utf-8-sig")
 prefix = r"""
 #include <algorithm>
+#include "source/rendering/dxrshadowmask.h"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -44,7 +45,7 @@ struct RaytracingGeometry {
 struct Gather:vector<RaytracingGeometry>{
   RaytracingGeometry& operator[](size_t i){++gatherReads;return vector::operator[](i);}
 };
-using GeometryKey=int; using VertexSourceKey=int;using ID3D12Resource=Res;
+using GeometryKey=int; bool UsesClusteredGeometry(GeometryKey){return false;} using VertexSourceKey=int;using ID3D12Resource=Res;
 struct Bottom {Res Result{},Scratch{}; unsigned LastBuilt{};};
 struct D3D12_RAYTRACING_INSTANCE_DESC {float Transform[12];unsigned InstanceID,InstanceMask,Flags,AccelerationStructure;};
 constexpr unsigned D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE=1,D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE=2;
@@ -53,7 +54,7 @@ struct RunResult { vector<array<int,3>> log; vector<int> emitted,owned; bool ok=
 struct Frame {map<int,Bottom> geometry[2]; vector<map<int,Bottom>::value_type*> PendingBlas;
  vector<uint64_t,Alloc<uint64_t>> PendingQuantizedBits;
  vector<RaytracingGeometry> SceneGeometry;vector<Res> Retired;
- bool HasTransmittanceShadowCasters=false;};
+ vector<pair<UINT,bool>> BinaryShadowAlphaSlots;bool BinaryShadowNeedsMaterial=false; bool HasTransmittanceShadowCasters=false;};
 static unsigned g_Serial=81; static struct {int DeformingBlasRebuildsPerFrame=3;} g_Settings;
 static RunResult result;static int failure;static Res packed[34];
 struct Reads {
@@ -102,7 +103,7 @@ RunResult oracle(const Gather& g, Frame& f) {
    if(!BuildBottomLevel(0,e,b,reads,f,e.node,p,budget))return result;
    if(!e.Deforming&&b.LastBuilt!=g_Serial){if(b.Scratch){f.Retired.push_back(b.Scratch);b.Scratch.Reset();}QueryCompaction(0,f,e.node,b);}
    unsigned mask=e.Transmission>.001f?4:(e.CastShadow?3:2),flags=1;
-   if(materialShadowCaster(e)){flags|=2;mask|=8;result.trans|=e.ShadowMode==3;}
+   if(materialShadowCaster(e)){flags|=2;mask|=(HAS_MASK_CLASSES ? DxrShadowMask::MaterialInstanceBits(e.ShadowMode) : 8u);result.trans|=e.ShadowMode==3;}
    result.emitted.insert(result.emitted.end(),{int(i),e.id,int(mask),int(flags),int(b.Result.GetGPUVirtualAddress())});
    if(!(accepted.size()==g.size()&&g.capacity()<=kMaximumInstances&&g.capacity()<=accepted.size()*2))result.owned.push_back(e.id);
  }
@@ -116,7 +117,7 @@ Counts check(size_t n,unsigned mode,unsigned seed,int fail=-1,Frame* reuse=nullp
  mt19937 rng(seed);static int token;
  Gather g;g.reserve(n+(mode&8? n+5:0)); Frame local,f0;Frame& f=reuse?*reuse:local;
  for(auto& m:f.geometry)m.clear();
- f.HasTransmittanceShadowCasters=false; f.Retired.clear();f.SceneGeometry.clear();
+ f.BinaryShadowAlphaSlots.clear();f.BinaryShadowNeedsMaterial=false;f.HasTransmittanceShadowCasters=false; f.Retired.clear();f.SceneGeometry.clear();
  for(unsigned k=0;k<233;k++)if((mode&64)||rng()%2){auto& b=f.geometry[k%2][k];b.Result.id=k+23;b.Scratch.id=k%5;b.LastBuilt=k%3?g_Serial:g_Serial-1;}
  for(size_t i=0;i<n;i++){RaytracingGeometry e{};e.id=int(i);e.node=int(rng()%233);e.source=rng()%33;
    e.Deforming=!(mode&64)&&((mode&4)||rng()%3==0);e.want=(mode&32)?false:((mode&4)||rng()%3==0);
@@ -159,7 +160,7 @@ def exercise(body, expect):
     with tempfile.TemporaryDirectory() as scratch:
         p=Path(scratch)
         (p/'main.cpp').write_text(prefix+production+suffix)
-        subprocess.run([os.environ.get("CXX","c++"), "-std=c++20", "-O2", *shlex.split(os.environ.get("CXXFLAGS", "")), "-DEXPECT_OPT="+str(int(expect)), str(p/'main.cpp'), "-o", str(p/'verify')],check=True)
+        subprocess.run([os.environ.get("CXX","c++"), "-std=c++20", "-O2", *shlex.split(os.environ.get("CXXFLAGS", "")), "-DEXPECT_OPT="+str(int(expect)), "-DHAS_MASK_CLASSES="+str(int("MaterialInstanceBits(entry" in production)), "-I", str(ROOT), str(p/'main.cpp'), "-o", str(p/'verify')],check=True)
         subprocess.run([str(p/'verify')],check=True)
 
 if __name__=="__main__":

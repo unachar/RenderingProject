@@ -20,6 +20,7 @@ class TextureManager
     {
         ComPtr<ID3D12Resource> Resource{};
         int SrvIndex = -1;
+        bool AllowComputeRead = false; // Rest state of this resource also contains NON_PIXEL_SHADER_RESOURCE.
         shared_ptr<TextureStreamingState> Streaming{};
         int64_t SourceTime = 0;
         uint64_t CompressionCacheKey = 0;
@@ -64,7 +65,7 @@ class TextureManager
     static int LoadTextureFromMemory(const char* name, const uint8_t* pData, size_t dataSize);
     static int GetDefaultTextureIndex();
     static ComPtr<ID3D12Resource> GetTextureResource(int srvIndex, UINT* residentMip = nullptr,
-                                                    uint64_t* contentRevision = nullptr);
+                                                    uint64_t* contentRevision = nullptr, bool* allowComputeRead = nullptr);
     static UINT GetTextureResidentMip(int srvIndex);
     static int GetErrorTextureIndex();
     static bool GetTextureSize(int srvIndex, UINT& outWidth, UINT& outHeight);
