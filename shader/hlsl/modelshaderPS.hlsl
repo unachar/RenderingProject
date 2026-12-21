@@ -120,30 +120,83 @@ float3 SampleGlassBackground(float2 uv, float roughness)
 // シーンに描画済みの可視の空や背景は、IBL の照明項ではない。
 // このレイが背景深度へ投影される場合だけ再利用する。
 // 画面外でヒットしなかった場合は黒を保ち、環境マップで代用しない。
-float3 SampleGlassVisibleBackgroundAt(float2 uv)
+float3 SampleGlassVisibleBackgroundAt(float2 uv, uint2 colorSize, uint2 depthSize, bool gatherable)
 {
     if (any(uv <= 0) || any(uv >= 1))
     {
         return 0.0f;
     }
-    uint width, height, depthWidth, depthHeight;
-    SceneColorTexture.GetDimensions(width, height);
-    DepthTexture.GetDimensions(depthWidth, depthHeight);
+    const uint width = colorSize.x, height = colorSize.y, depthWidth = depthSize.x, depthHeight = depthSize.y;
     float2 extent = float2(max(width, 1u), max(height, 1u));
     float2 pixel = uv * extent - 0.5f;
     int2 base = (int2)floor(pixel);
     float2 fraction = frac(pixel);
+    [branch] if (!gatherable)
+    {
+        float3 sum = 0;
+        float weightSum = 0;
+        [unroll] for (uint y = 0; y < 2; ++y)
+        {
+            [unroll] for (uint x = 0; x < 2; ++x)
+            {
+                int2 p = clamp(base + int2(x, y), int2(0, 0), int2(width, height) - 1);
+                float2 tapUv = (float2(p) + 0.5f) / extent;
+                int2 dp =
+                    clamp((int2)(tapUv * float2(depthWidth, depthHeight)), int2(0, 0), int2(depthWidth, depthHeight) - 1);
+                float depth = DepthTexture.Load(int3(dp, 0));
+                float weight = (x == 0 ? 1 - fraction.x : fraction.x) * (y == 0 ? 1 - fraction.y : fraction.y);
+                if (depth <= 0.0f)
+                {
+                    sum += SceneColorTexture.Load(int3(p, 0)).rgb * weight;
+                    weightSum += weight;
+                }
+            }
+        }
+        return weightSum > 1e-5f ? sum / weightSum : 0.0f;
+    }
+    const int2 colorLast = int2(width, height) - 1;
+    const int2 depthLast = int2(depthWidth, depthHeight) - 1;
+    const int2 p0 = clamp(base, int2(0, 0), colorLast);
+    const int2 p1 = clamp(base + 1, int2(0, 0), colorLast);
+    int2 d0 = p0, d1 = p1;
+    [branch] if (width != depthWidth || height != depthHeight)
+    {
+        // Axes are separable; preserve the legacy center->UV->integer transformation.
+        d0 = clamp((int2)(((float2(p0) + 0.5f) / extent) * float2(depthWidth, depthHeight)), int2(0, 0), depthLast);
+        d1 = clamp((int2)(((float2(p1) + 0.5f) / extent) * float2(depthWidth, depthHeight)), int2(0, 0), depthLast);
+    }
+    float4 depths;
+    [branch] if (all(depthLast >= 1) && all(d1 - d0 <= 1))
+    {
+        // Gather at the center of this exact texel quad, not uv: sampler-coordinate
+        // quantization could otherwise select a neighboring footprint at texel boundaries.
+        const int2 anchor = min(d0, depthLast - 1);
+        depths = DepthTexture.GatherRed(LightingSampler, (float2(anchor) + 1.0f) / float2(depthWidth, depthHeight)).wzxy;
+        if (d0.x == d1.x)
+            depths = anchor.x == d0.x ? depths.xxzz : depths.yyww;
+        if (d0.y == d1.y)
+            depths = anchor.y == d0.y ? depths.xyxy : depths.zwzw;
+    }
+    else
+    {
+        // The depth footprint can span more than one texel when color is smaller.
+        // Very narrow or widely spaced footprints use the four original Load coordinates.
+        [unroll] for (uint k = 0; k < 4; ++k)
+        {
+            int2 dp = int2((k & 1u) == 0 ? d0.x : d1.x, k < 2u ? d0.y : d1.y);
+            depths[k] = DepthTexture.Load(int3(dp, 0));
+        }
+    }
+    if (all(depths > 0.0f))
+        return 0.0f;
     float3 sum = 0;
     float weightSum = 0;
     [unroll] for (uint y = 0; y < 2; ++y)
     {
         [unroll] for (uint x = 0; x < 2; ++x)
         {
-            int2 p = clamp(base + int2(x, y), int2(0, 0), int2(width, height) - 1);
-            float2 tapUv = (float2(p) + 0.5f) / extent;
-            int2 dp =
-                clamp((int2)(tapUv * float2(depthWidth, depthHeight)), int2(0, 0), int2(depthWidth, depthHeight) - 1);
-            float depth = DepthTexture.Load(int3(dp, 0));
+            int2 p = int2(x == 0 ? p0.x : p1.x, y == 0 ? p0.y : p1.y);
+            float depth = depths[y * 2 + x];
             float weight = (x == 0 ? 1 - fraction.x : fraction.x) * (y == 0 ? 1 - fraction.y : fraction.y);
             if (depth <= 0.0f)
             {
@@ -156,6 +209,20 @@ float3 SampleGlassVisibleBackgroundAt(float2 uv)
 }
 
 // 透過ラフネスで背景（空）もぼかす。半径は SampleGlassBackground と同じ（roughness² × 24 px）。
+float3 FilterGlassVisibleBackground(float2 uv, float roughness, uint2 colorSize, uint2 depthSize, bool gatherable)
+{
+    float3 c = SampleGlassVisibleBackgroundAt(uv, colorSize, depthSize, gatherable);
+    [branch] if (roughness > 0.01f)
+    {
+        float2 radius = saturate(roughness) * saturate(roughness) * 24.0f / float2(max(colorSize, 1u));
+        c = c * 0.5f + (SampleGlassVisibleBackgroundAt(uv + float2(radius.x, 0), colorSize, depthSize, gatherable) +
+                        SampleGlassVisibleBackgroundAt(uv - float2(radius.x, 0), colorSize, depthSize, gatherable) +
+                        SampleGlassVisibleBackgroundAt(uv + float2(0, radius.y), colorSize, depthSize, gatherable) +
+                        SampleGlassVisibleBackgroundAt(uv - float2(0, radius.y), colorSize, depthSize, gatherable)) * 0.125f;
+    }
+    return c;
+}
+
 float3 SampleGlassVisibleBackground(float3 origin, float3 direction, float roughness)
 {
     float2 uv;
@@ -163,18 +230,15 @@ float3 SampleGlassVisibleBackground(float3 origin, float3 direction, float rough
     {
         return 0.0f;
     }
-    float3 c = SampleGlassVisibleBackgroundAt(uv);
-    [branch] if (roughness > 0.01f)
-    {
-        uint width, height;
-        SceneColorTexture.GetDimensions(width, height);
-        float2 radius = saturate(roughness) * saturate(roughness) * 24.0f / float2(max(width, 1u), max(height, 1u));
-        c = c * 0.5f + (SampleGlassVisibleBackgroundAt(uv + float2(radius.x, 0)) +
-                        SampleGlassVisibleBackgroundAt(uv - float2(radius.x, 0)) +
-                        SampleGlassVisibleBackgroundAt(uv + float2(0, radius.y)) +
-                        SampleGlassVisibleBackgroundAt(uv - float2(0, radius.y))) * 0.125f;
-    }
-    return c;
+    uint width, height, depthWidth, depthHeight;
+    SceneColorTexture.GetDimensions(width, height);
+    DepthTexture.GetDimensions(depthWidth, depthHeight);
+    const uint2 colorSize = uint2(width, height), depthSize = uint2(depthWidth, depthHeight);
+    // The decision is uniform. Leave super-resolved depth on the original four-load filter
+    // for the entire rough footprint; avoid a repeated per-tap/per-pixel eligibility check.
+    [branch] if (any(depthSize > colorSize) || any(depthSize < 2u))
+        return FilterGlassVisibleBackground(uv, roughness, colorSize, depthSize, false);
+    return FilterGlassVisibleBackground(uv, roughness, colorSize, depthSize, true);
 }
 
 bool ProjectRefractionStep(float4 projected, out float3 uvDepth)
