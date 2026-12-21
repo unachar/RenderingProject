@@ -1,0 +1,50 @@
+// Compile the production source-selection, resource gate and command sequence on a portable D3D-shaped recorder.
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cwchar>
+using UINT=unsigned;
+enum DXGI_FORMAT{OTHER,DXGI_FORMAT_R32_TYPELESS,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R16G16B16A16_FLOAT};
+constexpr int D3D12_RESOURCE_DIMENSION_TEXTURE2D=3,kShaderReadState=4,D3D12_RESOURCE_STATE_UNORDERED_ACCESS=8;
+struct D3D12_RESOURCE_DESC{int Dimension;DXGI_FORMAT Format;uint64_t Width;UINT Height,DepthOrArraySize,MipLevels;struct {UINT Count;} SampleDesc;};
+struct Tex{D3D12_RESOURCE_DESC desc;D3D12_RESOURCE_DESC GetDesc()const{return desc;}};
+struct Ref{int id=0;void Reset(){id=0;}explicit operator bool()const{return id!=0;}int Get()const{return id;}};
+Ref g_LocalTracePso,g_SourceLocalPso,g_SourceIdentityPso,g_LightHistoryPso,g_Gi{11};
+struct{UINT X,Y;} g_RayGroups{13,7};struct{struct{UINT x;}FeatureFlags;} constants;
+struct Handle{UINT ptr;};
+Handle depthSrv{1},normalSrv{2},deLightSrv{3},raySrv{4},deNormalUav{5},deLightUav{6},deGiUav{7};
+namespace RendererState{enum{g_kSSGI_UAV_INDEX=9};}
+Handle Gpu(int i){return {UINT(i)};}
+struct Cmd{int pso=0,barr=0,bounds=0,dispatch=0,resource=kShaderReadState;
+ void SetPipelineState(int p){pso=p;}void Dispatch(UINT x,UINT y,UINT z){assert(bounds==1&&x==13&&y==7&&z==1);++dispatch;}};
+namespace RenderProfiler{struct ScopedEvent{ScopedEvent(const char*,Cmd*){}};}
+void Transition(Cmd* c,int res,int from,int to){assert(c->resource==from&&res==11);c->resource=to;++c->barr;}
+bool binned,identity,g_HistoryValid;unsigned loads;
+bool LoadPipeline(const wchar_t* path,Ref& out,bool optional){assert(optional);++loads;
+ if(!wcscmp(path,L"shader/hlsl/build/SsgiSourceLocalCS.cso")){if(binned)out.id=21;return binned;}
+ assert(!wcscmp(path,L"shader/hlsl/build/SsgiSourceIdentityCS.cso"));if(identity)out.id=22;return identity;}
+void BindCommon(Cmd*c,Handle z,Handle n,Handle l,Handle o,Handle u0,Handle,Handle,Handle,UINT){assert(z.ptr==1&&n.ptr==2&&l.ptr==3&&o.ptr==4&&u0.ptr==9);++c->bounds;}
+void select(){@SELECT@}
+@DESC@
+bool run(Tex* depth,Tex* normal,bool runGi,bool clearGi,Cmd* commandList){
+ UINT g_Width=99,g_Height=53,frameIndex=0;
+ @COMMANDS@
+ return directSources;
+}
+int main(){unsigned cases=0,inners=0;for(unsigned pkg=0;pkg<8;++pkg){loads=0;binned=pkg&2;identity=pkg&4;
+ g_LocalTracePso.id=pkg&1;g_SourceLocalPso.Reset();g_SourceIdentityPso.Reset();select();bool raw=pkg==7;
+ assert(loads==((pkg&1)?(binned?2u:1u):0u));assert(bool(g_SourceLocalPso)==raw&&bool(g_SourceIdentityPso)==raw);
+ for(unsigned flags=0;flags<128;++flags)for(unsigned mismatch=0;mismatch<16;++mismatch){
+   Tex z{{3,@DEPTH_RESOURCE_FORMAT@,99,53,1,1,{1}}},n{{3,@NORMAL_RESOURCE_FORMAT@,99,53,1,1,{1}}};
+   auto& d=mismatch<=7?z.desc:n.desc;if(mismatch==15){z.desc.Format=DXGI_FORMAT_R32_TYPELESS;}else if(mismatch){switch((mismatch-1)%7){case 0:d.Dimension=1;break;case 1:d.Format=OTHER;break;
+     case 2:d.Width=100;break;case 3:d.Height=52;break;case 4:d.DepthOrArraySize=2;break;case 5:d.MipLevels=3;break;case 6:d.SampleDesc.Count=4;}}
+   bool gi=flags&1,clear=flags&2;g_LightHistoryPso.id=flags&4;g_HistoryValid=flags&8;
+   depthSrv.ptr=flags&16?1:0;normalSrv.ptr=flags&32?2:0;constants.FeatureFlags.x=flags>>6;Cmd c;
+   bool wanted=raw&&gi&&!clear&&g_LightHistoryPso&&g_HistoryValid&&depthSrv.ptr&&normalSrv.ptr&&!mismatch;
+   assert(run(&z,&n,gi,clear,&c)==wanted);assert(c.resource==kShaderReadState);
+   assert(c.dispatch==int(wanted)&&c.bounds==int(wanted)&&c.barr==2*int(wanted));
+   if(wanted){assert(c.pso==(constants.FeatureFlags.x?21:22));}
+   inners+=wanted;++cases;
+ }}
+ assert(inners>0);std::printf("%u source/view/history/resize/flags cases; %u exact direct routes.\n",cases,inners);
+}

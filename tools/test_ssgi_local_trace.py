@@ -38,7 +38,7 @@ def main():
         wd=Path(tmp)
         def run(*args):subprocess.run(list(map(str,args)),cwd=wd,check=True)
         cpp=(ROOT/'source/rendering/screenspaceeffects.cpp').read_text()
-        sel=cpp[cpp.index('    if (g_TiledRayOrder && g_SsgiDirectPso)'):].split('    // Older installations',1)[0]
+        sel=cpp[cpp.index('    if (g_TiledRayOrder && g_SsgiDirectPso)'):].split('    if (g_LocalTracePso &&',1)[0]
         cmd=cpp[cpp.index('        D3D12_RESOURCE_STATES previousState;',cpp.index('void ScreenSpaceEffects::Execute')):].split('\n    }\n\n    Transition(commandList, depth',1)[0]
         rec=(ROOT/'tools/ssgi_local_trace_recorder.cpp.in').read_text().replace('@SELECT@',sel).replace('@COMMANDS@',cmd)
         (wd/'host.cpp').write_text(rec)

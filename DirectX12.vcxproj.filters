@@ -1195,6 +1195,12 @@
     <DxcShader Include="shader\hlsl\SsgiLocalTraceCS.hlsl">
       <Filter>shader\hlsl</Filter>
     </DxcShader>
+    <DxcShader Include="shader\hlsl\SsgiSourceLocalCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\SsgiSourceIdentityCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
     <DxcShader Include="shader\hlsl\SsgiIdentityTraceCS.hlsl">
       <Filter>shader\hlsl</Filter>
     </DxcShader>

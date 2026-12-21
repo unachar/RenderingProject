@@ -1,5 +1,10 @@
+#if defined(RP_SSGI_SOURCE_GEOMETRY)
+Texture2D<float> SsgiFullDepth : register(t0);
+Texture2D<float4> SsgiFullNormal : register(t1);
+#else
 Texture2DArray<float> DeinterleavedDepth : register(t0);
 Texture2DArray<float4> DeinterleavedNormal : register(t1);
+#endif
 Texture2DArray<float4> DeinterleavedLighting : register(t2);
 #if !defined(RP_SSGI_LOCAL_ORDER)
 StructuredBuffer<uint> RayOrder : register(t3);
@@ -28,6 +33,28 @@ cbuffer ScreenSpaceConstants : register(b0)
 float3 DecodeNormal(float3 value)
 {
     return normalize(value * 2.0f - 1.0f);
+}
+
+float SsgiGatherDepth(uint2 dePixel, uint slice)
+{
+#if defined(RP_SSGI_SOURCE_GEOMETRY)
+    uint2 p = dePixel * 4u + uint2(slice & 3u, slice >> 2u);
+    // The private 16-slice source wrote zero in the padding of an odd extent.
+    return all(p < FullExtent) ? SsgiFullDepth.Load(int3(p, 0)) : 0.0f;
+#else
+    return DeinterleavedDepth.Load(int4(dePixel, slice, 0));
+#endif
+}
+
+float3 SsgiGatherNormal(uint2 dePixel, uint slice)
+{
+#if defined(RP_SSGI_SOURCE_GEOMETRY)
+    // A center/tap reaches this read only after its depth is positive.
+    uint2 p = dePixel * 4u + uint2(slice & 3u, slice >> 2u);
+    return SsgiFullNormal.Load(int3(p, 0)).xyz;
+#else
+    return DeinterleavedNormal.Load(int4(dePixel, slice, 0)).xyz;
+#endif
 }
 
 void StoreIndirect(uint2 pixel, uint2 dePixel, uint slice, float4 color)
@@ -77,7 +104,7 @@ void StoreIndirect(uint2 pixel, uint2 dePixel, uint slice, float4 color)
 
     uint slice = (pixel.x & 3u) | ((pixel.y & 3u) << 2u);
     uint2 dePixel = pixel >> 2u;
-    float centerDepth = DeinterleavedDepth.Load(int4(dePixel, slice, 0));
+    float centerDepth = SsgiGatherDepth(dePixel, slice);
     bool background = centerDepth <= 0.0f;
     if (background || EffectParams.z == 0.0f)
     {
@@ -85,7 +112,7 @@ void StoreIndirect(uint2 pixel, uint2 dePixel, uint slice, float4 color)
         StoreIndirect(pixel, dePixel, slice, float4(0, 0, 0, background ? 0.0f : 1.0f));
         return;
     }
-    float3 normal = DecodeNormal(DeinterleavedNormal.Load(int4(dePixel, slice, 0)).xyz);
+    float3 normal = DecodeNormal(SsgiGatherNormal(dePixel, slice));
 
     // Conservative facing bound over all 40 taps. Every accepted toSample
     // has forward Z >= 0.05 and an XY direction of length 1 (up to rounding).
@@ -124,7 +151,7 @@ void StoreIndirect(uint2 pixel, uint2 dePixel, uint slice, float4 color)
         {
             int2 samplePixel = int2(dePixel) + int2(round(direction * (float)stepIndex));
             samplePixel = clamp(samplePixel, int2(0, 0), maxDePixel);
-            float sampleDepth = DeinterleavedDepth.Load(int4(samplePixel, slice, 0));
+            float sampleDepth = SsgiGatherDepth(samplePixel, slice);
             if (sampleDepth <= 0.0f)
             {
                 continue;
@@ -143,7 +170,7 @@ void StoreIndirect(uint2 pixel, uint2 dePixel, uint slice, float4 color)
             {
                 continue;
             }
-            float3 sampleNormal = DecodeNormal(DeinterleavedNormal.Load(int4(samplePixel, slice, 0)).xyz);
+            float3 sampleNormal = DecodeNormal(SsgiGatherNormal(samplePixel, slice));
             float zBackward = min(depthDelta * 180.0f, -0.05f);
             float3 fromSample = float3(direction, zBackward) * rsqrt(1.0f + zBackward * zBackward);
             float facing = centerFacing * saturate(dot(sampleNormal, -fromSample));

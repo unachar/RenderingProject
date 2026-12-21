@@ -84,10 +84,15 @@ void BuildLocalRayOrder(uint2 tile, uint lane)
     uint rank = 0u;
     if (valid)
     {
+#if defined(RP_SSGI_SOURCE_GEOMETRY)
+        float3 normal = normalize(SsgiFullNormal.Load(int3(pixel, 0)).xyz * 2.0f - 1.0f);
+        float depth = SsgiFullDepth.Load(int3(pixel, 0));
+#else
         uint slice = (pixel.x & 3u) | ((pixel.y & 3u) << 2u);
         uint2 dePixel = pixel >> 2u;
         float3 normal = normalize(DeinterleavedNormal.Load(int4(dePixel, slice, 0)).xyz * 2.0f - 1.0f);
         float depth = DeinterleavedDepth.Load(int4(dePixel, slice, 0));
+#endif
         float hash = frac(dot(float2(pixel), float2(0.06711056f, 0.00583715f)) + depth * 7.13f);
         float angle = hash * 6.28318530718f;
         float3 tangent = normalize(abs(normal.y) < 0.98f ? cross(float3(0.0f, 1.0f, 0.0f), normal)

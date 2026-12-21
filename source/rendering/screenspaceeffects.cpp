@@ -24,6 +24,8 @@ static ComPtr<ID3D12PipelineState> g_RayBinningPso;
 static ComPtr<ID3D12PipelineState> g_SsgiDirectPso;
 static ComPtr<ID3D12PipelineState> g_LocalTracePso;
 static ComPtr<ID3D12PipelineState> g_IdentityTracePso;
+static ComPtr<ID3D12PipelineState> g_SourceLocalPso;
+static ComPtr<ID3D12PipelineState> g_SourceIdentityPso;
 static ComPtr<ID3D12PipelineState> g_SsgiPso;
 static ComPtr<ID3D12PipelineState> g_ResolvePso;
 static ComPtr<ID3D12PipelineState> g_SsaoPso;
@@ -325,6 +327,14 @@ bool ScreenSpaceEffects::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* 
         }
     }
 
+    if (g_LocalTracePso &&
+        (!LoadPipeline(L"shader/hlsl/build/SsgiSourceLocalCS.cso", g_SourceLocalPso, true) ||
+         !LoadPipeline(L"shader/hlsl/build/SsgiSourceIdentityCS.cso", g_SourceIdentityPso, true)))
+    {
+        g_SourceLocalPso.Reset();
+        g_SourceIdentityPso.Reset();
+    }
+
     // Older installations can lack either shader. Select the two as a pair;
     // the legacy path still owns its full-resolution CopyResource history.
     if (!LoadPipeline(L"shader/hlsl/build/ScreenSpaceGeometryCS.cso", g_GeometryPso, true) ||
@@ -367,6 +377,8 @@ void ScreenSpaceEffects::Shutdown()
     g_SsgiDirectPso.Reset();
     g_LocalTracePso.Reset();
     g_IdentityTracePso.Reset();
+    g_SourceLocalPso.Reset();
+    g_SourceIdentityPso.Reset();
     g_RayBinningPso.Reset();
     g_DeinterleavePso.Reset();
     g_GeometryPso.Reset();
@@ -515,6 +527,13 @@ bool ScreenSpaceEffects::IsAvailable()
            (g_LightHistoryPso || g_History);
 }
 
+static bool MatchesSsgiGeometryView(const D3D12_RESOURCE_DESC& resource, DXGI_FORMAT format, UINT width, UINT height)
+{
+    return resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && resource.Format == format &&
+           resource.Width == width && resource.Height == height && resource.DepthOrArraySize == 1 &&
+           resource.MipLevels == 1 && resource.SampleDesc.Count == 1;
+}
+
 // Both the direct trace and legacy array+resolve produce opaque black at zero
 // strength. With no previous lighting, every history tap is zero as well.
 static bool SsgiHasOnlyBlackOutput(float strength, bool validHistory)
@@ -595,7 +614,24 @@ void ScreenSpaceEffects::Execute(ID3D12GraphicsCommandList* commandList, ID3D12R
         Transition(commandList, g_Ao.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
     }
 
-    if (runGi && !clearGi)
+    // Only substitute the exact GBuffer values that the current geometry pass
+    // would copy. Keep the original full/geometry PSOs for mismatched resources,
+    // invalid history, and old or partial shader packages.
+    const bool directSources = runGi && !clearGi && g_SourceLocalPso && g_LightHistoryPso && g_HistoryValid &&
+        depthSrv.ptr && normalSrv.ptr &&
+        MatchesSsgiGeometryView(depth->GetDesc(), DXGI_FORMAT_R32_FLOAT, g_Width, g_Height) &&
+        MatchesSsgiGeometryView(normal->GetDesc(), DXGI_FORMAT_R16G16B16A16_FLOAT, g_Width, g_Height);
+    if (directSources)
+    {
+        RenderProfiler::ScopedEvent profile("SSGI Direct GBuffer + Ray Binning", commandList);
+        Transition(commandList, g_Gi.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        commandList->SetPipelineState(constants.FeatureFlags.x ? g_SourceLocalPso.Get() : g_SourceIdentityPso.Get());
+        BindCommon(commandList, depthSrv, normalSrv, deLightSrv, raySrv, Gpu(RendererState::g_kSSGI_UAV_INDEX),
+                   deNormalUav, deLightUav, deGiUav, frameIndex);
+        commandList->Dispatch(g_RayGroups.X, g_RayGroups.Y, 1);
+        Transition(commandList, g_Gi.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
+    }
+    else if (runGi && !clearGi)
     {
         RenderProfiler::ScopedEvent profile("SSGI Deinterleaved + Ray Binning", commandList);
         Transition(commandList, g_DeDepth.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
