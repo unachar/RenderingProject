@@ -93,14 +93,15 @@ void FramePipeline::Execute()
                         }
                         if (LightingResources::UseStaticShadowCache(shadowIndex))
                         {
+                            UINT stationarySlice = 0;
                             if (LightingResources::ShouldRenderStaticShadowPass(shadowIndex) &&
-                                ScenePasses::BeginShadowPass(shadowIndex, false, true))
+                                ScenePasses::BeginShadowPass(shadowIndex, false, &stationarySlice))
                             {
                                 RenderProfiler::ScopedEvent stationary("Stationary Shadow Update", passCommandList);
                                 LightingResources::SetShadowCasterSubset(
                                     LightingResources::ShadowCasterSubset::Stationary);
                                 SystemManager::DrawSystem(RenderPass::ShadowMap, false);
-                                ScenePasses::EndStaticShadowPass();
+                                ScenePasses::EndStaticShadowPass(stationarySlice);
                             }
                             const bool restored = ScenePasses::RestoreStaticShadowDepth(shadowIndex);
                             if (ScenePasses::BeginShadowPass(shadowIndex, restored))

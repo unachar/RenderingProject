@@ -11,8 +11,8 @@ class ScenePasses : protected RenderTargets
     static bool PrepareStaticShadowCache();
     static void ReleaseStaticShadowCache();
     static bool RestoreStaticShadowDepth(UINT shadowIndex);
-    static bool BeginShadowPass(UINT shadowIndex, bool preserveDepth = false, bool stationaryTarget = false);
-    static void EndStaticShadowPass();
+    static bool BeginShadowPass(UINT shadowIndex, bool preserveDepth = false, UINT* stationarySlice = nullptr);
+    static void EndStaticShadowPass(UINT stationarySlice);
     static void EndShadowPass();
     static void EndShadowPassBatch();
     static ID3D12Resource* SceneDepthForReadback(D3D12_RESOURCE_STATES& state);

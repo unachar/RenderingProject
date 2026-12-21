@@ -175,10 +175,10 @@ bool ScenePasses::PrepareStaticShadowCache()
     return true;
 }
 
-void ScenePasses::EndStaticShadowPass()
+void ScenePasses::EndStaticShadowPass(UINT stationarySlice)
 {
     auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(g_StationaryShadowDepth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, stationarySlice);
     m_CommandList->ResourceBarrier(1, &barrier);
 }
 
@@ -311,7 +311,7 @@ void ScenePasses::BeginLinePass()
     BeginPass(m_ModelRootSignature.Get(), D3D_PRIMITIVE_TOPOLOGY_LINELIST);
 }
 
-bool ScenePasses::BeginShadowPass(UINT shadowIndex, bool preserveDepth, bool stationaryTarget)
+bool ScenePasses::BeginShadowPass(UINT shadowIndex, bool preserveDepth, UINT* stationarySlice)
 {
     if (!m_CommandList || !m_ShadowDepthBuffer || !m_DsvHeap || shadowIndex >= LightingResources::GetShadowLightCount())
     {
@@ -329,7 +329,7 @@ bool ScenePasses::BeginShadowPass(UINT shadowIndex, bool preserveDepth, bool sta
         return false;
     }
     if (shadowLayer >= m_ShadowDepthBuffer->GetDesc().DepthOrArraySize ||
-        (stationaryTarget &&
+        (stationarySlice &&
          (!g_StationaryShadowDepth || !g_StationaryShadowDsv || g_StationaryShadowOwner.Get() != m_ShadowDepthBuffer.Get() ||
           shadowLayer >= g_StationaryShadowDepth->GetDesc().DepthOrArraySize)))
     {
@@ -338,11 +338,14 @@ bool ScenePasses::BeginShadowPass(UINT shadowIndex, bool preserveDepth, bool sta
     const UINT dsvIncrement = m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     CD3DX12_CPU_DESCRIPTOR_HANDLE shadowDsvHandle(m_DsvHeap->GetCPUDescriptorHandleForHeapStart(), 1 + shadowLayer,
                                                   dsvIncrement);
-    if (stationaryTarget)
+    if (stationarySlice)
     {
+        // The DSV selects mip 0 of one layer of the single-mip, single-plane R32 atlas.
+        // Return that same subresource to SRV state before the full-array cache copy reads it.
+        *stationarySlice = shadowLayer;
         auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(g_StationaryShadowDepth.Get(),
                                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                            D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                                                            D3D12_RESOURCE_STATE_DEPTH_WRITE, *stationarySlice);
         m_CommandList->ResourceBarrier(1, &barrier);
         shadowDsvHandle = CD3DX12_CPU_DESCRIPTOR_HANDLE(g_StationaryShadowDsv->GetCPUDescriptorHandleForHeapStart(),
                                                         shadowLayer, dsvIncrement);
