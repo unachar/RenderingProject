@@ -786,7 +786,7 @@ class AdvancedEffects final
 
     static constexpr UINT HistogramGroups(UINT extent)
     {
-        // HistogramBuild samples pixel = 2 * id, including the last even pixel on odd extents.
+        // Each metering group covers a 32x32 tile, including the last even pixel on odd extents.
         return extent / 32u + static_cast<UINT>(extent % 32u != 0u);
     }
 

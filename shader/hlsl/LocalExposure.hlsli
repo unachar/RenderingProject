@@ -1,8 +1,8 @@
 #ifndef LOCAL_EXPOSURE_HLSLI
 #define LOCAL_EXPOSURE_HLSLI
 
-// HistogramBuild samples every other pixel. One 16x16 group therefore meters a
-// 32x32 region. Keep the guide after the four global floats in ExposureState:
+// HistogramBuild samples every other pixel. Each group meters a 32x32 region.
+// Keep the guide after the four global floats in ExposureState:
 // the histogram itself may alias PostB before Resolve starts.
 void StoreLocalExposureTile(uint2 tile)
 {

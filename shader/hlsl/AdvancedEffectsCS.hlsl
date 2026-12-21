@@ -882,36 +882,51 @@ groupshared uint SharedHistogram[kHistogramBins];
     }
 }
 
-[numthreads(16, 16, 1)]
+// ビン数は64。範囲外を黒のビン0と区別し、奇数サイズの端でも標本数を変えない。
+uint ExposureMeterBin(uint2 pixel)
+{
+    if (any(pixel >= Extent.xy))
+        return kHistogramBins;
+    float luminance = dot(PostA[pixel].rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    uint bin = 0;
+    if (luminance > 0.000001f)
+    {
+        float normalized = saturate((log2(luminance) - ExposureParams.x) / ExposureParams.y);
+        bin = 1u + (uint)(normalized * (kHistogramBins - 2));
+    }
+    return bin;
+}
+
+void AddExposureSamples(uint bin, uint count)
+{
+    if (bin < kHistogramBins)
+        InterlockedAdd(SharedHistogram[bin], count);
+}
+
+[numthreads(8, 8, 1)]
 void HistogramBuild(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex, uint3 group : SV_GroupID)
 {
-    if (index < kHistogramBins)
-    {
-        SharedHistogram[index] = 0;
-    }
+    SharedHistogram[index] = 0;
     GroupMemoryBarrierWithGroupSync();
-    // 平均の計算には半解像度で十分で、アトミック演算の回数も半減する。
-    uint2 pixel = id.xy * 2;
-    if (all(pixel < Extent.xy))
+
+    // 同じ32×32領域の偶数座標を4点ずつ担当し、4点が同じビンなら一度に加算する。
+    uint2 origin = id.xy * 4u;
+    uint4 bins = uint4(ExposureMeterBin(origin), ExposureMeterBin(origin + uint2(2, 0)),
+                       ExposureMeterBin(origin + uint2(0, 2)), ExposureMeterBin(origin + uint2(2, 2)));
+    [branch] if (all(bins == bins.x))
+        AddExposureSamples(bins.x, 4u);
+    else
     {
-        float luminance = dot(PostA[pixel].rgb, float3(0.2126f, 0.7152f, 0.0722f));
-        uint bin = 0;
-        if (luminance > 0.000001f)
-        {
-            float normalized = saturate((log2(luminance) - ExposureParams.x) / ExposureParams.y);
-            bin = 1 + (uint)(normalized * (kHistogramBins - 2));
-        }
-        InterlockedAdd(SharedHistogram[bin], 1);
+        [unroll] for (uint i = 0; i < 4; ++i)
+            AddExposureSamples(bins[i], 1u);
     }
+
     GroupMemoryBarrierWithGroupSync();
-    if (index < kHistogramBins && SharedHistogram[index] != 0)
-    {
-        InterlockedAdd(Histogram[index], SharedHistogram[index]);
-    }
+    uint count = SharedHistogram[index];
+    if (count != 0)
+        InterlockedAdd(Histogram[index], count);
     if (index == 0 && LocalExposureParams.z > 0.0f)
-    {
         StoreLocalExposureTile(group.xy);
-    }
 }
 
 [numthreads(64, 1, 1)] void ExposureAdapt(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
