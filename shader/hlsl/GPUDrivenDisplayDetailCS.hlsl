@@ -104,22 +104,22 @@ bool IsHandledByThisDispatch(uint material)
 static const float kMinimumDisplayContrast = 0.012f;
 
 // 表示解像度の 2x2 ブロックの中心の周り（内部解像度の 2x2）の照明結果に、表示上の差があるか
-bool BlockHasDetail(uint2 block, uint2 displayExtent, uint2 internalExtent)
+bool BlockHasDetail(uint2 block, uint2 quadOffset, uint2 displayExtent, uint2 internalExtent)
 {
     const float2 uv = (float2(block) + 1.0f) / float2(displayExtent);
     const int2 internalBase = (int2)floor(InternalPositionForDisplayUv(uv, internalExtent));
     const int2 lastInternal = int2(internalExtent) - 1;
     const float exposure = DisplayDetailExposure();
-    float lowest = 1.0f, highest = 0.0f;
-    [unroll] for (uint i = 0; i < 4u; ++i)
-    {
-        const int2 samplePixel = clamp(internalBase + int2(i & 1u, i >> 1u), 0, lastInternal);
-        const float3 display = DisplayApprox(SceneLighting.Load(int3(samplePixel, 0)).rgb, exposure);
-        const float luminance = dot(display, float3(0.2126f, 0.7152f, 0.0722f));
-        lowest = min(lowest, luminance);
-        highest = max(highest, luminance);
-    }
-    return highest - lowest >= kMinimumDisplayContrast;
+    // All four lanes classify the same block. Use the *unclamped* lane
+    // coordinate so odd display edges keep all four internal samples.
+    const int2 samplePixel = clamp(internalBase + int2(quadOffset), 0, lastInternal);
+    const float3 display = DisplayApprox(SceneLighting.Load(int3(samplePixel, 0)).rgb, exposure);
+    const float luminance = dot(display, float3(0.2126f, 0.7152f, 0.0722f));
+    float2 range = float2(min(1.0f, luminance), max(0.0f, luminance));
+    const float2 h = QuadReadAcrossX(range);
+    range = float2(min(range.x, h.x), max(range.y, h.y));
+    const float2 v = QuadReadAcrossY(range);
+    return max(range.y, v.y) - min(range.x, v.x) >= kMinimumDisplayContrast;
 }
 
 // 置き換えの判断に使う三角形（評価に使う三角形より安く求める。Visibility 版は一番近い内部画素のもの）
@@ -482,7 +482,7 @@ void ResolveCurrentReflection(uint2 pixel, uint2 displayExtent, uint2 internalEx
     }
 #endif
     const bool animateWithDetail = QuadAny(animationWeight > 0.0f) &&
-                                   BlockHasDetail(pixel & ~1u, displayExtent, internalExtent);
+                                   BlockHasDetail(pixel & ~1u, thread.xy & 1u, displayExtent, internalExtent);
     GBufferOutput display = (GBufferOutput)0;
     InternalSurface low;
     bool applyDetail = false;
