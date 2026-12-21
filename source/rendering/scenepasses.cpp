@@ -37,12 +37,30 @@
 #include "postprocesspass.h"
 #include "proceduralscene.h"
 
+#include <bit>
 #include <cstring>
 #include <memory>
 
 namespace
 {
     bool g_VelocityDepthReadActive = false;
+
+    // The first 16 root constants are column-major. In mul(clip, matrix),
+    // row 2 alone carries sampled depth into the clip X/Y/W used for motion.
+    bool IsVelocityDepthIndependent(const float (&constants)[20])
+    {
+        constexpr uint32_t magnitude = 0x7fffffffu;
+        const uint32_t depthTerms = std::bit_cast<uint32_t>(constants[2]) |
+                                    std::bit_cast<uint32_t>(constants[6]) |
+                                    std::bit_cast<uint32_t>(constants[14]);
+        if ((depthTerms & magnitude) != 0u)
+            return false;
+        for (UINT i = 0; i < 16; ++i)
+            if ((std::bit_cast<uint32_t>(constants[i]) & magnitude) >= 0x7f800000u)
+                return false;
+        return true;
+    }
+
     ComPtr<ID3D12Resource> g_StationaryShadowDepth, g_StationaryShadowOwner;
     ComPtr<ID3D12DescriptorHeap> g_StationaryShadowDsv, g_StationaryShadowSrv;
     ComPtr<ID3D12RootSignature> g_ShadowCopyRoot;
@@ -1216,6 +1234,7 @@ void ScenePasses::RenderVelocityBuffer()
     memcpy(constants, &transposedReproject, sizeof(XMFLOAT4X4));
     constants[16] = 1.0f / max(static_cast<float>(m_SceneWidth), 1.0f);
     constants[17] = 1.0f / max(static_cast<float>(m_SceneHeight), 1.0f);
+    constants[18] = IsVelocityDepthIndependent(constants) ? 1.0f : 0.0f;
     m_CommandList->SetGraphicsRoot32BitConstants(4, 20, constants, 0);
     m_CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_CommandList->DrawInstanced(3, 1, 0, 0);

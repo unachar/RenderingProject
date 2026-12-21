@@ -8,7 +8,8 @@ cbuffer VelocityConstants : register(b4)
 {
     float4x4 PrevViewProjection; // Camera-relative clip-to-previous-clip reprojection matrix
     float2 RcpVelocitySize;
-    float2 VelocityPadding;
+    float DepthIndependent; // Root constant 18: exact, finite reprojection test at draw setup
+    float VelocityPadding;
 };
 
 float4 EncodeVelocity(float2 velocity)
@@ -19,7 +20,16 @@ float4 EncodeVelocity(float2 velocity)
 
 float4 main(PSInputPostProcess input) : SV_Target
 {
-    float depth = DepthTexture.SampleLevel(PointSampler, input.TexCoord, 0);
+    // Only clip XY/W contribute to velocity. For this draw, the finite depth
+    // attachment cannot affect any of them if their Z coefficients are exact
+    // signed zeros (e.g. a perspective camera turning in place). Never apply
+    // an epsilon: even tiny camera translations can move near-field pixels.
+    float depth = 0.0f;
+    [branch]
+    if (DepthIndependent == 0.0f)
+    {
+        depth = DepthTexture.SampleLevel(PointSampler, input.TexCoord, 0);
+    }
     float2 ndc = input.TexCoord * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
     float sampleDepth = max(depth, 0.0f);
     float4 previousClip = mul(float4(ndc, sampleDepth, 1.0f), PrevViewProjection);
