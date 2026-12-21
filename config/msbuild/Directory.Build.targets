@@ -2,7 +2,7 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
     <RayTelemetryShaderInputs>$(RenderRoot)shader\hlsl\RayTelemetry.hlsli;$(RenderRoot)source\rendering\raytelemetrylayout.h;$(RenderRoot)source\rendering\stablesampling.h;$(RenderRoot)shader\hlsl\Stbn.hlsli</RayTelemetryShaderInputs>
-    <RayShadowMaterialInputs>$(RenderRoot)shader\hlsl\RayShadowMaterial.hlsli;$(RenderRoot)shader\hlsl\PhysicalGlass.hlsli;$(RenderRoot)shader\hlsl\ClusterPrimitive.hlsli</RayShadowMaterialInputs>
+    <RayShadowMaterialInputs>$(RenderRoot)shader\hlsl\RayShadowMaterial.hlsli;$(RenderRoot)source\rendering\dxrshadowmask.h;$(RenderRoot)shader\hlsl\PhysicalGlass.hlsli;$(RenderRoot)shader\hlsl\ClusterPrimitive.hlsli</RayShadowMaterialInputs>
     <ProceduralGradientInclude>$(RenderRoot)shader\hlsl\ProceduralTextureGradient.generated.hlsli</ProceduralGradientInclude>
     <ProceduralGradientCompiler>$(RenderRoot)External\RTXNS\slang\bin\slangc.exe</ProceduralGradientCompiler>
     <RayShadowDifferentialInclude>$(RenderRoot)shader\hlsl\RayShadowDifferentials.generated.hlsli</RayShadowDifferentialInclude>
