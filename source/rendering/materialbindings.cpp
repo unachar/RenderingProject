@@ -2,6 +2,7 @@
 #include "livetoonstyle.h"
 #include "transmittanceshadows.h"
 #include "materialbindings.h"
+#include "gpuscene/visibilitymaterialrate.h"
 #include "graphicsdevice.h"
 #include "componentmanager.h"
 #include "world.h"
@@ -424,6 +425,7 @@ GPUMaterialData MaterialBindings::BuildGpuSceneMaterial(const MaterialComponent&
     result.ShaderClass = static_cast<uint32_t>(material.ShaderClass);
     result.ShaderMode = static_cast<uint32_t>(material.ShaderClassMode);
     const auto constants = BuildPBRConstantsFromMaterial(material);
+    result.QuadSharing = VisibilityMaterialRate::Classify(result.Flags, result.NormalTextureIndex, constants);
     static_assert(sizeof(constants) <= sizeof(result.ShadingParameters));
     result.ParameterVectorCount = (sizeof(constants) + 15) / 16;
     memcpy(result.ShadingParameters.data(), &constants, sizeof(constants));

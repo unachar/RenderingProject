@@ -39,6 +39,9 @@ def fixture(source):
     # Model scene records with fixed data, varying the gates relevant to sharing.
     body = body.replace("gSceneInstances[ids[0].x]", "Instance(ids[0].x)").replace(
         "gSceneMaterials.Load4(material * GPU_SCENE_MATERIAL_STRIDE + 32u)", "Metadata(material)")
+    # This harness mocks scene records (including the old, zeroed reserved word).
+    # test_visibility_material_rate.py separately tests the actual CPU-packed hints.
+    body = body.replace("gSceneMaterials.Load(material * GPU_SCENE_MATERIAL_STRIDE + 60u)", "0u")
     return r"""
 #include "ToonLighting.hlsli"
 cbuffer Args : register(b0) { uint Width, Height, Stride, MaterialRate; };

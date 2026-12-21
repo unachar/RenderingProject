@@ -77,7 +77,7 @@ struct GPUMaterialData
     // 超解像のリアルタイム計算：Displacement の式の VM プログラム（テクスチャ表の番号 + 1、0 = なし）。
     // HLSL：LoadSceneRealtimeDetailProgram（オフセット 56）
     uint32_t RealtimeDetailProgram = 0;
-    uint32_t Padding = 0;
+    uint32_t QuadSharing = 0; // VisibilityMaterialRate。0 の旧レコードは GPU 側で判定する。
     array<DirectX::XMFLOAT4, GpuSceneMaterialParameterVectors> ShadingParameters{};
     DirectX::XMFLOAT4 Displacement{-1, 0, 0, 0}; // texture descriptor, scale, UV scroll
 
@@ -97,6 +97,7 @@ static_assert(sizeof(GPUMeshData) == 64);
 static_assert(sizeof(GPUMaterialData) == 3200); // HLSL: GPU_SCENE_MATERIAL_STRIDE
 static_assert(offsetof(GPUMaterialData, ShadingParameters) == 64);
 static_assert(offsetof(GPUMaterialData, RealtimeDetailProgram) == 56);
+static_assert(offsetof(GPUMaterialData, QuadSharing) == 60);
 
 struct GpuSceneStatistics
 {
