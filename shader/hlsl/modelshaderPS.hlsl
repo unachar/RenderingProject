@@ -674,7 +674,8 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
             float volumeScatter;
             float rangeBlend;
             float visibility;
-            ResolveSurfaceLightAggregateShadowed(In.WorldPos, worldPosDx, worldPosDy, surfaceNormal,
+            const float2 primaryDfgSource =
+                ResolveSurfaceLightAggregateShadowed(In.WorldPos, worldPosDx, worldPosDy, surfaceNormal,
                                                  In.Position.xy, filterRadius, true, viewDir, surface.BaseColor,
                                                  material.rgb, shadowSoftness, directLight, lightDir, lightColor,
                                                  lightAttenuation, volumeScatter, rangeBlend, visibility, false);
@@ -688,7 +689,8 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
             else
             {
                 color = EvaluateSurfaceEnvironment(surface, viewDir, In.WorldPos, screenUv, shadowSoftness, directLight,
-                                                   !transparentReceiver, hasSurfaceReflection, reflectedScene);
+                                                   !transparentReceiver, hasSurfaceReflection, reflectedScene,
+                                                   true, primaryDfgSource);
                 if (Flags.w > 0.0f)
                 {
                     const float4 media = AtmosphereTexture.SampleLevel(TextureSampler, screenUv, 0);

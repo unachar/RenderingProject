@@ -563,12 +563,12 @@ float2 PbrLutUv(float NdotV, float roughness)
     return (float2(sqrt(saturate(1.0f - NdotV)), saturate(roughness)) * 63.0f + 0.5f) / 64.0f;
 }
 
-// 分割和 DFG：(A, B) を返し、Fss*Ess = F0 * A + B、Ess = A + B を満たす。
-float2 SampleDfg(float NdotV, float roughness)
+// Keep the LUT texel intact across direct lighting and IBL. Reusing the decoded (A-B, B)
+// pair would round away the original amplitude before a later fast-math sum.
+float2 SamplePrimaryDfgSource(float NdotV, float roughness)
 {
 #ifdef SURFACE_PBR_LUTS
-    float2 amplitude = LtcAmplitudeLut.SampleLevel(PbrLutSampler, PbrLutUv(NdotV, roughness), 0);
-    return float2(amplitude.x - amplitude.y, amplitude.y);
+    return LtcAmplitudeLut.SampleLevel(PbrLutSampler, PbrLutUv(NdotV, roughness), 0);
 #else
     // Karis 2014 の解析的な近似（フォワード描画または LUT なしの場合）。
     const float4 c0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
@@ -579,6 +579,19 @@ float2 SampleDfg(float NdotV, float roughness)
 #endif
 }
 
+float2 DecodePrimaryDfg(float2 source)
+{
+#ifdef SURFACE_PBR_LUTS
+    return float2(source.x - source.y, source.y);
+#else
+    return source;
+#endif
+}
+
+float2 SampleDfg(float NdotV, float roughness)
+{
+    return DecodePrimaryDfg(SamplePrimaryDfgSource(NdotV, roughness));
+}
 // 単一散乱のマイクロファセットモデルで失われるエネルギーを回復する倍率。
 float3 SpecularEnergyCompensation(float3 F0, float NdotV, float roughness)
 {
@@ -619,7 +632,7 @@ struct PbrSurfacePrecomputed
     float3 DiffuseAlbedoOverPi;
     float3 F0;
     float3 EnergyCompensation;
-    float2 Dfg;
+    float2 PrimaryDfgSource;
     float Metallic;
     float Roughness;
     float Alpha;
@@ -649,12 +662,13 @@ PbrSurfacePrecomputed BuildPbrSurfacePrecomputed(float3 N, float3 V, float3 albe
     }
     pbr.SmithView = PbrSmithRoot(pbr.NdotV, pbr.Alpha2);
     pbr.EnergyCompensation = float3(1.0f, 1.0f, 1.0f);
-    pbr.Dfg = float2(0.0f, 0.0f);
+    pbr.PrimaryDfgSource = float2(0.0f, 0.0f);
     pbr.HasDfg = false;
     if (QualityEnergyCompensation())
     {
-        pbr.Dfg = SampleDfg(pbr.NdotV, pbr.Roughness);
-        float Ess = max(pbr.Dfg.x + pbr.Dfg.y, 0.05f);
+        pbr.PrimaryDfgSource = SamplePrimaryDfgSource(pbr.NdotV, pbr.Roughness);
+        const float2 dfg = DecodePrimaryDfg(pbr.PrimaryDfgSource);
+        float Ess = max(dfg.x + dfg.y, 0.05f);
         pbr.EnergyCompensation = 1.0f + pbr.F0 * (1.0f / Ess - 1.0f);
         pbr.HasDfg = true;
     }
@@ -1452,7 +1466,7 @@ void MLAccumulateStochasticSamples(float3 worldPos, float3 worldPosDx, float3 wo
 //   デノイズはこれで割った値（照明だけ）をぼかし、ディファードで掛け戻す → テクスチャの模様がぼけない
 float3 MLRemodulation(PbrSurfacePrecomputed pbr)
 {
-    float2 dfg = pbr.Dfg;
+    float2 dfg = DecodePrimaryDfg(pbr.PrimaryDfgSource);
     if (!pbr.HasDfg)
     {
         dfg = SampleDfg(pbr.NdotV, pbr.Roughness);
@@ -1462,7 +1476,9 @@ float3 MLRemodulation(PbrSurfacePrecomputed pbr)
 }
 #endif // MEGALIGHTS_GRID && !MEGALIGHTS_FORWARD
 
-void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, float3 worldPosDy, float3 normal,
+// The return value is the primary DFG source when PBR energy compensation is active.
+// Legacy and toon callers that only need the lighting outputs can ignore it.
+float2 ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, float3 worldPosDy, float3 normal,
                                           float2 pixelPosition, int shadowFilterRadius, bool evaluatePbr,
                                           float3 viewDir, float3 albedo, float3 materialData, float shadowSoftness,
                                           out float3 pbrDirectLight, out float3 lightDir, out float3 lightColor,
@@ -1642,12 +1658,12 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
         }
         volumeScatter = legacyVolume * max(LightColor.a, 0.0f);
         rangeBlend = saturate((max(LightDirection.w, 1.0f) - 1.0f) / 7.0f);
-        return;
+        return pbrPrecomputed.PrimaryDfgSource;
     }
 
     if (!accumulateLegacyAggregate)
     {
-        return;
+        return pbrPrecomputed.PrimaryDfgSource;
     }
 
     if (weightSum <= 0.000001f)
@@ -1657,7 +1673,7 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
         volumeScatter = 0.0f;
         rangeBlend = 0.0f;
         aggregateShadowVisibility = 1.0f;
-        return;
+        return pbrPrecomputed.PrimaryDfgSource;
     }
 
     lightDir = SafeNormalizeCommon(dirSum, SafeNormalizeCommon(LightDirection.xyz, float3(0.0f, 1.0f, 0.0f)));
@@ -1666,6 +1682,7 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
     volumeScatter = volumeSum;
     rangeBlend = saturate(rangeSum / weightSum);
     aggregateShadowVisibility = saturate(shadowSum / weightSum);
+    return pbrPrecomputed.PrimaryDfgSource;
 }
 
 float VirtualMoonSurfaceVisibility(float3 worldPosition, float3 normal, float3 direction)
@@ -1730,7 +1747,8 @@ float3 BlendLocalReflection(float3 fallback, float3 position, float3 direction, 
 
 float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 worldPosition, float2 screenUv,
                                   float shadowSoftness, float3 pbrDirectLight, bool opaqueReceiver = true,
-                                  bool hasSurfaceReflection = false, float3 surfaceReflection = float3(0, 0, 0))
+                                  bool hasSurfaceReflection = false, float3 surfaceReflection = float3(0, 0, 0),
+                                  bool hasPrimaryDfg = false, float2 primaryDfgSource = float2(0, 0))
 {
     const float PI = 3.14159265359f;
     float3 N = surface.NormalWS;
@@ -1812,7 +1830,7 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
     {
         // 分割和 DFG と多重散乱（Fdez-Aguera 2019）：粗い面で多重散乱光の
         // エネルギーを失わず、拡散光には残りのエネルギーを正確に割り当てる。
-        float2 dfg = SampleDfg(NdotV, roughness);
+        float2 dfg = hasPrimaryDfg ? DecodePrimaryDfg(primaryDfgSource) : SampleDfg(NdotV, roughness);
         float3 FssEss = F0 * dfg.x + dfg.y;
         float Ess = dfg.x + dfg.y;
         float Ems = 1.0f - Ess;

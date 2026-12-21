@@ -355,7 +355,8 @@ float4 ShadeDeferred(PSInputPostProcess input, uint2 pixel)
         g_LiveToonScreenRim = FindLiveToonScreenRim(input.TexCoord, int2(input.Position.xy), depth, position);
     }
     const bool needLegacyAggregate = shadow || lit || shadowDebugMode == 1;
-    ResolveSurfaceLightAggregateShadowed(position, positionDx, positionDy, surfaceNormal, input.Position.xy,
+    const float2 primaryDfgSource =
+        ResolveSurfaceLightAggregateShadowed(position, positionDx, positionDy, surfaceNormal, input.Position.xy,
                                          materialShadowFilterRadius, pbr, viewDir, baseColor.rgb, material.rgb,
                                          shadowSoftness, pbrDirectLight, lightDir, lightColor, lightAttenuation,
                                          volumeScatter, rangeBlend, aggregateShadowVisibility, needLegacyAggregate);
@@ -482,7 +483,8 @@ float4 ShadeDeferred(PSInputPostProcess input, uint2 pixel)
     {
         SurfaceData surface = BuildLightingSurface(baseColor, surfaceNormal, material.rgb, authoredEmissionAO);
         const float3 radiance =
-            EvaluateSurfaceEnvironment(surface, viewDir, position, input.TexCoord, shadowSoftness, pbrDirectLight);
+            EvaluateSurfaceEnvironment(surface, viewDir, position, input.TexCoord, shadowSoftness, pbrDirectLight,
+                                       true, false, float3(0, 0, 0), true, primaryDfgSource);
         return float4(radiance * fogTransmittance + atmosphereMedia.rgb, 1.0f);
     }
 
