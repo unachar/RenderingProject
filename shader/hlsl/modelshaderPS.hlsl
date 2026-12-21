@@ -322,13 +322,6 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
 #ifdef IMPOSTOR_FORWARD
     g_PomForwardDepth = g_ImpostorDepth; // インポスター：アトラスから復元した表面の深度
 #endif
-#ifdef POM_HAS_MAIN_LIGHT
-    if (pom.Active)
-    {
-        g_PomSelfShadowLight = PomMainLightDirection(In.WorldPos);
-        g_PomSelfShadow = AssetParallaxSelfShadow(pom, g_PomSelfShadowLight, g_SamplerState);
-    }
-#endif
     float rawPartId = MaterialMode == 1 ? ResolveLiveToonMaterialClass(In.Diffuse.a, (float)ShaderClass) : max(In.Diffuse.a, 0.0f);
     // SNI ヘッドマスク: materialPartId + 100.0f でエンコードされている
     float headMask = step(100.0f, rawPartId);
@@ -440,6 +433,18 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
     bool brdf = IsMaterialClassForward(shaderClass, 12.0f);
     bool btdf = IsMaterialClassForward(shaderClass, 13.0f);
     bool bsdf = IsMaterialClassForward(shaderClass, 14.0f);
+
+#ifdef POM_HAS_MAIN_LIGHT
+    // Only constant-buffer lights consume g_PomSelfShadow. The legacy light fallback
+    // and M7 grid lights do not. Preserve displaced UV/depth; defer just the secondary march
+    // until after alpha coverage and skip it for materials that never run direct lighting.
+    bool usesShadowedSurface = transparent || shadow || lit || pbr || brdf || btdf || bsdf || IsLiveToonClass(shaderClass);
+    [branch] if (pom.Active && LightCount.x != 0.0f && usesShadowedSurface)
+    {
+        g_PomSelfShadowLight = PomMainLightDirection(In.WorldPos);
+        g_PomSelfShadow = AssetParallaxSelfShadow(pom, g_PomSelfShadowLight, g_SamplerState);
+    }
+#endif
 
     float shadowThreshold = shadowParams.r;
     float shadowSoftness = max(shadowParams.g, 0.0001f);
