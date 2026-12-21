@@ -480,7 +480,13 @@ class AdvancedEffects final
             shadowMap = nullptr;
         }
         UploadConstants(slot, lightCount, fog, gasOnly, exposure, motionBlur, dof);
-        WriteDescriptors(slot, scene, depth, velocity ? velocity : depth, current, shadowMap);
+        // With no medium, Composite only round-trips the scene through an identical
+        // post format. Meter/resolve from the immutable scene SRV instead. Keep PostA
+        // as a distinct *writable* destination for DOF and downstream ping-pong.
+        const bool needComposite = fog || (sceneDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                                           sceneDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM);
+        WriteDescriptors(slot, scene, depth, velocity ? velocity : depth, current, shadowMap,
+                         needComposite ? s_PostA.Get() : scene);
 
         ID3D12DescriptorHeap* heaps[] = {s_Heap.Get()};
         commands->SetDescriptorHeaps(1, heaps);
@@ -562,6 +568,7 @@ class AdvancedEffects final
             commands->Dispatch((s_FroxelExtent.x + 7) / 8, (s_FroxelExtent.y + 7) / 8, 1);
             s_FogHistoryValid = true;
         }
+        if (needComposite)
         {
             D3D12_RESOURCE_BARRIER compositeBegin[4]{};
             UINT compositeBeginCount = 0;
@@ -580,10 +587,8 @@ class AdvancedEffects final
                     cloudDepth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
             }
             commands->ResourceBarrier(compositeBeginCount, compositeBegin);
-        }
-        commands->SetPipelineState(s_Composite.Get());
-        commands->Dispatch(groupsX, groupsY, 1);
-        {
+            commands->SetPipelineState(s_Composite.Get());
+            commands->Dispatch(groupsX, groupsY, 1);
             D3D12_RESOURCE_BARRIER compositeEnd[3]{};
             UINT compositeEndCount = 0;
             if (cloud && cloudDepth)
@@ -1739,7 +1744,7 @@ class AdvancedEffects final
     }
 
     static void WriteDescriptors(UINT slot, ID3D12Resource* scene, ID3D12Resource* depth, ID3D12Resource* velocity,
-                                 UINT current, ID3D12Resource* shadowMap)
+                                 UINT current, ID3D12Resource* shadowMap, ID3D12Resource* postInput)
     {
         const UINT base = slot * kDescriptorsPerFrame;
         const auto srv2D = [&](ID3D12Resource* resource, UINT index) {
@@ -1812,7 +1817,7 @@ class AdvancedEffects final
         srv3D(s_Froxels[current ^ 1u].Get(), 3);
         srv3D(s_Froxels[current].Get(), 4);
         srv3D(s_Integrated.Get(), 5);
-        srv2D(s_PostA.Get(), 6);
+        srv2D(postInput, 6);
         srv2D(s_PostB.Get(), 7);
         {
             // t8：気体場の凝縮物の消散係数。気体場がなければ null ビュー。
