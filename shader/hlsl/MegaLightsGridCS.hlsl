@@ -119,6 +119,78 @@ groupshared uint gs_ListCount;
 groupshared uint gs_ListOffset;
 groupshared uint gs_List[ML_MAX_LIGHTS];
 
+#if !defined(USE_SM610)
+struct MLCoarseMaskPacket
+{
+    uint2 Hits;
+    uint2 Prefix;
+    uint Total;
+};
+
+// Each word represents 32 ascending light IDs. Reuse the legacy 4096-entry list as scratch:
+// [0,128) hit bits, [128,192) per-lane populations, [192,200) 8-lane block sums.
+MLCoarseMaskPacket MLBuildCoarseMaskPacket(uint lane, uint lightCount, float3 boundsMin, float3 boundsMax)
+{
+    gs_List[lane] = 0u;
+    gs_List[64u + lane] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    const uint one = 1u << (lane & 31u);
+    for (uint base = 0u; base < lightCount; base += 64u)
+    {
+        const uint id = base + lane;
+        bool hit = false;
+        if (id < lightCount)
+        {
+            hit = MLSphereIntersectsAabb(MLLightViewSphere(Lights[id]), boundsMin, boundsMax);
+        }
+        // Aggregate by the *group* index, not WaveGetLaneIndex: wave lane mapping is immaterial.
+        const uint low = WaveActiveBitOr(hit && lane < 32u ? one : 0u);
+        const uint high = WaveActiveBitOr(hit && lane >= 32u ? one : 0u);
+        if (WaveIsFirstLane())
+        {
+            const uint word = base >> 5u;
+            if (low != 0u) InterlockedOr(gs_List[word], low);
+            if (high != 0u) InterlockedOr(gs_List[word + 1u], high);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    MLCoarseMaskPacket result;
+    result.Hits = uint2(gs_List[lane], gs_List[64u + lane]);
+    // Each half holds at most 2048 hits, so the two 16-bit sums never carry across.
+    gs_List[128u + lane] = countbits(result.Hits.x) | (countbits(result.Hits.y) << 16u);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 8u)
+    {
+        uint sum = 0u;
+        [unroll] for (uint i = 0u; i < 8u; ++i)
+            sum += gs_List[128u + lane * 8u + i];
+        gs_List[192u + lane] = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint prefix = 0u, total = 0u;
+    [unroll] for (uint block = 0u; block < 8u; ++block)
+    {
+        const uint sum = gs_List[192u + block];
+        if (block < lane / 8u) prefix += sum;
+        total += sum;
+    }
+    [unroll] for (uint i = 0u; i < 7u; ++i)
+        if (i < (lane & 7u)) prefix += gs_List[128u + (lane & ~7u) + i];
+    result.Prefix = uint2(prefix & 0xffffu, (total & 0xffffu) + (prefix >> 16u));
+    result.Total = (total & 0xffffu) + (total >> 16u);
+    return result;
+}
+
+void MLWriteCoarseMaskWord(uint word, uint bits, uint rank)
+{
+    while (bits != 0u && rank < gs_ListCount)
+    {
+        CoarseIndices[gs_ListOffset + rank++] = word * 32u + (uint)firstbitlow(bits);
+        bits &= bits - 1u;
+    }
+}
+#endif
+
 [numthreads(64, 1, 1)] void CoarseCull(uint3 coarse : SV_GroupID, uint groupIndex : SV_GroupIndex) {
     if (groupIndex == 0u)
     {
@@ -164,6 +236,16 @@ groupshared uint gs_List[ML_MAX_LIGHTS];
     const uint laneCount = WaveGetLaneCount();
 #if defined(USE_SM610)
     uint parity = 0u;
+#endif
+#if !defined(USE_SM610)
+    const bool bulkMask = lightCount >= 512u && laneCount < 64u;
+    MLCoarseMaskPacket packet = (MLCoarseMaskPacket)0;
+    if (bulkMask)
+    {
+        packet = MLBuildCoarseMaskPacket(groupIndex, lightCount, boundsMin, boundsMax);
+        listCount = packet.Total;
+    }
+    else
 #endif
     for (uint base = 0u; base < lightCount; base += 64u)
     {
@@ -244,6 +326,14 @@ groupshared uint gs_List[ML_MAX_LIGHTS];
         CoarseCells[coarseIndex] = uint2(offset, stored);
     }
     GroupMemoryBarrierWithGroupSync();
+#if !defined(USE_SM610)
+    if (bulkMask)
+    {
+        MLWriteCoarseMaskWord(groupIndex, packet.Hits.x, packet.Prefix.x);
+        MLWriteCoarseMaskWord(groupIndex + 64u, packet.Hits.y, packet.Prefix.y);
+        return;
+    }
+#endif
     for (uint k = groupIndex; k < gs_ListCount; k += 64u)
     {
         CoarseIndices[gs_ListOffset + k] = gs_List[k];
