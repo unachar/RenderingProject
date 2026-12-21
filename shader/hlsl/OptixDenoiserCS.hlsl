@@ -20,22 +20,31 @@ cbuffer OptixConstants : register(b0)
     uint index = id.x + id.y * ExtentFlags.x;
     uint plane = ExtentFlags.x * ExtentFlags.y;
     bool surface = SceneDepth.Load(int3(id.xy, 0)) > 0.0f;
-    float3 radiance = NoisyRadiance.Load(int3(id.xy, 0)).rgb;
-    if (ExtentFlags.z != 0)
+    float3 radiance = 0;
+    float3 normal = float3(0, 0, -1);
+    // Mixed waves keep the same contiguous loads as the original path. An
+    // all-background wave needs neither noisy radiance nor a surface normal.
+#if defined(OPTIX_PACK_EMPTY_WAVE) && OPTIX_PACK_EMPTY_WAVE
+    [branch] if (WaveActiveAnyTrue(surface))
+#endif
     {
-        float y = radiance.x;
-        float co = radiance.y;
-        float cg = radiance.z;
-        radiance = float3(y + co - cg, y + cg, y - co - cg);
-    }
-    if (!all(isfinite(radiance)) || !surface)
-    {
-        radiance = 0;
-    }
-    float3 normal = SceneNormal.Load(int3(id.xy, 0)).xyz * 2 - 1;
-    if (!surface || dot(normal, normal) < 0.000001f)
-    {
-        normal = float3(0, 0, -1);
+        radiance = NoisyRadiance.Load(int3(id.xy, 0)).rgb;
+        if (ExtentFlags.z != 0)
+        {
+            float y = radiance.x;
+            float co = radiance.y;
+            float cg = radiance.z;
+            radiance = float3(y + co - cg, y + cg, y - co - cg);
+        }
+        if (!all(isfinite(radiance)) || !surface)
+        {
+            radiance = 0;
+        }
+        normal = SceneNormal.Load(int3(id.xy, 0)).xyz * 2 - 1;
+        if (!surface || dot(normal, normal) < 0.000001f)
+        {
+            normal = float3(0, 0, -1);
+        }
     }
     normal = mul(float4(normalize(normal), 0), WorldToView).xyz;
     normal.z = -normal.z; // D3D の左手系ビューから、OptiX のカメラ空間ガイドへ変換する。

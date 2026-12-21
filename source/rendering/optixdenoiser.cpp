@@ -96,10 +96,11 @@ bool OptixDenoiser::Initialize(ID3D12Device* device)
     {
         return false;
     }
-    const auto compile = [&](const char* entry, ComPtr<ID3D12PipelineState>& pipeline) {
+    const auto compile = [&](const char* entry, ComPtr<ID3D12PipelineState>& pipeline,
+                             const D3D_SHADER_MACRO* defines = nullptr) {
         blob.Reset();
         errors.Reset();
-        if (FAILED(D3DCompileFromFile(L"shader/hlsl/OptixDenoiserCS.hlsl", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        if (FAILED(D3DCompileFromFile(L"shader/hlsl/OptixDenoiserCS.hlsl", defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                       entry, "cs_6_5", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors)))
         {
             WriteGraphicsLog("OptiX packing shader failed: %s\n",
@@ -111,7 +112,17 @@ bool OptixDenoiser::Initialize(ID3D12Device* device)
         desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
         return SUCCEEDED(PersistentPsoCache::Compute(device, desc, pipeline));
     };
-    return compile("Pack", g_Pack) && compile("Unpack", g_Unpack);
+    // Only one Pack pipeline is retained. An unsupported device or a failed optional
+    // wave variant uses the baseline shader, without disabling the OptiX denoiser.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 options{};
+    const bool waveOps =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options, sizeof(options))) && options.WaveOps;
+    const D3D_SHADER_MACRO waveDefines[] = {{"OPTIX_PACK_EMPTY_WAVE", "1"}, {nullptr, nullptr}};
+    if ((!waveOps || !compile("Pack", g_Pack, waveDefines)) && !compile("Pack", g_Pack))
+    {
+        return false;
+    }
+    return compile("Unpack", g_Unpack);
 }
 
 void OptixDenoiser::Shutdown()
