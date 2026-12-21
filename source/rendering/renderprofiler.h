@@ -142,6 +142,7 @@ class RenderProfiler final
         UINT TimestampQueryCount = 0;
         vector<GpuEvent> GpuEvents;
         vector<RenderMeasurement::EventInterval> Intervals;
+        vector<RenderMeasurement::ExclusiveIntervalScratch> ExclusiveScratch;
         FrameSnapshot Snapshot{};
     };
 
@@ -334,6 +335,8 @@ class RenderProfiler final
                     }
                     intervals.push_back(interval);
                 }
+                if (snapshot.DroppedGpuEvents == 0)
+                    RenderMeasurement::CollectExclusiveTicks(intervals, slot.ExclusiveScratch);
                 for (UINT index = 0; index < intervals.size(); ++index)
                 {
                     const GpuEvent& event = slot.GpuEvents[index];
@@ -351,10 +354,9 @@ class RenderProfiler final
                     timing.InclusiveMs = milliseconds;
                     pass.GpuMs += milliseconds;
                     ++pass.GpuSamples;
-                    const double exclusiveTicks = RenderMeasurement::ExclusiveTicks(interval, intervals);
-                    if (std::isfinite(exclusiveTicks) && snapshot.DroppedGpuEvents == 0)
+                    if (snapshot.DroppedGpuEvents == 0 && std::isfinite(slot.ExclusiveScratch[index].Ticks))
                     {
-                        timing.ExclusiveMs = exclusiveTicks * 1000.0 / s_TimestampFrequency;
+                        timing.ExclusiveMs = slot.ExclusiveScratch[index].Ticks * 1000.0 / s_TimestampFrequency;
                         pass.GpuExclusiveMs += *timing.ExclusiveMs;
                         ++pass.GpuExclusiveSamples;
                     }

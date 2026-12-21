@@ -166,4 +166,71 @@ namespace RenderMeasurement
         covered += rangeEnd - rangeBegin;
         return static_cast<double>(parent.End - parent.Begin - covered);
     }
+
+    struct ExclusiveIntervalScratch
+    {
+        uint64_t Covered = 0, RangeBegin = 0, RangeEnd = 0;
+        bool InvalidChild = false, Unordered = false;
+        double Ticks = 0.0;
+    };
+
+    // The profiler assigns dense event IDs in timestamp issue order. Accumulate
+    // each immediate child's covered interval once, instead of scanning every
+    // event again for each parent. Keep the general sorted union above for
+    // non-dense traces or siblings whose clipped starts run backwards.
+    inline void CollectExclusiveTicks(const std::vector<EventInterval>& events,
+                                      std::vector<ExclusiveIntervalScratch>& scratch)
+    {
+        scratch.assign(events.size(), {});
+        for (size_t i = 0; i < events.size(); ++i)
+        {
+            if (events[i].Id != i)
+            {
+                for (size_t j = 0; j < events.size(); ++j)
+                    scratch[j].Ticks = ExclusiveTicks(events[j], events);
+                return;
+            }
+        }
+        for (const auto& child : events)
+        {
+            if (child.ParentId >= events.size())
+                continue;
+            const auto& parent = events[child.ParentId];
+            if (child.QueueId != parent.QueueId)
+                continue;
+            auto& unionState = scratch[child.ParentId];
+            if (!child.Valid || child.End < child.Begin)
+            {
+                unionState.InvalidChild = true;
+                continue;
+            }
+            const uint64_t begin = (std::max)(child.Begin, parent.Begin);
+            const uint64_t end = (std::min)(child.End, parent.End);
+            if (end <= begin)
+                continue;
+            if (begin < unionState.RangeBegin)
+                unionState.Unordered = true;
+            if (begin > unionState.RangeEnd)
+            {
+                unionState.Covered += unionState.RangeEnd - unionState.RangeBegin;
+                unionState.RangeBegin = begin;
+                unionState.RangeEnd = end;
+            }
+            else
+            {
+                unionState.RangeEnd = (std::max)(unionState.RangeEnd, end);
+            }
+        }
+        for (size_t i = 0; i < events.size(); ++i)
+        {
+            const auto& parent = events[i];
+            auto& u = scratch[i];
+            if (!parent.Valid || parent.End < parent.Begin || u.InvalidChild)
+                u.Ticks = std::numeric_limits<double>::quiet_NaN();
+            else if (u.Unordered)
+                u.Ticks = ExclusiveTicks(parent, events);
+            else
+                u.Ticks = static_cast<double>((parent.End - parent.Begin) - u.Covered - (u.RangeEnd - u.RangeBegin));
+        }
+    }
 } // 名前空間 RenderMeasurement
