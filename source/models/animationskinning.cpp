@@ -331,6 +331,10 @@ void AnimationModelResource::DispatchGpuSkinning(ID3D12GraphicsCommandList* pCom
         {
             UINT threadGroups = (m_Meshes[m].VertexCount + kSkinningThreadGroupSize - 1) / kSkinningThreadGroupSize;
             pCommandList->Dispatch(threadGroups, 1, 1);
+            if (m_Meshes[m].BaseVertexWriteVersion != UINT64_MAX)
+            {
+                ++m_Meshes[m].BaseVertexWriteVersion;
+            }
             D3D12_RESOURCE_BARRIER skinningUavBarrier = CD3DX12_RESOURCE_BARRIER::UAV(m_Meshes[m].VertexBuffer.Get());
             pCommandList->ResourceBarrier(1, &skinningUavBarrier);
 

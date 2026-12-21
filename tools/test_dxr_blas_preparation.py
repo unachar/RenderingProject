@@ -61,6 +61,9 @@ struct Reads {
  void PrepareUpdate(const Res* r){result.log.push_back({2,r->id,0});}
  void Begin(){result.log.push_back({3,0,0});}
 };
+// These fixtures model unversioned geometry. The versioned path has its own state/command oracle.
+bool HasUnchangedSkinnedBlas(const RaytracingGeometry&, const Bottom&) { return false; }
+void KeepPackedSkinInput(Frame&, const RaytracingGeometry&, const Bottom&) { abort(); }
 int geometryKey(const RaytracingGeometry& e){return e.node;}
 auto& BlasCache(Frame& f,int key){return f.geometry[key%2];}
 bool WantsQuantizedVertices(const RaytracingGeometry& e){result.log.push_back({4,e.id,e.want});return e.want;}

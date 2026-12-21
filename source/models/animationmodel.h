@@ -143,6 +143,8 @@ struct MeshData
     ComPtr<ID3D12Resource> PreviousVertexBuffer{};
     D3D12_VERTEX_BUFFER_VIEW PreviousVertexBufferView{};
     bool PreviousVertexValid = false;
+    // Zero until a GPU skinning dispatch actually writes this base (not outline/history) buffer.
+    uint64_t BaseVertexWriteVersion = 0;
     ComPtr<ID3D12Resource> TeoVertexBuffer{};
     D3D12_VERTEX_BUFFER_VIEW TeoVertexBufferView{};
     array<ComPtr<ID3D12Resource>, kToonOutlineModeCount> TeoVertexBuffers{};

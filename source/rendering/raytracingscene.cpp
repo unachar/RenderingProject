@@ -355,6 +355,10 @@ namespace
             entry.IndexCount = mesh.IndexCount;
             entry.Deforming = deforming;
             entry.Skinned = deforming;
+            if constexpr (std::is_same_v<std::decay_t<decltype(mesh)>, MeshData>)
+            {
+                entry.SkinVertexWriteVersion = mesh.BaseVertexWriteVersion;
+            }
             if constexpr (std::is_same_v<std::decay_t<decltype(mesh)>, StaticMeshData>)
             {
                 if (mesh.RayRadius > 0.0f)

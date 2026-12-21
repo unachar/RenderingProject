@@ -16,6 +16,7 @@ struct RaytracingGeometry
     UINT IndexCount = 0;
     const StaticMeshData* ClusterSource = nullptr;
     bool Deforming = false;
+    uint64_t SkinVertexWriteVersion = 0; // Only known for the owned base skinning UAV.
     uint64_t SharedGeometryGeneration = 0;
     // VG のレイ用メッシュ（差分更新のアリーナ）の版。内容が変わると増え、BLAS のキーに入る。
     uint64_t StreamedRevision = 0;

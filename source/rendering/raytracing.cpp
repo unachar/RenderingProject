@@ -166,6 +166,7 @@ namespace
         UINT64 LastBuilt = 0;
         // Last GPU build/refit/compact affecting this BLAS, including in-place updates.
         UINT64 Revision = 0;
+        UINT64 SkinVertexWriteVersion = 0;
         // コンパクション前の結果サイズ（統計用）。
         UINT64 UncompactedBytes = 0;
         // 最後のフルビルドからのリフィット回数（変形 BLAS の定期再構築判定）。
@@ -1772,6 +1773,36 @@ XMFLOAT4 g_PreviousShadowDistances{};
         return true;
     }
 
+    bool HasUnchangedSkinnedBlas(const RaytracingGeometry& entry, const BottomLevel& level)
+    {
+        // The write token is set by the base mesh dispatch, never by a pose, transform,
+        // outline-only dispatch or history copy. Unversioned/procedural writers use the old path.
+        if (!entry.Deforming || !entry.Skinned || entry.ClusterSource || entry.SharedGeometryGeneration != 0 ||
+            entry.SkinVertexWriteVersion == 0 || entry.SkinVertexWriteVersion == UINT64_MAX || !level.Result ||
+            entry.SkinVertexWriteVersion != level.SkinVertexWriteVersion ||
+            entry.Vertices.Get() != level.Vertices.Get() || entry.Indices.Get() != level.Indices.Get() ||
+            level.Quantized != g_Settings.QuantizeBlasVertices)
+        {
+            return false;
+        }
+        // Preserve pending periodic BVH quality rebuilds and their established budget.
+        const auto interval = g_Settings.DeformingBlasRebuildInterval;
+        return interval <= 0 || level.UpdatesSinceBuild < static_cast<UINT>(interval);
+    }
+
+    void KeepPackedSkinInput(FrameResources& frame, const RaytracingGeometry& entry, const BottomLevel& level)
+    {
+        if (level.Quantized)
+        {
+            const auto packed = frame.PackedSources.find(MakeVertexSourceKey(entry));
+            if (packed != frame.PackedSources.end())
+            {
+                // The next changed pose can reuse the same allocation; do not dispatch its quantizer now.
+                packed->second.LastUsed = g_Serial;
+            }
+        }
+    }
+
     bool BuildBottomLevel(ID3D12GraphicsCommandList4* commandList, const RaytracingGeometry& geometry,
                           BottomLevel& level, GeometryReadBatch& geometryReads, FrameResources& frame,
                           const GeometryKey& key, ID3D12Resource* packed, UINT& rebuildBudget)
@@ -1781,10 +1812,14 @@ XMFLOAT4 g_PreviousShadowDistances{};
             ++g_SharedBlasReuses;
         }
         level.LastSeen = g_Serial;
-        if (level.Result && (!geometry.Deforming || level.LastBuilt == g_Serial))
+        if ((level.Result && (!geometry.Deforming || level.LastBuilt == g_Serial)) ||
+            HasUnchangedSkinnedBlas(geometry, level))
         {
             return true;
         }
+        // A failed allocation can already have replaced the result resource. Never reuse
+        // an older write token for a partially prepared or failed submission.
+        level.SkinVertexWriteVersion = 0;
         if (std::get<6>(key) &&
             (UseStandardClusters()
                  ? (BuildCachedClusteredBottomLevel(commandList, *geometry.ClusterSource, level, frame) ||
@@ -1792,6 +1827,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                  : BuildClusteredBottomLevel(commandList, *geometry.ClusterSource, level, frame)))
         {
             geometryReads.CompleteBuild(level);
+            level.SkinVertexWriteVersion = geometry.SkinVertexWriteVersion;
             level.Vertices = geometry.Vertices;
             level.Indices = geometry.Indices;
             ++g_BlasStats.RebuildsThisFrame;
@@ -1890,6 +1926,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         // アップロードヒープは GENERIC_READ のままにする。NON_PIXEL_SHADER_RESOURCE も含まれている。
         commandList->BuildRaytracingAccelerationStructure(&build, queryCount, queryCount ? &query : nullptr);
         geometryReads.CompleteBuild(level);
+        level.SkinVertexWriteVersion = geometry.SkinVertexWriteVersion;
         level.Vertices = geometry.Vertices;
         level.Indices = geometry.Indices;
         level.LastBuilt = g_Serial;
@@ -2682,7 +2719,11 @@ XMFLOAT4 g_PreviousShadowDistances{};
             auto& cache = BlasCache(frame, key);
             const auto bottom = cache.try_emplace(key).first;
             pendingBlas.push_back(std::addressof(*bottom));
-            if (!bottom->second.Result || entry.Deforming)
+            if (HasUnchangedSkinnedBlas(entry, bottom->second))
+            {
+                KeepPackedSkinInput(frame, entry, bottom->second);
+            }
+            else if (!bottom->second.Result || entry.Deforming)
             {
                 geometryReads.Add(entry.Vertices.Get(), entry.VertexState);
                 geometryReads.Add(entry.Indices.Get(), entry.IndexState);
