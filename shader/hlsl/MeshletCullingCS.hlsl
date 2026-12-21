@@ -15,10 +15,7 @@
         }
     }
 
-    uint frustumCulled = 0u;
-    uint coneCulled = 0u;
-    uint occlusionCulled = 0u;
-    bool visible = false;
+    uint outcome = 0u;
     uint vertexCount = 0u;
     uint primitiveCount = 0u;
     if (active)
@@ -29,39 +26,45 @@
         const float4 sphere = SphereWorldCached(bounds, instance, cullCache);
         if (EnableFrustum != 0u && FrustumCull(sphere))
         {
-            frustumCulled = 1u;
+            outcome = 1u;
             item.z = 3u;
-            Candidates[index] = item;
         }
         else if (ConeCullCached(bounds, sphere, instance, cullCache))
         {
-            coneCulled = 1u;
+            outcome = 1u << 7u;
             item.z = 4u;
-            Candidates[index] = item;
         }
         else if (OcclusionCullCached(sphere, cullCache))
         {
-            occlusionCulled = 1u;
+            outcome = 1u << 14u;
             item.z = 5u;
-            Candidates[index] = item;
         }
         else
         {
-            visible = true;
+            outcome = 1u << 21u;
             item.z = 1u;
-            Candidates[index] = item;
             const MeshletRecord meshlet = Meshlets[item.y];
             vertexCount = meshlet.VertexCount;
             primitiveCount = meshlet.PrimitiveCount;
         }
+        // Other fields come directly from this unique candidate and are immutable here.
+        Candidates[index].z = item.z;
     }
 
-    // グローバル統計・可視リスト予約を Wave 単位で集約し、同一キャッシュラインへのアトミック競合を抑える。
-    StatWaveSum(16, frustumCulled);
-    StatWaveSum(20, coneCulled);
-    StatWaveSum(24, occlusionCulled);
-
-    const uint waveVisibleCount = WaveActiveCountBits(visible);
+    // The 64-thread group bounds every count to [0,64], even on devices
+    // with wider waves. One 7-bit digit per exclusive result cannot carry.
+    const uint waveOutcomes = WaveActiveSum(outcome);
+    if (WaveIsFirstLane())
+    {
+        const uint frustum = waveOutcomes & 127u;
+        const uint cone = (waveOutcomes >> 7u) & 127u;
+        const uint occluded = (waveOutcomes >> 14u) & 127u;
+        if (frustum != 0u) Stat(16, frustum);
+        if (cone != 0u) Stat(20, cone);
+        if (occluded != 0u) Stat(24, occluded);
+    }
+    const bool visible = outcome == (1u << 21u);
+    const uint waveVisibleCount = waveOutcomes >> 21u;
     if (waveVisibleCount != 0u)
     {
         uint waveBase = 0u;
