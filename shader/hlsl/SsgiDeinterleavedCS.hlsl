@@ -55,12 +55,24 @@ void StoreIndirect(uint2 pixel, uint2 dePixel, uint slice, float4 color)
     uint slice = (pixel.x & 3u) | ((pixel.y & 3u) << 2u);
     uint2 dePixel = pixel >> 2u;
     float centerDepth = DeinterleavedDepth.Load(int4(dePixel, slice, 0));
-    if (centerDepth <= 0.0f)
+    bool background = centerDepth <= 0.0f;
+    if (background || EffectParams.z == 0.0f)
     {
-        StoreIndirect(pixel, dePixel, slice, 0.0f);
+        // Preserve background alpha in the layered fallback (the direct output is always opaque).
+        StoreIndirect(pixel, dePixel, slice, float4(0, 0, 0, background ? 0.0f : 1.0f));
         return;
     }
     float3 normal = DecodeNormal(DeinterleavedNormal.Load(int4(dePixel, slice, 0)).xyz);
+
+    // Conservative facing bound over all 40 taps. Every accepted toSample
+    // has forward Z >= 0.05 and an XY direction of length 1 (up to rounding).
+    // At normal.z < -0.999 its unit normal has XY length < 0.04472: even
+    // the best aligned tap faces away. Keep a margin from the tangent cone.
+    [branch] if (normal.z < -0.999f)
+    {
+        StoreIndirect(pixel, dePixel, slice, float4(0, 0, 0, 1));
+        return;
+    }
 
     float3 indirect = 0.0f;
     float weightSum = 0.0f;
