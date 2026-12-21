@@ -1833,7 +1833,9 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
     // 粗い面では AO に収束し、滑らかな面の浅い視線角では反射を保つ。
     float materialAo = saturate(surface.AO);
     // 同じ遮蔽物を複数の AO が検出しても重ね掛けしない。直接光は光源ごとの可視性で遮蔽済み。
-    if (opaqueReceiver && Flags.w > 0.0f)
+    // Traced diffuse GI replaces ambientDiffuse. A traced reflection also bypasses specular AO.
+    // With both, neither ambient lobe consumes screen AO, including coat and sheen.
+    if (opaqueReceiver && Flags.w > 0.0f && !(suppressAmbientDiffuse && hasDxrReflection))
     {
         if (HdrFlags.z > 0.5f)
             materialAo = min(materialAo, saturate(VisibilityBitmaskAO.SampleLevel(TextureSampler, screenUv, 0).r));
