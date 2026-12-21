@@ -385,6 +385,12 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <DxcShader Include="shader\hlsl\ScreenSpaceDeinterleaveCS.hlsl">
       <ShaderType>Compute</ShaderType>
     </DxcShader>
+    <DxcShader Include="shader\hlsl\ScreenSpaceGeometryCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\ScreenSpaceLightHistoryCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
     <DxcShader Include="shader\hlsl\RayBinningCS.hlsl">
       <ShaderType>Compute</ShaderType>
       <OutputName>%(Filename).2d</OutputName>

@@ -29,12 +29,16 @@ cbuffer ScreenSpaceConstants : register(b0)
     {
         OutDepth[uint3(deinterleavedPixel, slice)] = 0.0f;
         OutNormal[uint3(deinterleavedPixel, slice)] = float4(0.5f, 1.0f, 0.5f, 0.0f);
+#if !defined(RP_SSGI_GEOMETRY_ONLY)
         OutLighting[uint3(deinterleavedPixel, slice)] = 0.0f;
+#endif
         return;
     }
 
     OutDepth[uint3(deinterleavedPixel, slice)] = InputDepth.Load(int3(pixel, 0));
     OutNormal[uint3(deinterleavedPixel, slice)] = InputNormal.Load(int3(pixel, 0));
+#if !defined(RP_SSGI_GEOMETRY_ONLY)
     OutLighting[uint3(deinterleavedPixel, slice)] =
         EffectParams.w > 0.5f ? PreviousLighting.Load(int3(pixel, 0)) : 0.0f;
+#endif
 }

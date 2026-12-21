@@ -16,6 +16,8 @@ static ComPtr<ID3D12DescriptorHeap> g_Heap;
 static UINT g_DescriptorIncrement = 0;
 static ComPtr<ID3D12RootSignature> g_RootSignature;
 static ComPtr<ID3D12PipelineState> g_DeinterleavePso;
+static ComPtr<ID3D12PipelineState> g_GeometryPso;
+static ComPtr<ID3D12PipelineState> g_LightHistoryPso;
 static ComPtr<ID3D12PipelineState> g_RayBinningPso;
 static ComPtr<ID3D12PipelineState> g_SsgiDirectPso;
 static ComPtr<ID3D12PipelineState> g_SsgiPso;
@@ -292,6 +294,15 @@ bool ScreenSpaceEffects::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* 
         return false;
     }
 
+    // Older installations can lack either shader. Select the two as a pair;
+    // the legacy path still owns its full-resolution CopyResource history.
+    if (!LoadPipeline(L"shader/hlsl/build/ScreenSpaceGeometryCS.cso", g_GeometryPso, true) ||
+        !LoadPipeline(L"shader/hlsl/build/ScreenSpaceLightHistoryCS.cso", g_LightHistoryPso, true))
+    {
+        g_GeometryPso.Reset();
+        g_LightHistoryPso.Reset();
+    }
+
     auto uploadHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
     auto constantDesc = CD3DX12_RESOURCE_DESC::Buffer(kConstantStride * RendererState::g_kFRAME_COUNT);
     if (FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &constantDesc,
@@ -325,6 +336,8 @@ void ScreenSpaceEffects::Shutdown()
     g_SsgiDirectPso.Reset();
     g_RayBinningPso.Reset();
     g_DeinterleavePso.Reset();
+    g_GeometryPso.Reset();
+    g_LightHistoryPso.Reset();
     g_RootSignature.Reset();
     g_Heap.Reset();
     g_Device.Reset();
@@ -401,19 +414,24 @@ bool ScreenSpaceEffects::Resize(UINT width, UINT height, DXGI_FORMAT lightingFor
 
     auto defaultHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
 
-    auto historyDesc =
-        CD3DX12_RESOURCE_DESC::Tex2D(lightingFormat, width, height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_NONE);
-    if (FAILED(g_Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &historyDesc, D3D12FixBufferState(&defaultHeap, &historyDesc, kShaderReadState),
-                                                 nullptr, IID_PPV_ARGS(&g_History))))
+    if (!g_LightHistoryPso)
     {
-        return false;
+        auto historyDesc =
+            CD3DX12_RESOURCE_DESC::Tex2D(lightingFormat, width, height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_NONE);
+        if (FAILED(g_Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &historyDesc, D3D12FixBufferState(&defaultHeap, &historyDesc, kShaderReadState),
+                                                     nullptr, IID_PPV_ARGS(&g_History))))
+        {
+            return false;
+        }
+        g_History->SetName(L"SSGI Previous Lighting History");
     }
-    g_History->SetName(L"SSGI Previous Lighting History");
     D3D12_SHADER_RESOURCE_VIEW_DESC historySrv{};
     historySrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     historySrv.Format = lightingFormat;
     historySrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     historySrv.Texture2D.MipLevels = 1;
+    // Without a legacy history resource this is a typed null SRV for
+    // unused bindings and the original first-frame black-history shader.
     g_Device->CreateShaderResourceView(g_History.Get(), &historySrv, Cpu(RendererState::g_kSS_HISTORY_SRV_INDEX));
 
     if (!g_RayGroups.X)
@@ -455,7 +473,8 @@ bool ScreenSpaceEffects::Resize(UINT width, UINT height, DXGI_FORMAT lightingFor
 bool ScreenSpaceEffects::IsAvailable()
 {
     return g_SizeReady && g_MappedConstants && g_RootSignature && g_DeinterleavePso && g_RayBinningPso &&
-           (g_SsgiDirectPso || (g_SsgiPso && g_ResolvePso && g_DeGi)) && g_SsaoPso && g_Ao && g_Gi && g_History;
+           (g_SsgiDirectPso || (g_SsgiPso && g_ResolvePso && g_DeGi)) && g_SsaoPso && g_Ao && g_Gi &&
+           (g_LightHistoryPso || g_History);
 }
 
 void ScreenSpaceEffects::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource* depth, ID3D12Resource* normal,
@@ -512,14 +531,23 @@ void ScreenSpaceEffects::Execute(ID3D12GraphicsCommandList* commandList, ID3D12R
         RenderProfiler::ScopedEvent profile("SSGI Deinterleaved + Ray Binning", commandList);
         Transition(commandList, g_DeDepth.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Transition(commandList, g_DeNormal.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Transition(commandList, g_DeLight.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        commandList->SetPipelineState(g_DeinterleavePso.Get());
+        // After an in-place capture the light array is already ready to read.
+        // On the first frame or after an invalidation, write zeros as before.
+        const bool keepCapturedLight = g_HistoryValid && g_GeometryPso;
+        if (!keepCapturedLight)
+        {
+            Transition(commandList, g_DeLight.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        commandList->SetPipelineState(keepCapturedLight ? g_GeometryPso.Get() : g_DeinterleavePso.Get());
         BindCommon(commandList, depthSrv, normalSrv, Gpu(RendererState::g_kSS_HISTORY_SRV_INDEX), GetFallbackSrv(),
                    deDepthUav, deNormalUav, deLightUav, deGiUav, frameIndex);
         commandList->Dispatch((g_DeWidth + 7u) / 8u, (g_DeHeight + 7u) / 8u, 16);
         Transition(commandList, g_DeDepth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
         Transition(commandList, g_DeNormal.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
-        Transition(commandList, g_DeLight.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
+        if (!keepCapturedLight)
+        {
+            Transition(commandList, g_DeLight.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
+        }
 
         D3D12_RESOURCE_STATES previousState;
         if (g_RayOrderInitialized)
@@ -571,14 +599,40 @@ void ScreenSpaceEffects::Execute(ID3D12GraphicsCommandList* commandList, ID3D12R
     Transition(commandList, normal, kShaderReadState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
-void ScreenSpaceEffects::CaptureHistory(ID3D12GraphicsCommandList* commandList, ID3D12Resource* lighting)
+void ScreenSpaceEffects::CaptureHistory(ID3D12GraphicsCommandList* commandList, ID3D12Resource* lighting,
+                                        D3D12_GPU_DESCRIPTOR_HANDLE lightingSrv)
 {
     if (!g_SizeReady || !g_RayGroups.X || !RendererSettings::GetSsgiEnabled())
     {
         g_HistoryValid = false;
         return;
     }
-    if (!commandList || !lighting || !g_History)
+    if (!commandList || !lighting)
+    {
+        return;
+    }
+    if (g_LightHistoryPso)
+    {
+        if (!lightingSrv.ptr)
+        {
+            g_HistoryValid = false;
+            return;
+        }
+        ID3D12DescriptorHeap* heaps[] = {g_Heap.Get()};
+        commandList->SetDescriptorHeaps(1, heaps);
+        commandList->SetComputeRootSignature(g_RootSignature.Get());
+        Transition(commandList, lighting, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kShaderReadState);
+        Transition(commandList, g_DeLight.Get(), kShaderReadState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        commandList->SetPipelineState(g_LightHistoryPso.Get());
+        commandList->SetComputeRootDescriptorTable(0, lightingSrv);
+        commandList->SetComputeRootDescriptorTable(6, Gpu(RendererState::g_kSS_DEINTERLEAVED_LIGHT_UAV_INDEX));
+        commandList->Dispatch((g_DeWidth + 7u) / 8u, (g_DeHeight + 7u) / 8u, 16);
+        Transition(commandList, g_DeLight.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
+        Transition(commandList, lighting, kShaderReadState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        g_HistoryValid = true;
+        return;
+    }
+    if (!g_History)
     {
         return;
     }

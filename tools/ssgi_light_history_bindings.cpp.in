@@ -1,0 +1,79 @@
+// CPU command recorder for real SSGI optional-PSO selection, capture and preparation.
+#include <cassert>
+#include <cstdio>
+#include <cstdint>
+#include <cwchar>
+#include <initializer_list>
+using U=uint32_t;
+enum State{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE=1,kShaderReadState=3,D3D12_RESOURCE_STATE_UNORDERED_ACCESS=4,
+    D3D12_RESOURCE_STATE_COPY_DEST=5,D3D12_RESOURCE_STATE_COPY_SOURCE=6};
+struct ID3D12Resource{State state;};struct ID3D12DescriptorHeap{};
+template<class T>struct Ref{T* p{};explicit operator bool()const{return p!=nullptr;}T* Get()const{return p;}void Reset(){p=nullptr;}};
+struct D3D12_GPU_DESCRIPTOR_HANDLE{uint64_t ptr;};
+enum Pso{Full,Geometry,Capture};Pso pFull=Full,pGeom=Geometry,pCap=Capture;
+Ref<Pso> g_GeometryPso,g_LightHistoryPso,g_DeinterleavePso{&pFull};int sig{};
+Ref<int> g_RootSignature{&sig};
+ID3D12DescriptorHeap heap{};Ref<ID3D12DescriptorHeap> g_Heap{&heap};
+ID3D12Resource scene{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE},depth{kShaderReadState},normal{kShaderReadState},
+    light{kShaderReadState},history{kShaderReadState};
+Ref<ID3D12Resource>g_DeLight{&light},g_DeDepth{&depth},g_DeNormal{&normal},g_History;
+bool g_HistoryValid=false,g_SizeReady=false,enabled=true;struct{U X;}g_RayGroups{};
+U g_DeWidth,g_DeHeight;bool geomOK,capOK;
+namespace RendererSettings{bool GetSsgiEnabled(){return enabled;}}
+namespace RendererState{constexpr U g_kSS_DEINTERLEAVED_LIGHT_UAV_INDEX=17,g_kSS_HISTORY_SRV_INDEX=16;}
+D3D12_GPU_DESCRIPTOR_HANDLE Gpu(U i){return {i};}
+bool LoadPipeline(const wchar_t* name,Ref<Pso>& out,bool optional){assert(optional);
+    if(!std::wcscmp(name,L"shader/hlsl/build/ScreenSpaceGeometryCS.cso")){out.p=geomOK?&pGeom:nullptr;return geomOK;}
+    assert(!std::wcscmp(name,L"shader/hlsl/build/ScreenSpaceLightHistoryCS.cso"));out.p=capOK?&pCap:nullptr;return capOK;}
+void Select(){
+@SELECT@
+}
+struct ID3D12GraphicsCommandList{
+    U full{},geo{},capture{},copy{},steps{};Pso p=Full;uint64_t slots[8]{};
+    void SetDescriptorHeaps(U n,ID3D12DescriptorHeap** h){assert(n==1&&*h==&heap);}
+    void SetComputeRootSignature(int* sig_){assert(sig_==&sig);}
+    void SetPipelineState(Pso* v){assert(v);p=*v;}
+    void SetComputeRootDescriptorTable(U slot,D3D12_GPU_DESCRIPTOR_HANDLE h){assert(slot<8);slots[slot]=h.ptr;}
+    void Dispatch(U x,U y,U z){
+        assert(x==(g_DeWidth+7)/8&&y==(g_DeHeight+7)/8&&z==16);
+        if(p==Capture){assert(scene.state==kShaderReadState&&light.state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            assert(slots[0]==21&&slots[6]==RendererState::g_kSS_DEINTERLEAVED_LIGHT_UAV_INDEX);++capture;}
+        else {assert(depth.state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&normal.state==depth.state);
+          if(p==Geometry){assert(g_HistoryValid&&light.state==kShaderReadState);++geo;}
+          else{assert(p==Full&&light.state==depth.state);++full;}}
+    }
+    void CopyResource(ID3D12Resource* dest,ID3D12Resource* source){assert(dest==g_History.Get()&&dest==&history&&source==&scene);
+        assert(dest->state==D3D12_RESOURCE_STATE_COPY_DEST&&source->state==D3D12_RESOURCE_STATE_COPY_SOURCE);++copy;}
+};
+void Transition(ID3D12GraphicsCommandList* cmd,ID3D12Resource* r,State from,State to){
+    assert(r&&r->state==from&&from!=to);r->state=to;++cmd->steps;}
+D3D12_GPU_DESCRIPTOR_HANDLE GetFallbackSrv(){return Gpu(RendererState::g_kSS_HISTORY_SRV_INDEX);}
+void BindCommon(ID3D12GraphicsCommandList* c,D3D12_GPU_DESCRIPTOR_HANDLE t0,D3D12_GPU_DESCRIPTOR_HANDLE t1,
+      D3D12_GPU_DESCRIPTOR_HANDLE t2,D3D12_GPU_DESCRIPTOR_HANDLE t3,D3D12_GPU_DESCRIPTOR_HANDLE u0,D3D12_GPU_DESCRIPTOR_HANDLE u1,
+      D3D12_GPU_DESCRIPTOR_HANDLE u2,D3D12_GPU_DESCRIPTOR_HANDLE u3,U frame){assert(frame<3);U k=0;
+      for(auto d:{t0,t1,t2,t3,u0,u1,u2,u3})c->SetComputeRootDescriptorTable(k++,d);}
+struct ScreenSpaceEffects{static void CaptureHistory(ID3D12GraphicsCommandList*,ID3D12Resource*,D3D12_GPU_DESCRIPTOR_HANDLE);};
+@CAPTURE@
+void Prepare(ID3D12GraphicsCommandList* commandList,U frameIndex){
+    auto depthSrv=Gpu(4),normalSrv=Gpu(5),deDepthUav=Gpu(8),deNormalUav=Gpu(9),deLightUav=Gpu(17),deGiUav=Gpu(10);
+@PREPARE@
+}
+int main(){U cases=0;for(U mask=0;mask<4;++mask){
+    geomOK=mask&1;capOK=mask&2;Select();const bool fast=mask==3;
+    assert(bool(g_GeometryPso)==fast&&bool(g_LightHistoryPso)==fast);g_History.p=fast?nullptr:&history;
+    for(U flags=0;flags<256;++flags)for(U dim:{1u,33u,479u,1024u}){bool wasValid=false;g_HistoryValid=false;g_DeWidth=dim;g_DeHeight=dim+5;
+      for(U f=0;f<17;++f){ID3D12GraphicsCommandList c{};U mix=(flags*1321u+f*38189u)^((f+23)*177u);
+        g_SizeReady=mix%5!=0;g_RayGroups.X=mix%7!=0;enabled=mix%4!=0;bool missing=(mix%17==0);
+        bool noSource=mix%19==0,noCmd=mix%23==0;if(f==9){g_HistoryValid=false;wasValid=false;} // resize/recreate
+        Prepare(&c,f%3);assert(c.full==U(!(wasValid&&fast))&&c.geo==U(wasValid&&fast));
+        assert(c.steps==(wasValid&&fast?4u:6u));bool active=g_SizeReady&&g_RayGroups.X&&enabled;
+        ScreenSpaceEffects::CaptureHistory(noCmd?nullptr:&c,noSource?nullptr:&scene,missing?Gpu(0):Gpu(21));
+        bool emit=active&&!noSource&&!noCmd&&(!fast||!missing);
+        assert(c.capture==U(emit&&fast)&&c.copy==U(emit&&!fast));
+        if(!active)wasValid=false;else if(!noSource&&!noCmd)wasValid=emit;
+        assert(g_HistoryValid==wasValid&&scene.state==D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        for(auto res:{&history,&light,&normal,&depth})assert(res->state==kShaderReadState);
+        ++cases;
+      }
+    }
+}std::printf("%u real loader/preparation/capture command cases passed.\n",cases);}

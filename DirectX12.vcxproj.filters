@@ -1183,6 +1183,12 @@
     <DxcShader Include="shader\hlsl\ScreenSpaceDeinterleaveCS.hlsl">
       <Filter>shader\hlsl</Filter>
     </DxcShader>
+    <DxcShader Include="shader\hlsl\ScreenSpaceGeometryCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\ScreenSpaceLightHistoryCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
     <DxcShader Include="shader\hlsl\RayBinningCS.hlsl">
       <Filter>shader\hlsl</Filter>
     </DxcShader>

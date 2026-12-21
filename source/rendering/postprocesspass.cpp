@@ -527,7 +527,8 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             GetRenderTarget(RenderTargetType::Scene).Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         m_CommandList->ResourceBarrier(1, &toSceneSrv);
-        ScreenSpaceEffects::CaptureHistory(m_CommandList.Get(), GetRenderTarget(RenderTargetType::Scene).Get());
+        ScreenSpaceEffects::CaptureHistory(m_CommandList.Get(), GetRenderTarget(RenderTargetType::Scene).Get(),
+                                           GetRenderTargetSrvHandle(RenderTargetType::Scene));
         // 線形 HDR シーンにフロクセルフォグ、自動露出、モーションブラー、DOF、ブルーム、
         // レンズフレア、雨雪をトーンマッピング前に適用する。
         AdvancedEffects::SetBloomRequested(postProcessEnabled && config.Type == PostProcessType::BLOOM);
