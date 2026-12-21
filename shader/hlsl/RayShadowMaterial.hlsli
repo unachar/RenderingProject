@@ -84,8 +84,11 @@ float4 RayShadowLoadTexture(uint instance, float2 uv)
     {
         return 1.0f;
     }
-    const float lod = max(ceil(log2(max((float)max(width, height), 1.0f) / 1024.0f)), 0.0f);
-    const uint mip = min((uint)lod, max(levels, 1u) - 1u);
+    // Preserve the original unrounded extent/1024 ceiling, including NPOT views.
+    // For a positive integer n, ceil(log2(n)) = firstbithigh(n-1)+1 (n > 1).
+    const uint longest = max(width, height);
+    const uint lod = longest <= 1024u ? 0u : (uint)firstbithigh(longest - 1u) - 9u;
+    const uint mip = min(lod, max(levels, 1u) - 1u);
     const uint2 size = max(uint2(width, height) >> mip, uint2(1, 1));
     const float2 wrapped = uv - floor(uv);
     const uint2 texel = min((uint2)(wrapped * float2(size)), size - 1u);
