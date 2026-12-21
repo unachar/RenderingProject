@@ -380,11 +380,8 @@ float3 SampleRasterSurfaceShadow(int lightIndex, float3 worldPos, float3 worldPo
                                         filterRadius, extraRadius);
 }
 
-float LoadContactDepth(float2 uv)
+float LoadContactDepth(float2 uv, uint width, uint height)
 {
-    uint width;
-    uint height;
-    DepthTexture.GetDimensions(width, height);
     int2 pixel = clamp(int2(uv * float2(width, height)), int2(0, 0), int2((int)width - 1, (int)height - 1));
     return DepthTexture.Load(int3(pixel, 0));
 }
@@ -436,7 +433,7 @@ float SampleContactShadow(float3 worldPos, float3 normal, float3 lightDir)
             break;
         }
 
-        float sceneDepth = LoadContactDepth(projected.xy);
+        float sceneDepth = LoadContactDepth(projected.xy, depthWidth, depthHeight);
         if (sceneDepth <= 0.0f)
         {
             continue;
