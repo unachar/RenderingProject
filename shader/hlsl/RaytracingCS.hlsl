@@ -89,6 +89,13 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
     {
         return;
     }
+    const bool sunActive = Features.x != 0 && SunDirection.w > 0.5f;
+#if USE_NRD
+    // Motion, normals and view Z remain public guides even without either visibility denoiser.
+    // Only SIGMA reads penumbra; only the local REBLUR AO dispatch reads normalized hit distance.
+    const bool writeSunGuide = (Features.z & 1u) != 0u && sunActive;
+    const bool writeAmbientGuide = (Features.z & 1u) != 0u && Features.y != 0;
+#endif
     float depth = Depth.Load(int3(pixel, 0));
     if (depth <= 0.0f)
     {
@@ -97,8 +104,14 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
         NrdMotion[pixel] = 0;
         NrdNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(float3(0, 1, 0), 1, 0);
         NrdViewZ[pixel] = 1000000.0f;
-        NrdPenumbra[pixel] = 65504.0f;
-        NrdAmbient[pixel] = 1.0f;
+        [branch] if (writeSunGuide)
+        {
+            NrdPenumbra[pixel] = 65504.0f;
+        }
+        [branch] if (writeAmbientGuide)
+        {
+            NrdAmbient[pixel] = 1.0f;
+        }
 #endif
         return;
     }
@@ -141,7 +154,6 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
     origin += normal * Distances.z;
     float3 tangent = Tangent(normal);
     float3 bitangent = cross(normal, tangent);
-    const bool sunActive = Features.x != 0 && SunDirection.w > 0.5f;
     const bool sunBackFacing = sunActive && dot(normal, SunDirection.xyz) < -0.6f;
     const uint shadowSamples = sunActive && !sunBackFacing
         ? ((withinDenoiseRange && Stability.y > 0.5f) || Distances.w == 0.0f ? 1u : ExtentSamples.z) : 0u;
@@ -190,7 +202,7 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
             shadow += hitDistance >= 65504.0f ? 1.0f : 0.0f;
 #if USE_NRD
             // SIGMA は単一の確率的レイの半影を入力し、平均した二値の可視性は使わない。
-            if (sample == 0)
+            if (sample == 0 && writeSunGuide)
             {
                 penumbra = dot(normal, direction) > 0 ? SIGMA_FrontEnd_PackPenumbra(hitDistance, tan(Distances.w)) : 0;
             }
@@ -223,7 +235,6 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
     if (ambientSamples > 0u)
     {
         resolvedAmbient = lerp(1.0f, ambient / (float)ambientSamples, ambientDistanceFade);
-        ambientDistance = lerp(Distances.y, ambientDistance, ambientDistanceFade);
     }
     Visibility[pixel] = float2(sunActive ? shadow / max(shadowSamples, 1u) : 1.0f, resolvedAmbient);
 #if USE_NRD
@@ -233,9 +244,19 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
     const float materialId = (Features.z & 3u) == 3u && material.x >= 0.5f ? 1.0f : 0.0f;
     NrdNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(normal, saturate(material.y), materialId);
     NrdViewZ[pixel] = viewZ;
-    NrdPenumbra[pixel] = penumbra;
-    NrdAmbient[pixel] =
-        REBLUR_FrontEnd_GetNormHitDist(ambientDistance, viewZ, float3(Distances.y, 0.000001f, 1), 1);
+    [branch] if (writeSunGuide)
+    {
+        NrdPenumbra[pixel] = penumbra;
+    }
+    [branch] if (writeAmbientGuide)
+    {
+        if (ambientSamples > 0u)
+        {
+            ambientDistance = lerp(Distances.y, ambientDistance, ambientDistanceFade);
+        }
+        NrdAmbient[pixel] =
+            REBLUR_FrontEnd_GetNormHitDist(ambientDistance, viewZ, float3(Distances.y, 0.000001f, 1), 1);
+    }
 #endif
 }
 
