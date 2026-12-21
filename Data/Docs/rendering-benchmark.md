@@ -110,3 +110,33 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-renderbenchmark
 ```
 
 遅延/順序違い/重複Serial、ウォームアップ境界、最終GPU結果、欠落値、同名部分集計、1% Low、設定/サイズ/再生状態の不一致、偽の集計、ゼロGPU時間の相対比を検証する。
+
+## GPU フレームの変更前後を直接比較する
+
+`tools/render_gpu_frame_compare.py` はネイティブエンジンの GPU タイムスタンプを CSV から再集計する。外部 Python ライブラリは不要。変更前 / 後でそれぞれ完全にビルドした実行時ディレクトリを使うこと。exe だけを入れ替えて古い CSO や新しい CSO を共有してはならない。
+
+1. 両方で同じシーン・描画設定を保存する。Forward+ と Deferred は別々の比較として実施する。
+2. 両方を同じアダプター・ドライバー・電力設定で Release ビルドする。他の GPU 負荷を避ける。
+3. 例えば実解像度 1920×1080、120 フレーム準備、600 フレーム測定なら、各ビルドのルートから以下を実行する。実行前に Save/ を自分でバックアップする。
+
+```powershell
+$env:DX12_RENDER_BENCHMARK = '1'
+$env:DX12_RENDER_BENCHMARK_NATIVE = '1'
+$env:DX12_RENDER_BENCHMARK_1080P = '1'
+$env:DX12_RENDER_BENCHMARK_WARMUP = '120'
+$env:DX12_RENDER_BENCHMARK_SAMPLES = '600'
+$env:DX12_RENDER_BENCHMARK_CAPTURE_FRAMES = '8'
+$env:DX12_BENCHMARK_LIGHTING_WORKLOAD = 'saved'
+$env:DX12_RENDER_BENCHMARK_RUN = 'baseline-a'
+$proc = Start-Process .\bin\x64\Release\DirectX12.exe -Wait -PassThru
+if ($proc.ExitCode -ne 0) { throw 'Benchmark failed' }
+```
+
+変更後は `DX12_RENDER_BENCHMARK_RUN` を `candidate-a` など未使用の名前にして実行する。逆順でも測定して熱やクロックの偏りを確認する。同一 PowerShell 内で比較した後は設定した環境変数を削除する。
+
+```powershell
+python tools/render_gpu_frame_compare.py <baseline-run-dir> <candidate-run-dir>
+python tools/render_quality_compare.py <baseline-run-dir> <candidate-run-dir> --output <new-quality-report-dir>
+```
+
+比較条件・有効件数・CSV と summary の整合性・各フレームのシーン署名と照明状態を確認する。GPU 平均、p95、最遅 1% の平均、GPU 3/5ms の到達有無と各パスの exclusive 時間差を出力する。ただしパスが存在しない/欠落したフレームを 0ms と仮定しない。パスは異なる区切りで記録される場合があり、差の合計はフレーム全体の差とは限らない。ドライバー、アセットの全内容、画質、複数キューのクリティカルパスはこの比較だけでは証明できない。結果に `quality_verified=false` と明示するため、画質比較は別ツールと実画面で確認する。
