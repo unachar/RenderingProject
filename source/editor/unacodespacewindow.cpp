@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "unacodespacewindow.h"
 #include "unacodespacecompletion.h"
+#include "unacodespacelineindex.h"
 #include "unacodespacenavigation.h"
 #include "imguimanager.h"
 #include "editorpreferences.h"
@@ -85,19 +86,6 @@ namespace
     };
 
     CodeSpaceState s_State;
-
-    void RebuildLineOffsets(const std::string& text, std::vector<size_t>& outLineStarts)
-    {
-        outLineStarts.clear();
-        outLineStarts.push_back(0);
-        for (size_t i = 0; i < text.size(); ++i)
-        {
-            if (text[i] == '\n')
-            {
-                outLineStarts.push_back(i + 1);
-            }
-        }
-    }
 
     void OffsetToLineColumn(const std::vector<size_t>& lineStarts, size_t byteOffset, int& outLine, int& outColumn)
     {
@@ -200,7 +188,7 @@ namespace
             s_State.DismissedAtCurrentToken = false;
         }
         s_State.HighlightedHash = hash;
-        RebuildLineOffsets(s_State.Buffer, s_State.LineStartOffsets);
+        Una::CodeSpace::UpdateLineOffsets(s_State.Buffer, unchangedBytes, s_State.LineStartOffsets);
 
         Una::Lexer::UpdateHighlightTokens(s_State.Buffer, s_State.HighlightTokens, unchangedBytes);
 
