@@ -114,11 +114,11 @@ void ResetBins(uint index)
 
 // 既定では最大 4096 個の正確なビン。順序付き走査 1 回でコンパクトなコマンドを作り、
 // CPU への読み戻しや、シーンの空のマテリアルごとのエントリーを不要にする。
-// 1 グループ 1024 スレッドの Wave 並列スキャンで、SM 6.5 でも 20 バリアから 3 バリアへ削減する。
+// 大きい表は 1024 スレッドで個数とコマンド数を走査する。各走査は 2 バリア。
 #define PREFIX_THREADS 1024
-groupshared uint gs_WaveTotals[256];
+groupshared uint gs_WaveTotals[2][256];
 
-uint ExclusiveScan(uint value, uint thread)
+uint ExclusiveScan(uint value, uint thread, uint pass)
 {
     const uint wavePrefix = WavePrefixSum(value);
     const uint waveSum = WaveActiveSum(value);
@@ -132,7 +132,7 @@ uint ExclusiveScan(uint value, uint thread)
 #endif
     if (WaveIsFirstLane())
     {
-        gs_WaveTotals[waveIndex] = waveSum;
+        gs_WaveTotals[pass][waveIndex] = waveSum;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -143,26 +143,90 @@ uint ExclusiveScan(uint value, uint thread)
         for (uint base = 0u; base < waveCount; base += laneCount)
         {
             const uint idx = base + lane;
-            const uint waveVal = idx < waveCount ? gs_WaveTotals[idx] : 0u;
+            const uint waveVal = idx < waveCount ? gs_WaveTotals[pass][idx] : 0u;
             const uint localPrefix = WavePrefixSum(waveVal);
             if (idx < waveCount)
             {
-                gs_WaveTotals[idx] = carry + localPrefix;
+                gs_WaveTotals[pass][idx] = carry + localPrefix;
             }
             carry += WaveActiveSum(waveVal);
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    const uint exclusive = gs_WaveTotals[waveIndex] + wavePrefix;
-    // 次のスキャンが共有メモリを再利用する前に、全レーンが読み取りを終える必要がある。
-    GroupMemoryBarrierWithGroupSync();
-    return exclusive;
+    // The next scan writes its own bank and cannot race this last read.
+    return gs_WaveTotals[pass][waveIndex] + wavePrefix;
+}
+
+void StoreBin(uint bin, uint offset, uint count, int specialized, inout uint active)
+{
+    Bins[bin] = uint4(offset, count, 0u, bin < ExactMaterialBins ? bin : 0xffffffffu);
+    if (specialized >= 0)
+    {
+        // 空のビンも書く（前のフレームのコマンドが残らないように）。X = 0 のディスパッチは何もしない
+        const uint address = (ExactMaterialBins + 1u + (uint)specialized) * 20u;
+        const uint x = min(count, 65535u);
+        Commands.Store2(address, uint2(offset, count));
+        Commands.Store3(address + 8u, count != 0u ? uint3(x, (count + x - 1u) / x, 1u) : uint3(0u, 0u, 0u));
+    }
+    else if (count != 0u)
+    {
+        const uint address = active * 20u;
+        const uint x = min(count, 65535u);
+        Commands.Store2(address, uint2(offset, count));
+        Commands.Store3(address + 8u, uint3(x, (count + x - 1u) / x, 1u));
+        ++active;
+    }
+}
+
+// A small material table needs only one wave; no cross-wave ordering or LDS
+// hand-off is required. Lane indices, not SV_GroupIndex order, own the bins.
+void PrefixSmall(uint thread, uint binCount)
+{
+    if (!WaveActiveAnyTrue(thread == 0u))
+    {
+        return;
+    }
+    const uint width = WaveGetLaneCount();
+    const uint lane = WaveGetLaneIndex();
+    uint rawCarry = 0u;
+    uint activeCarry = 0u;
+    [loop] for (uint first = 0u; first < binCount; first += width)
+    {
+        const uint bin = first + lane;
+        const bool valid = bin < binCount;
+        const uint raw = valid ? Bins[bin].y : 0u;
+        const uint running = rawCarry + WavePrefixSum(raw);
+        const uint offset = min(running, Capacity);
+        const uint count = min(running + raw, Capacity) - offset;
+        const int specialized = valid ? SpecializedBin(bin) : -1;
+        const bool ordinary = count != 0u && specialized < 0;
+        uint active = activeCarry + WavePrefixCountBits(ordinary);
+        if (valid)
+        {
+            StoreBin(bin, offset, count, specialized, active);
+            if (bin + 1u == binCount)
+            {
+                Counters.Store(0, active);
+                Counters.Store(4, min(running + raw, Capacity));
+            }
+        }
+        if (first + width < binCount)
+        {
+            rawCarry += WaveActiveSum(raw);
+            activeCarry += WaveActiveCountBits(ordinary);
+        }
+    }
 }
 
 [numthreads(PREFIX_THREADS, 1, 1)] void Prefix(uint thread : SV_GroupIndex)
 {
     const uint binCount = ExactMaterialBins + 1u;
+    if (binCount <= 32u)
+    {
+        PrefixSmall(thread, binCount);
+        return;
+    }
     const uint perThread = (binCount + PREFIX_THREADS - 1u) / PREFIX_THREADS;
     const uint first = min(thread * perThread, binCount);
     const uint last = min(first + perThread, binCount);
@@ -183,7 +247,7 @@ uint ExclusiveScan(uint value, uint thread)
         }
         rawSum += count;
     }
-    const uint rawOffset = ExclusiveScan(rawSum, thread);
+    const uint rawOffset = ExclusiveScan(rawSum, thread, 0u);
 
     // 2) クランプ済みの個数と、このスレッドのアクティブ（個数 > 0）なビン数
     uint activeLocal = 0u;
@@ -196,7 +260,7 @@ uint ExclusiveScan(uint value, uint thread)
         activeLocal += clamped != 0u && SpecializedBin(bin2) < 0 ? 1u : 0u;
         running += count;
     }
-    const uint activeOffset = ExclusiveScan(activeLocal, thread);
+    const uint activeOffset = ExclusiveScan(activeLocal, thread, 1u);
 
     // 3) 書き込み（以前と同じ並び・同じ値）
     running = rawOffset;
@@ -207,24 +271,8 @@ uint ExclusiveScan(uint value, uint thread)
         const uint raw = useCache ? cachedRaw[i3] : Bins[bin3].y;
         const uint offset = min(running, Capacity);
         const uint count = min(running + raw, Capacity) - offset;
-        Bins[bin3] = uint4(offset, count, 0u, bin3 < ExactMaterialBins ? bin3 : 0xffffffffu);
         const int specialized = SpecializedBin(bin3);
-        if (specialized >= 0)
-        {
-            // 空のビンも書く（前のフレームのコマンドが残らないように）。X = 0 のディスパッチは何もしない
-            const uint address = (ExactMaterialBins + 1u + (uint)specialized) * 20u;
-            const uint x = min(count, 65535u);
-            Commands.Store2(address, uint2(offset, count));
-            Commands.Store3(address + 8u, count != 0u ? uint3(x, (count + x - 1u) / x, 1u) : uint3(0u, 0u, 0u));
-        }
-        else if (count != 0u)
-        {
-            const uint address = active * 20u;
-            const uint x = min(count, 65535u);
-            Commands.Store2(address, uint2(offset, count));
-            Commands.Store3(address + 8u, uint3(x, (count + x - 1u) / x, 1u));
-            ++active;
-        }
+        StoreBin(bin3, offset, count, specialized, active);
         running += raw;
     }
     if (thread == PREFIX_THREADS - 1u)
