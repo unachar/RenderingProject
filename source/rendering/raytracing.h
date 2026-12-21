@@ -109,6 +109,7 @@ class Raytracing
     static void BindGlass(ID3D12GraphicsCommandList* commandList);
     static void BeginGlassRead(ID3D12GraphicsCommandList* commandList);
     static bool IsReadingSkinnedVerticesForGlass(ID3D12Resource* resource);
+    static bool BeginDeferredShadowRead(ID3D12GraphicsCommandList* commandList);
     static void EndGlassRead(ID3D12GraphicsCommandList* commandList);
     static void BindLighting(ID3D12GraphicsCommandList* commandList, UINT sceneRootIndex, UINT constantsRootIndex);
 };

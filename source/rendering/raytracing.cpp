@@ -301,6 +301,7 @@ namespace
         ComPtr<ID3D12Resource> GlassMetadata;
         vector<GlassDescriptorRecord> GlassDescriptors;
         bool GlassReady = false;
+        vector<pair<UINT, bool>> TransmissionShadowSlots;
         vector<pair<UINT, bool>> BinaryShadowAlphaSlots; // Accepted instance ID and possible cluster remap.
         bool BinaryShadowNeedsMaterial = false;
         bool HasTransmittanceShadowCasters = false; // このフレームの TLAS に透過率の影キャスターがある
@@ -2720,6 +2721,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         frame.GlassReady = false;
         frame.HasTransmittanceShadowCasters = false;
         frame.BinaryShadowAlphaSlots.clear();
+        frame.TransmissionShadowSlots.clear();
         frame.BinaryShadowNeedsMaterial = false;
         frame.SceneGeometry.clear();
         auto& instances = frame.PendingInstances;
@@ -2858,11 +2860,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 // Even unusual transmittance geometry carrying the opaque bit must go through any-hit.
                 frame.BinaryShadowNeedsMaterial |=
                     (instance.InstanceMask & (DxrShadowMask::Opaque | DxrShadowMask::AlphaTest)) != 0;
-                if (entry.ShadowMode == 2u)
-                {
-                    frame.BinaryShadowAlphaSlots.emplace_back(static_cast<UINT>(instance.InstanceID),
-                                                            UsesClusteredGeometry(key));
-                }
+                auto& slots = entry.ShadowMode == 2u ? frame.BinaryShadowAlphaSlots : frame.TransmissionShadowSlots;
+                slots.emplace_back(static_cast<UINT>(instance.InstanceID), UsesClusteredGeometry(key));
             }
             instances.push_back(instance);
             entry.ClusterSource = nullptr;
@@ -3955,12 +3954,13 @@ void Raytracing::BindGlass(ID3D12GraphicsCommandList* commands)
     }
 }
 
-void Raytracing::BeginGlassRead(ID3D12GraphicsCommandList* commands)
+static bool BeginSurfaceTableRead(ID3D12GraphicsCommandList* commands, bool deferredShadowsOnly)
 {
     auto& frame = g_Frames[GraphicsDevice::GetFrameIndex() % kFrameCount];
-    if (!commands || !g_Active || !frame.GlassReady || frame.GlassReading)
+    if (!commands || !g_Active || !frame.GlassReady || frame.GlassReading ||
+        (deferredShadowsOnly && frame.BinaryShadowAlphaSlots.empty() && frame.TransmissionShadowSlots.empty()))
     {
-        return;
+        return false;
     }
     frame.GlassRestore.clear();
     frame.GlassSkinnedVertices.clear();
@@ -3968,19 +3968,44 @@ void Raytracing::BeginGlassRead(ID3D12GraphicsCommandList* commands)
     static vector<pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> resources;
     before.clear();
     resources.clear();
-    resources.reserve(frame.SceneGeometry.size() * 2);
-    // ピクセルシェーダー（ガラス / ディファードライティング）とコンピュート（DXR の影）の両方から読めるようにする
-    constexpr auto shaderRead = static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    for (const auto& g : frame.SceneGeometry)
-    {
-        if (g.Vertices && (g.VertexState & shaderRead) != shaderRead)
+    const auto shaderRead = deferredShadowsOnly ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        : static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const auto add = [&](const RaytracingGeometry& g, bool vertex, bool index) {
+        if (vertex && g.Vertices && (g.VertexState & shaderRead) != shaderRead)
         {
             resources.emplace_back(g.Vertices.Get(), g.VertexState);
         }
-        if (g.Indices && (g.IndexState & shaderRead) != shaderRead)
+        if (index && g.Indices && (g.IndexState & shaderRead) != shaderRead)
         {
             resources.emplace_back(g.Indices.Get(), g.IndexState);
+        }
+    };
+    if (deferredShadowsOnly)
+    {
+        resources.reserve((frame.BinaryShadowAlphaSlots.size() + frame.TransmissionShadowSlots.size()) * 2);
+        const auto collect = [&](const auto& slots, bool transmission) {
+            for (const auto& [slot, clustered] : slots)
+            {
+                const auto& g = frame.SceneGeometry[slot];
+                const auto stride = g.VertexView.StrideInBytes;
+                const bool readsUv = stride >= 32 && (g.ShadowTexture || g.Texture);
+                const bool readsVertex = readsUv || (transmission && stride >= 24);
+                // Deferred shading only uses the ray table for material shadows. Both normal base maps
+                // and live opacity replacements are already pixel-readable.
+                add(g, readsVertex, readsVertex || clustered);
+            }
+        };
+        collect(frame.BinaryShadowAlphaSlots, false);
+        collect(frame.TransmissionShadowSlots, true);
+    }
+    else
+    {
+        // Transparent surfaces may trace arbitrary secondary hits, not just shadow casters.
+        resources.reserve(frame.SceneGeometry.size() * 2);
+        for (const auto& g : frame.SceneGeometry)
+        {
+            add(g, true, true);
         }
     }
     std::sort(resources.begin(), resources.end(), [](const auto& a, const auto& b) {
@@ -4010,6 +4035,17 @@ void Raytracing::BeginGlassRead(ID3D12GraphicsCommandList* commands)
         commands->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
     }
     frame.GlassReading = true;
+    return true;
+}
+
+void Raytracing::BeginGlassRead(ID3D12GraphicsCommandList* commands)
+{
+    BeginSurfaceTableRead(commands, false);
+}
+
+bool Raytracing::BeginDeferredShadowRead(ID3D12GraphicsCommandList* commands)
+{
+    return BeginSurfaceTableRead(commands, true);
 }
 
 bool Raytracing::IsReadingSkinnedVerticesForGlass(ID3D12Resource* resource)

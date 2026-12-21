@@ -60,7 +60,7 @@ struct RaytracingGeometry {
 struct Instance {UINT InstanceID,InstanceMask;};
 bool UsesClusteredGeometry(bool key){return key;}
 struct FrameResources {
-    vector<pair<UINT,bool>>BinaryShadowAlphaSlots;vector<RaytracingGeometry> SceneGeometry;
+    vector<pair<UINT,bool>>BinaryShadowAlphaSlots,TransmissionShadowSlots;vector<RaytracingGeometry> SceneGeometry;
     bool BinaryShadowNeedsMaterial=false;
 };
 @PRODUCTION@

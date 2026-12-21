@@ -54,7 +54,7 @@ struct RunResult { vector<array<int,3>> log; vector<int> emitted,owned; bool ok=
 struct Frame {map<int,Bottom> geometry[2]; vector<map<int,Bottom>::value_type*> PendingBlas;
  vector<uint64_t,Alloc<uint64_t>> PendingQuantizedBits;
  vector<RaytracingGeometry> SceneGeometry;vector<Res> Retired;
- vector<pair<UINT,bool>> BinaryShadowAlphaSlots;bool BinaryShadowNeedsMaterial=false; bool HasTransmittanceShadowCasters=false;};
+ vector<pair<UINT,bool>> BinaryShadowAlphaSlots,TransmissionShadowSlots;bool BinaryShadowNeedsMaterial=false; bool HasTransmittanceShadowCasters=false;};
 static unsigned g_Serial=81; static struct {int DeformingBlasRebuildsPerFrame=3;} g_Settings;
 static RunResult result;static int failure;static Res packed[34];
 struct Reads {
@@ -117,7 +117,7 @@ Counts check(size_t n,unsigned mode,unsigned seed,int fail=-1,Frame* reuse=nullp
  mt19937 rng(seed);static int token;
  Gather g;g.reserve(n+(mode&8? n+5:0)); Frame local,f0;Frame& f=reuse?*reuse:local;
  for(auto& m:f.geometry)m.clear();
- f.BinaryShadowAlphaSlots.clear();f.BinaryShadowNeedsMaterial=false;f.HasTransmittanceShadowCasters=false; f.Retired.clear();f.SceneGeometry.clear();
+ f.TransmissionShadowSlots.clear();f.BinaryShadowAlphaSlots.clear();f.BinaryShadowNeedsMaterial=false;f.HasTransmittanceShadowCasters=false; f.Retired.clear();f.SceneGeometry.clear();
  for(unsigned k=0;k<233;k++)if((mode&64)||rng()%2){auto& b=f.geometry[k%2][k];b.Result.id=k+23;b.Scratch.id=k%5;b.LastBuilt=k%3?g_Serial:g_Serial-1;}
  for(size_t i=0;i<n;i++){RaytracingGeometry e{};e.id=int(i);e.node=int(rng()%233);e.source=rng()%33;
    e.Deforming=!(mode&64)&&((mode&4)||rng()%3==0);e.want=(mode&32)?false:((mode&4)||rng()%3==0);

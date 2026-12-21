@@ -422,11 +422,8 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
 
         // マテリアル対応の DXR 影レイ（アルファテスト / 透過率）は、ライティング中に頂点・インデックス・テクスチャを読む。
         // RayReflections などが同じバッファを遷移させるので、読み取り状態はこのライティングの間だけにする。
-        const bool shadowMaterialRead = Raytracing::UsesMaterialRayShadows();
-        if (shadowMaterialRead)
-        {
-            Raytracing::BeginGlassRead(m_CommandList.Get());
-        }
+        const bool shadowMaterialRead = Raytracing::UsesMaterialRayShadows() &&
+                                        Raytracing::BeginDeferredShadowRead(m_CommandList.Get());
         // MegaLights M3：ML6 の結果をデモジュレートして書き出し（カラーは書かない）→ デノイズ。
         // ディファードライティングはデノイズ済みの照明に材質の反射率を掛け戻して使う
         if (MegaLights::WantsShadePass())
