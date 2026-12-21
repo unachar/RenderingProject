@@ -1,0 +1,705 @@
+{
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":1560,\"y\":400}},\"node:200\":{\"location\":{\"x\":0,\"y\":1110}},\"node:210\":{\"location\":{\"x\":350,\"y\":1120}},\"node:220\":{\"location\":{\"x\":830,\"y\":1160}},\"node:240\":{\"location\":{\"x\":570,\"y\":1000}},\"node:30\":{\"location\":{\"x\":0,\"y\":320}},\"node:36\":{\"location\":{\"x\":0,\"y\":690}},\"node:42\":{\"location\":{\"x\":310,\"y\":380}},\"node:46\":{\"location\":{\"x\":610,\"y\":360}},\"node:49\":{\"location\":{\"x\":310,\"y\":800}},\"node:54\":{\"location\":{\"x\":900,\"y\":720}},\"node:58\":{\"location\":{\"x\":900,\"y\":160}},\"node:63\":{\"location\":{\"x\":1230,\"y\":200}},\"node:68\":{\"location\":{\"x\":1230,\"y\":650}},\"node:73\":{\"location\":{\"x\":1230,\"y\":960}},\"node:78\":{\"location\":{\"x\":270,\"y\":-20}},\"node:81\":{\"location\":{\"x\":580,\"y\":-20}},\"node:84\":{\"location\":{\"x\":900,\"y\":-140}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":2064.499755859375,\"y\":752.4998779296875},\"visible_rect\":{\"max\":{\"x\":1754.6668701171875,\"y\":764.666748046875},\"min\":{\"x\":1376.6668701171875,\"y\":502.00006103515625}},\"zoom\":1.4999997615814209}}",
+  "links" : 
+  [
+    {
+      "id" : 80,
+      "source" : 79,
+      "target" : 60
+    },
+    {
+      "id" : 83,
+      "source" : 82,
+      "target" : 61
+    },
+    {
+      "id" : 86,
+      "source" : 85,
+      "target" : 66
+    },
+    {
+      "id" : 87,
+      "source" : 31,
+      "target" : 44
+    },
+    {
+      "id" : 88,
+      "source" : 37,
+      "target" : 45
+    },
+    {
+      "id" : 89,
+      "source" : 43,
+      "target" : 48
+    },
+    {
+      "id" : 90,
+      "source" : 47,
+      "target" : 62
+    },
+    {
+      "id" : 91,
+      "source" : 47,
+      "target" : 56
+    },
+    {
+      "id" : 92,
+      "source" : 50,
+      "target" : 57
+    },
+    {
+      "id" : 93,
+      "source" : 59,
+      "target" : 65
+    },
+    {
+      "id" : 94,
+      "source" : 55,
+      "target" : 67
+    },
+    {
+      "id" : 95,
+      "source" : 55,
+      "target" : 72
+    },
+    {
+      "id" : 96,
+      "source" : 47,
+      "target" : 77
+    },
+    {
+      "id" : 97,
+      "source" : 64,
+      "target" : 2
+    },
+    {
+      "id" : 98,
+      "source" : 69,
+      "target" : 4
+    },
+    {
+      "id" : 99,
+      "source" : 74,
+      "target" : 9
+    },
+    {
+      "id" : 100,
+      "source" : 47,
+      "target" : 10
+    },
+    {
+      "id" : 230,
+      "source" : 201,
+      "target" : 213
+    },
+    {
+      "id" : 231,
+      "source" : 211,
+      "target" : 223
+    },
+    {
+      "id" : 232,
+      "source" : 221,
+      "target" : 26
+    },
+    {
+      "id" : 250,
+      "source" : 31,
+      "target" : 242
+    },
+    {
+      "id" : 251,
+      "source" : 241,
+      "target" : 222
+    }
+  ],
+  "nodeNames" : 2,
+  "nodes" : 
+  [
+    {
+      "id" : 1,
+      "inputs" : 
+      [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29
+      ],
+      "kind" : "Material Output",
+      "name" : "Material Output",
+      "output" : 0,
+      "position" : 
+      [
+        1560.0,
+        400.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 30,
+      "inputs" : 
+      [
+        32,
+        33,
+        34,
+        35
+      ],
+      "kind" : "Mote Terrain Field",
+      "name" : "Mote Terrain Field",
+      "output" : 31,
+      "pinValues" : 
+      {
+        "2" : 6.0,
+        "3" : 6.0
+      },
+      "position" : 
+      [
+        0.0,
+        320.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 36,
+      "inputs" : 
+      [
+        38,
+        39,
+        40,
+        41
+      ],
+      "kind" : "Mote Stone Field",
+      "name" : "Mote Stone Field",
+      "output" : 37,
+      "pinValues" : 
+      {
+        "2" : 28.0,
+        "3" : 0.72000002861022949
+      },
+      "position" : 
+      [
+        0.0,
+        690.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 42,
+      "inputs" : 
+      [
+        44,
+        45
+      ],
+      "kind" : "Add",
+      "name" : "Add",
+      "output" : 43,
+      "position" : 
+      [
+        310.0,
+        380.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 46,
+      "inputs" : 
+      [
+        48
+      ],
+      "kind" : "Saturate",
+      "name" : "Saturate",
+      "output" : 47,
+      "position" : 
+      [
+        610.0,
+        360.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 49,
+      "inputs" : 
+      [
+        51,
+        52,
+        53
+      ],
+      "kind" : "Slope Mask",
+      "name" : "Slope Mask",
+      "output" : 50,
+      "position" : 
+      [
+        310.0,
+        800.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 54,
+      "inputs" : 
+      [
+        56,
+        57
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 55,
+      "position" : 
+      [
+        900.0,
+        720.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 58,
+      "inputs" : 
+      [
+        60,
+        61,
+        62
+      ],
+      "kind" : "Lerp",
+      "name" : "Lerp",
+      "output" : 59,
+      "position" : 
+      [
+        900.0,
+        160.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 63,
+      "inputs" : 
+      [
+        65,
+        66,
+        67
+      ],
+      "kind" : "Lerp",
+      "name" : "Lerp",
+      "output" : 64,
+      "position" : 
+      [
+        1230.0,
+        200.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 68,
+      "inputs" : 
+      [
+        70,
+        71,
+        72
+      ],
+      "kind" : "Lerp",
+      "name" : "Lerp",
+      "output" : 69,
+      "pinValues" : 
+      {
+        "0" : 0.72000002861022949,
+        "1" : 0.93000000715255737
+      },
+      "position" : 
+      [
+        1230.0,
+        650.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 73,
+      "inputs" : 
+      [
+        75,
+        76,
+        77
+      ],
+      "kind" : "Lerp",
+      "name" : "Lerp",
+      "output" : 74,
+      "pinValues" : 
+      {
+        "0" : 0.69999998807907104,
+        "1" : 1.0
+      },
+      "position" : 
+      [
+        1230.0,
+        960.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 78,
+      "inputs" : [],
+      "kind" : "Color Parameter",
+      "name" : "Basalt",
+      "output" : 79,
+      "position" : 
+      [
+        270.0,
+        -20.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.15000000596046448,
+        0.14200000464916229,
+        0.13500000536441803,
+        1.0
+      ]
+    },
+    {
+      "id" : 81,
+      "inputs" : [],
+      "kind" : "Color Parameter",
+      "name" : "Weathered",
+      "output" : 82,
+      "position" : 
+      [
+        580.0,
+        -20.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.37000000476837158,
+        0.33500000834465027,
+        0.28999999165534973,
+        1.0
+      ]
+    },
+    {
+      "id" : 84,
+      "inputs" : [],
+      "kind" : "Color Parameter",
+      "name" : "Moss",
+      "output" : 85,
+      "position" : 
+      [
+        900.0,
+        -140.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.11999999731779099,
+        0.15000000596046448,
+        0.045000001788139343,
+        1.0
+      ]
+    },
+    {
+      "id" : 200,
+      "inputs" : [],
+      "kind" : "World Position",
+      "name" : "World Position",
+      "output" : 201,
+      "position" : 
+      [
+        0.0,
+        1110.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 210,
+      "inputs" : 
+      [
+        213
+      ],
+      "kind" : "Length",
+      "name" : "Length",
+      "output" : 211,
+      "position" : 
+      [
+        350.0,
+        1120.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 220,
+      "inputs" : 
+      [
+        222,
+        223
+      ],
+      "kind" : "Subtract",
+      "name" : "Subtract",
+      "output" : 221,
+      "position" : 
+      [
+        830.0,
+        1160.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 240,
+      "inputs" : 
+      [
+        242,
+        243
+      ],
+      "kind" : "Add",
+      "name" : "Add",
+      "output" : 241,
+      "pinValues" : 
+      {
+        "1" : 0.2800000011920929
+      },
+      "position" : 
+      [
+        570.0,
+        1000.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : false,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "blendableLocation" : 0,
+    "cull" : -1,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : true,
+    "materialDomain" : 2,
+    "materialMode" : 0,
+    "postLensEffects" : true,
+    "realtimeDetail" : true,
+    "runtimeEvaluation" : true,
+    "shadingModel" : -1,
+    "shadowMode" : -1,
+    "solidSpace" : 0,
+    "surface" : -1
+  },
+  "version" : 1
+}

@@ -173,6 +173,10 @@ struct MaterialGraphGpu::Job
     int Row = -1;
     ComPtr<ID3D12Resource> Output;
     ComPtr<ID3D12Resource> Readback;
+    ComPtr<ID3D12QueryHeap> FieldQueries;
+    uint64_t QueryOffset = 0;
+    uint64_t Frequency = 0;
+    FieldMetrics Metrics;
     std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 6> Footprints{};
     uint32_t Slices = 0; // コピーしたスライス（bit）
 };
@@ -728,6 +732,11 @@ namespace MaterialGraphGpu
         return job && job->State.load() == Job::Discarded;
     }
 
+    FieldMetrics CompletedFieldMetrics(const std::shared_ptr<Job>& job)
+    {
+        return job ? job->Metrics : FieldMetrics{};
+    }
+
     bool Wait(const std::shared_ptr<Job>& job, double timeoutSeconds, std::array<Texels, 6>& slices)
     {
         if (!job)
@@ -770,6 +779,13 @@ namespace MaterialGraphGpu
         if (FAILED(job->Readback->Map(0, &range, reinterpret_cast<void**>(&data))) || !data)
         {
             return false;
+        }
+        if (job->FieldQueries)
+        {
+            UINT64 ticks[2];
+            memcpy(ticks, data + job->QueryOffset, sizeof(ticks));
+            if (ticks[1] >= ticks[0])
+                job->Metrics.DispatchMs = double(ticks[1] - ticks[0]) * 1000.0 / job->Frequency;
         }
         const int resolution = job->Desc.Resolution;
         for (int slice = 0; slice < 6; ++slice)
@@ -1078,9 +1094,10 @@ namespace MaterialGraphGpu
             const auto& desc = job->Desc;
             commands->SetPipelineState(desc.Custom ? desc.Custom.Get() : s.Pipeline.Get());
             const UINT resolution = static_cast<UINT>(desc.Resolution);
-            const bool nodeMode = desc.JobMode == Mode::BakeNode;
-            const UINT slices = nodeMode ? 1u : 6u;
-            const uint32_t sliceMask = nodeMode ? 1u : (desc.SlotMask & 63u);
+            const bool nodeMode = desc.JobMode == Mode::BakeNode || desc.JobMode == Mode::FieldLattice;
+            const bool splats = desc.JobMode == Mode::FieldSplats;
+            const UINT slices = splats ? 2u : nodeMode ? 1u : 6u;
+            const uint32_t sliceMask = splats ? 3u : nodeMode ? 1u : (desc.SlotMask & 63u);
             const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
             auto outputDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, resolution, resolution,
                                                            static_cast<UINT16>(slices), 1);
@@ -1089,6 +1106,18 @@ namespace MaterialGraphGpu
             UINT64 readbackBytes = 0;
             device->GetCopyableFootprints(&outputDesc, 0, slices, 0, footprints.data(), nullptr, nullptr, &readbackBytes);
             const auto readbackHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
+            if (splats || desc.JobMode == Mode::FieldLattice)
+            {
+                job->Metrics.OutputBytes = device->GetResourceAllocationInfo(0, 1, &outputDesc).SizeInBytes;
+                const D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
+                auto* queue = GraphicsDevice::GetCommandQueue();
+                if (queue && SUCCEEDED(queue->GetTimestampFrequency(&job->Frequency)) && job->Frequency &&
+                    SUCCEEDED(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&job->FieldQueries))))
+                {
+                    job->QueryOffset = (readbackBytes + 7ull) & ~7ull;
+                    readbackBytes = job->QueryOffset + 2 * sizeof(UINT64);
+                }
+            }
             const auto readbackDesc = CD3DX12_RESOURCE_DESC::Buffer(readbackBytes);
             auto uav = EditorDescriptors::Allocate();
             if (!uav ||
@@ -1115,9 +1144,19 @@ namespace MaterialGraphGpu
             constants.Time = desc.Time;
             constants.Flags = desc.Flags;
             constants.BakeMask = desc.SlotMask;
+            if (desc.JobMode == Mode::FieldLattice || splats)
+                std::copy(desc.FieldBounds.begin(), desc.FieldBounds.end(), constants.ViewCamera);
             commands->SetComputeRoot32BitConstants(0, sizeof(GpuConstants) / 4, &constants, 0);
             const UINT groups = (resolution + 7u) / 8u;
+            if (job->FieldQueries)
+                commands->EndQuery(job->FieldQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
             commands->Dispatch(groups, groups, 1);
+            if (job->FieldQueries)
+            {
+                commands->EndQuery(job->FieldQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                commands->ResolveQueryData(job->FieldQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+                                           job->Readback.Get(), job->QueryOffset);
+            }
             auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(job->Output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                                 D3D12_RESOURCE_STATE_COPY_SOURCE);
             commands->ResourceBarrier(1, &barrier);
@@ -1205,7 +1244,7 @@ namespace MaterialGraphSpecialization
         constexpr uint32_t kMaxSteps = 512;               // MG_VM_MAX_STEPS
         constexpr uint32_t kMaxTexels = MaterialGraphVm::kMaxTexels;
         constexpr int kOpConst = 1;                       // MG_OP_CONST
-        constexpr int kLastOp = 61;                       // MG_OP_FLOW_MAP（MaterialGraphVM.hlsli の最後の命令）
+        constexpr int kLastOp = 63;                       // MG_OP_MOTE_STONE
         constexpr uint64_t kIdleFrames = 3600;            // 使われなくなったプログラムの PSO を捨てるまで
         constexpr uint64_t kRetireFrames = 8;             // GPU が使い終わるまで PSO を保持するフレーム数
         constexpr size_t kMaxPrograms = 96;
@@ -1642,6 +1681,7 @@ namespace MaterialGraphSpecialization
             {
                 case 22: case 28: case 29: case 31: case 37: case 38: case 39:
                 case 52: case 53: case 54: case 55: case 56: case 57: case 58: case 59: case 60:
+                case 62: case 63:
                     return true;
                 default:
                     return false;

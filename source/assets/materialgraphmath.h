@@ -97,6 +97,7 @@ namespace MaterialGraphMath
         }
         if ((kind == Kind::LinearGradient || kind == Kind::RadialGradient || kind == Kind::Voronoi ||
              kind == Kind::ProceduralNoise || kind == Kind::FractalNoise || kind == Kind::TerrainErosion ||
+             kind == Kind::MoteTerrain || kind == Kind::MoteStone ||
              kind == Kind::TerrainTemperature || kind == Kind::TerrainMoisture || kind == Kind::ProceduralUVWarp ||
              kind == Kind::ProceduralCellEdges || IsConvertTextureNode(kind)) &&
             input == 0)

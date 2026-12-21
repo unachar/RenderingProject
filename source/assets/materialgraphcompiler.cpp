@@ -639,10 +639,23 @@ namespace
                 return pinValue(MaterialOutputPin::CaveVoid, Type::Scalar);
             });
 
+            if (m_Graph.Settings.IsField())
+            {
+                const auto fieldOutput = [&](const char* name, MaterialOutputPin pin, Type type) {
+                    assign(name, type, [&](std::string&) { return pinValue(pin, type); });
+                };
+                fieldOutput("Density", MaterialOutputPin::Density, Type::Scalar);
+                fieldOutput("SignedDistance", MaterialOutputPin::SignedDistance, Type::Scalar);
+                fieldOutput("MaterialId", MaterialOutputPin::MaterialId, Type::Scalar);
+                fieldOutput("FieldGradient", MaterialOutputPin::FieldGradient, Type::Vector3);
+            }
             std::string function =
                 "\n// ---- Material Output の補助出力（ピクセルの式ではないもの。Generate HLSL の確認用）\n"
                 "struct GeneratedMaterialAuxiliary { float4 Shading; float2 POM; float Displacement; float DisplacementScale;\n"
-                "  float2 DisplacementScroll; float CaveVoid; };\n"
+                "  float2 DisplacementScroll; float CaveVoid;\n" +
+                std::string(m_Graph.Settings.IsField() ?
+                    "  float Density; float SignedDistance; float MaterialId; float3 FieldGradient;\n" : "") +
+                "};\n"
                 "GeneratedMaterialAuxiliary EvaluateMaterialGraphAuxiliary(MaterialGraphContext context" +
                 arguments + ") {\n" + m_Body + "GeneratedMaterialAuxiliary result;\n" + assignments +
                 "return result;\n}\n";
@@ -1985,6 +1998,16 @@ namespace
                               Type::Vector3,
                               {}};
             }
+            else if (node.Kind == Kind::MoteTerrain || node.Kind == Kind::MoteStone)
+            {
+                m_UsesTerrain = true;
+                const auto uv = Promote(Input(node, 0), Type::Vector2).Code;
+                std::string call = node.Kind == Kind::MoteTerrain ? "MGMoteTerrain(" : "MGMoteStone(";
+                call += "(" + uv + ").x,(" + uv + ").y";
+                for (size_t i = 1; i <= 3; ++i)
+                    call += "," + Promote(Input(node, i), Type::Scalar).Code;
+                expression = {call + ")", Type::Scalar, {}};
+            }
             else if (node.Kind == Kind::TerrainBiomeColor)
             {
                 const auto weights = Promote(Input(node, 0), Type::Vector4).Code;
@@ -2424,6 +2447,8 @@ namespace MaterialGraphVm
             OpProceduralCellEdges = 59,
             OpProceduralRockStrata = 60,
             OpFlowMap = 61,
+            OpMoteTerrain = 62,
+            OpMoteStone = 63,
         };
 
         // OpInput の種類（MaterialGraphVM.hlsli の MG_IN_*）
@@ -3693,6 +3718,10 @@ namespace MaterialGraphVm
                         return Emit(
                             OpThreeRamp, V3,
                             {In(node, 0, S).Reg, In(node, 1, V3).Reg, In(node, 2, V3).Reg, In(node, 3, V3).Reg});
+                    case Kind::MoteTerrain:
+                    case Kind::MoteStone:
+                        return Emit(node.Kind == Kind::MoteTerrain ? OpMoteTerrain : OpMoteStone, S,
+                                    {In(node, 0, V2).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg, In(node, 3, S).Reg});
                     case Kind::TerrainErosion:
                         return Emit(OpTerrainErosion, S, {In(node, 0, V2).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg, In(node, 3, S).Reg});
                     case Kind::TerrainCliff:

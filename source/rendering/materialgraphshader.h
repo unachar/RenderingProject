@@ -56,6 +56,9 @@ namespace MaterialGraphGpu
         // 不透明度マスクの動的ベイク（DXR の影レイ用）。RGBA16F の a にマスク、rgb は 1
         DynamicOpacity = 6,
         NeuralReference = 7,
+        FieldLattice = 8,
+        FieldSplats = 9,
+        SplatPreview = 10,
     };
 
     // ---- プレビュー（UI スレッド）
@@ -91,12 +94,19 @@ namespace MaterialGraphGpu
         Texels Program;
         Pipeline Custom;
         Mode JobMode = Mode::Bake;
+        std::array<float, 3> FieldBounds{}; // XZ size, Y height, Y depth
         int Resolution = 512;
         float Time = 0.0f;
         uint32_t Flags = 0;   // Bake：bit0-1 アルファ, bit2 旧グラフの色の法線 / BakeNode：1 = 法線
         uint32_t SlotMask = 0; // Bake：焼くスロット / BakeNode：bit4-6 成分数
     };
     std::shared_ptr<Job> Submit(BakeDesc desc);
+    struct FieldMetrics
+    {
+        double DispatchMs = -1;
+        uint64_t OutputBytes = 0;
+    };
+    FieldMetrics CompletedFieldMetrics(const std::shared_ptr<Job>& job);
     // 破棄する所有者の未記録ジョブだけを取り消す。記録済みのフェンスや他のジョブには触れない。
     void DiscardPending(const std::shared_ptr<Job>& job);
     bool WasDiscarded(const std::shared_ptr<Job>& job);

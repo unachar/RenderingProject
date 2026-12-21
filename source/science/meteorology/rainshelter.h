@@ -81,20 +81,20 @@ namespace WeatherShelter
         const auto& asset=mesh.MeshletLODs[0];
         if(!asset.Clusters.empty() && asset.Bounds.size()==asset.Meshlets.size())
         {
-            const auto near=[&](const auto& b) {
+            const auto isNearby=[&](const auto& b) {
                 return IntersectsSphere(p,{b.Center.X,b.Center.Y,b.Center.Z},double(b.Radius)+1.e-5);
             };
             for(const auto& cluster:asset.Clusters)
             {
                 if(!budget.nodes) return covered;
                 --budget.nodes;
-                if(!near(cluster.Bounds)) continue;
+                if(!isNearby(cluster.Bounds)) continue;
                 for(std::size_t j=0;j<cluster.MeshletCount;++j)
                 {
                     if(!budget.nodes) return covered;
                     --budget.nodes;
                     std::size_t k=std::size_t(cluster.MeshletOffset)+j;
-                    if(k>=asset.Meshlets.size() || !near(asset.Bounds[k])) continue;
+                    if(k>=asset.Meshlets.size() || !isNearby(asset.Bounds[k])) continue;
                     const auto& ml=asset.Meshlets[k];
                     for(std::size_t i=0;i<ml.PrimitiveCount;++i)
                     {

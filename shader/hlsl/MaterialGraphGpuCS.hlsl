@@ -292,14 +292,147 @@ MaterialGraphVmOutput EvaluateEditorGraph(PreviewPoint samplePoint)
 #endif
 }
 
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+// One surfel per sign-changing cell. No distance-bound assumption is made.
+groupshared float FieldCorners[125];
+void ExtractFieldSplat(uint2 p, uint2 group, uint lane)
 {
+    uint columns = g_Flags - 3u;
+    uint layers = g_BakeMask - 3u;
+    uint tile = group.x + group.y * ((g_Resolution + 7u) / 8u);
+    uint slot = tile * 64u + lane;
+    p = uint2(slot % g_Resolution, slot / g_Resolution);
+    if (p.y < g_Resolution)
+    {
+        BakeOutput[uint3(p, 0)] = 0;
+        BakeOutput[uint3(p, 1)] = 0;
+    }
+    uint3 cells = uint3(columns, layers, columns);
+    uint3 tiles = (cells + 3u) / 4u;
+    if (tile >= tiles.x * tiles.y * tiles.z)
+        return;
+    float3 bounds = g_ViewCamera;
+    float3 stepSize = float3(bounds.x / columns, (bounds.y + bounds.z) / layers, bounds.x / columns);
+    // A 4x4x4 block shares a 5x5x5 lattice. Keep edge lanes active until sync.
+    uint3 start = 4u * uint3(tile % tiles.x, (tile / tiles.x) % tiles.y, tile / (tiles.x * tiles.y));
+    float3 extent = float3(bounds.x * 0.5f, bounds.z, bounds.x * 0.5f);
+    PreviewPoint pt = PlanePoint(p, g_Resolution);
+    pt.Bitangent = float3(0, 0, 1);
+    for (uint j = lane; j < 125u; j += 64u)
+    {
+        uint3 grid = min(start + uint3(j % 5u, (j / 5u) % 5u, j / 25u), cells);
+        float3 position = float3(grid) * stepSize - extent;
+        pt.Input = MakeInput(position, float3(0, 1, 0), position.xz / bounds.x + 0.5f, float2(grid.xz));
+        FieldCorners[j] = EvaluateEditorGraph(pt).BaseColor.x;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint3 local = uint3(lane % 4u, (lane / 4u) % 4u, lane / 16u);
+    if (any(start + local >= cells) || p.y >= g_Resolution) return;
+    float3 origin = float3(start + local) * stepSize - extent;
+    float values[8];
+    float3 gradient = 0;
+    uint mask = 0;
+    [loop]
+    for (uint corner = 0; corner < 8; ++corner)
+    {
+        float3 offset = float3(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
+        uint3 coord = local + uint3(offset);
+        float value = FieldCorners[coord.x + coord.y * 5u + coord.z * 25u];
+        if (!isfinite(value)) return;
+        values[corner] = value;
+        gradient += (offset * 2 - 1) * value;
+        if (value < 0) mask |= 1u << corner;
+    }
+    if (mask == 0 || mask == 255) return;
+    float3 sum = 0;
+    float count = 0;
+    [unroll]
+    for (uint a = 0; a < 8; ++a)
+    {
+        [unroll]
+        for (uint axis = 0; axis < 3; ++axis)
+        {
+            uint b = a | (1u << axis);
+            if ((values[a] < 0) == (values[b] < 0)) continue;
+            float3 crossing = float3(a & 1u, (a >> 1u) & 1u, a >> 2u);
+            crossing[axis] = values[a] / (values[a] - values[b]);
+            sum += crossing;
+            count += 1;
+        }
+    }
+    gradient /= stepSize;
+    if (dot(gradient, gradient) < 1e-18f) return;
+    float radius = 0.6f * max(stepSize.x, stepSize.y);
+    BakeOutput[uint3(p, 0)] = float4(origin + stepSize * (sum / count), radius);
+    BakeOutput[uint3(p, 1)] = float4(normalize(gradient), 1);
+}
+
+// One exact 24-bit integer per float channel. XY and depth/sigma use 12 bits each.
+float3 SplatBytes(uint word)
+{
+    return float3(word & 255u, (word >> 8u) & 255u, word >> 16u) / 255.0f;
+}
+
+float4 RenderFieldSplats(uint2 pixel)
+{
+    float2 uv = (float2(pixel) + 0.5f) / g_Resolution;
+    uv.y = 1.0f - uv.y;
+    float3 color = 0;
+    float remaining = 1;
+    float nearest = 2;
+    [loop]
+    for (uint i = 0; i < g_Flags; ++i)
+    {
+        uint4 data = uint4(GraphPrograms.Load(int3(i, g_ProgramRow, 0)));
+        float2 delta = uv - float2(data.x & 4095u, data.x >> 12u) / 4095.0f;
+        float sigma = max(float(data.y >> 12u) / 4095.0f, 0.5f / g_Resolution);
+        float r2 = dot(delta, delta) / (sigma * sigma);
+        if (r2 > 9) continue;
+        float3 n = normalize(SplatBytes(data.z) * 2 - 1);
+        // Project an oblate Gaussian with thickness 0.15 sigma onto the view plane.
+        float projection = dot(delta, n.xy) / sigma;
+        r2 += 0.9775f * projection * projection / (0.0225f + 0.9775f * n.z * n.z);
+        if (r2 > 9) continue;
+        float3 lit = SplatBytes(data.w) * (0.24f + 0.76f * saturate(dot(n, float3(-0.36f, 0.8f, -0.48f))));
+        if (g_OutputPins != 0)
+        {
+            if (r2 > 4 || abs(n.z) < 0.01f) continue;
+            float depth = (data.y & 4095u) / 4095.0f - dot(delta, n.xy) / n.z;
+            if (depth < nearest)
+            {
+                nearest = depth;
+                color = lit;
+                remaining = 0;
+            }
+        }
+        else
+        {
+            float alpha = 0.95f * exp(-0.5f * r2);
+            color += remaining * alpha * lit;
+            remaining *= 1 - alpha;
+            if (remaining < 0.001f) break;
+        }
+    }
+    return float4(pow(saturate(color + remaining * float3(0.018f, 0.024f, 0.032f)), 1.0f/2.2f), 1);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    if (g_Mode == 9u)
+    {
+        ExtractFieldSplat(id.xy, group.xy, lane);
+        return;
+    }
     if (id.x >= g_Resolution || id.y >= g_Resolution)
     {
         return;
     }
     uint2 p = id.xy;
+    if (g_Mode == 10u)
+    {
+        PreviewOutput[uint2(g_CellX, g_CellY) + p] = RenderFieldSplats(p);
+        return;
+    }
     if (g_Mode <= 2u)
     {
         PreviewPoint pt;
@@ -329,6 +462,28 @@ void main(uint3 id : SV_DispatchThreadID)
 
     // ---- ベイク：CPU の MaterialGraphBake::Evaluate と同じ（UV 0〜1、正面から見た値）
     PreviewPoint pt = PlanePoint(p, g_Resolution);
+    if (g_Mode == 8u)
+    {
+        // Match WriteCaveTerrain's X-major lattice including the one-cell apron.
+        uint side = g_Flags;
+        uint rows = g_BakeMask;
+        uint index = p.x + p.y * g_Resolution;
+        if (index >= side * side * rows)
+        {
+            BakeOutput[uint3(p, 0)] = 0;
+            return;
+        }
+        float3 cell = float3(index % side, (index / side) % rows, index / (side * rows)) - 1.0f;
+        float3 bounds = g_ViewCamera;
+        float2 uv = cell.xz / float(side - 3u);
+        float2 xz = (uv - 0.5f) * bounds.x;
+        float y = cell.y * ((bounds.y + bounds.z) / float(rows - 3u)) - bounds.z;
+        pt.Input = MakeInput(float3(xz.x, y, xz.y), float3(0, 1, 0), uv, float2(p));
+        pt.Bitangent = float3(0, 0, 1);
+        // Keep signed float values. The ordinary node bake clamps to the texture range.
+        BakeOutput[uint3(p, 0)] = EvaluateEditorGraph(pt).BaseColor;
+        return;
+    }
     if (g_Mode == 5u)
     {
         // 発光の動的ベイク：模様（UV / 位置）は通常のベイクと同じ点で評価し、

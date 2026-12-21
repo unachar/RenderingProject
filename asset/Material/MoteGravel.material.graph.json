@@ -1,0 +1,176 @@
+{
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":700,\"y\":0}},\"node:30\":{\"location\":{\"x\":0,\"y\":0}},\"node:36\":{\"location\":{\"x\":340,\"y\":30}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":-25.7727260589599609,\"y\":-106.620529174804688},\"visible_rect\":{\"max\":{\"x\":929.52532958984375,\"y\":493.917510986328125},\"min\":{\"x\":-42.8747825622558594,\"y\":-181.789077758789062}},\"zoom\":0.583093345165252686}}",
+  "links" : 
+  [
+    {
+      "id" : 40,
+      "source" : 31,
+      "target" : 38
+    },
+    {
+      "id" : 41,
+      "source" : 37,
+      "target" : 22
+    },
+    {
+      "id" : 42,
+      "source" : 37,
+      "target" : 2
+    },
+    {
+      "id" : 43,
+      "source" : 37,
+      "target" : 10
+    }
+  ],
+  "nodeNames" : 2,
+  "nodes" : 
+  [
+    {
+      "id" : 1,
+      "inputs" : 
+      [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29
+      ],
+      "kind" : "Material Output",
+      "name" : "Material Output",
+      "output" : 0,
+      "position" : 
+      [
+        700.0,
+        0.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 30,
+      "inputs" : 
+      [
+        32,
+        33,
+        34,
+        35
+      ],
+      "kind" : "Mote Stone Field",
+      "name" : "Mote Stone Field",
+      "output" : 31,
+      "pinValues" : 
+      {
+        "2" : 40.0,
+        "3" : 0.94999998807907104
+      },
+      "position" : 
+      [
+        0.0,
+        0.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 36,
+      "inputs" : 
+      [
+        38,
+        39
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 37,
+      "pinValues" : 
+      {
+        "1" : 0.11999999731779099
+      },
+      "position" : 
+      [
+        340.0,
+        30.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : false,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "blendableLocation" : 0,
+    "cull" : -1,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : true,
+    "materialDomain" : 0,
+    "materialMode" : 0,
+    "postLensEffects" : true,
+    "realtimeDetail" : true,
+    "runtimeEvaluation" : true,
+    "shadingModel" : -1,
+    "shadowMode" : -1,
+    "solidSpace" : 0,
+    "surface" : -1
+  },
+  "version" : 1
+}

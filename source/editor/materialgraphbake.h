@@ -11,7 +11,9 @@
 #include "materialgraphevaluator.h"
 #include "materialgraphpreview.h"
 #include "materialgraphshader.h"
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
@@ -83,9 +85,23 @@ namespace MaterialGraphBake
         MaterialSamplerType Sampler = MaterialSamplerType::Linear; // Color = sRGB で保存 / Normal = n*0.5+0.5 / Linear = そのまま
         bool HeightEncoding = false; // true：単一チャンネル 16 ビット（ディスプレイスメントの高さマップ）
         bool SolidTerrain = false;
+        bool ExportSplats = false;
+        bool PreviewOnly = false;
         float TerrainSize = 10.0f;
         float TerrainHeight = 2.5f;
         float TerrainBaseDepth = 0.5f;
+
+        int FieldColumns() const { return std::clamp(Resolution, 16, 128); }
+        int FieldLayers() const
+        {
+            return static_cast<int>(std::clamp(std::ceil((TerrainHeight + TerrainBaseDepth) /
+                                                         TerrainSize * FieldColumns()), 8.0f, 128.0f));
+        }
+        int FieldSampleCount() const
+        {
+            const int side = FieldColumns() + 3;
+            return side * side * (FieldLayers() + 3);
+        }
         std::filesystem::path File;
         std::unordered_map<AssetHandle, std::filesystem::path> TexturePaths;
         std::string GpuError;
@@ -96,6 +112,10 @@ namespace MaterialGraphBake
         bool Success = false;
         std::string Error;
         uint64_t Node = 0;
+        bool FieldGpu = false;
+        MaterialGraphGpu::FieldMetrics Metrics;
+        size_t SplatCount = 0;
+        MaterialGraphGpu::Texels SplatPreview;
         std::filesystem::path File;
         double Seconds = 0.0;
     };

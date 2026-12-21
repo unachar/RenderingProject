@@ -116,6 +116,9 @@ namespace GraphVisuals
             case MaterialNodeKind::Luminance:
             case MaterialNodeKind::BlackBody:
                 return {"Color", IM_COL32(170, 70, 120, 255)};
+            case MaterialNodeKind::MoteTerrain:
+            case MaterialNodeKind::MoteStone:
+                return {"Mote", IM_COL32(80, 136, 102, 255)};
             case MaterialNodeKind::LinearGradient:
             case MaterialNodeKind::RadialGradient:
             case MaterialNodeKind::Voronoi:

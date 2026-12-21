@@ -8,6 +8,7 @@
 #include "world.h"
 #include <algorithm>
 #include <future>
+#include <fstream>
 #include <mutex>
 #include <atomic>
 #include <chrono>
@@ -702,14 +703,15 @@ namespace MaterialGraphBake
 
     static bool WriteCaveTerrain(const NodeRequest& request, const ProcStudio::Image& image,
                                  const MaterialGraphNode& output, Evaluator& evaluator, std::string& error,
+                                 const MaterialGraphGpu::Texels& lattice,
                                  ProcStudio::Mesh* destination)
     {
         using namespace DirectX;
         using ProcStudio::Float3;
-        const int columns = std::clamp(request.Resolution, 16, 128);
+        const int columns = request.FieldColumns();
         const float size = request.TerrainSize;
         const float thickness = request.TerrainHeight + request.TerrainBaseDepth;
-        const int layers = static_cast<int>(std::clamp(std::ceil(thickness / size * columns), 8.0f, 128.0f));
+        const int layers = request.FieldLayers();
         const float horizontalStep = size / columns;
         const float verticalStep = thickness / layers;
         // One extra cell around every face lets level-set extraction close at the terrain bounds.
@@ -743,6 +745,9 @@ namespace MaterialGraphBake
                              std::lerp(sampleHeight(lowX, highZ), sampleHeight(highX, highZ), u - lowX), v - lowZ);
         };
 
+        const bool volume = request.Graph.Settings.IsField();
+        const bool density = volume && evaluator.Linked(output, PinIndex(Pin::Density));
+        const auto scalarPin = volume ? (density ? Pin::Density : Pin::SignedDistance) : Pin::CaveVoid;
         std::vector<float> field(slice * side);
         const float surfaceBias = std::min(horizontalStep, verticalStep) * 1e-4f;
         Context context;
@@ -759,7 +764,7 @@ namespace MaterialGraphBake
             }
             for (int x = 0; x < side; ++x)
             {
-                const float height = heightAt(x, z);
+                const float height = volume ? request.TerrainHeight : heightAt(x, z);
                 for (int y = 0; y < rows; ++y)
                 {
                     const uint32_t point = index(x, y, z);
@@ -769,16 +774,20 @@ namespace MaterialGraphBake
                     context.Position[2] = p.Z;
                     context.UV[0] = p.X / size + 0.5f;
                     context.UV[1] = p.Z / size + 0.5f;
-                    evaluator.Reset(context);
-                    const float cave = evaluator.Input(output, PinIndex(Pin::CaveVoid), 0).V[0];
-                    if (!std::isfinite(cave))
+                    if (lattice.empty())
+                        evaluator.Reset(context);
+                    const float scalar = lattice.empty() ? evaluator.Input(output, PinIndex(scalarPin), 0).V[0]
+                                                         : lattice[point][0];
+                    if (!std::isfinite(scalar))
                     {
-                        error = "Cave Void が有限の距離値を返しませんでした";
+                        error = "Non-finite field sample.";
                         return false;
                     }
                     const float rock = std::max({std::abs(p.X) - size * 0.5f, std::abs(p.Z) - size * 0.5f,
                                                  p.Y - height, -request.TerrainBaseDepth - p.Y});
-                    field[point] = std::max(rock, -cave) - surfaceBias;
+                    // Clip to the finite sampling box. Only the zero crossing is used, never a tracing step.
+                    const float implicitValue = volume && !density ? scalar : -scalar;
+                    field[point] = std::max(rock, implicitValue) - surfaceBias;
                     if (field[point] == 0.0f)
                     {
                         field[point] = surfaceBias;
@@ -972,6 +981,120 @@ namespace MaterialGraphBake
         return found != topology.Index.end() && topology.TimeDependent[found->second] != 0;
     }
 
+    // Degree-zero 3DGS PLY. Align the local thin Z axis with the outward normal.
+    static NodeResult ExportFieldSplats(const NodeRequest& request, const MaterialGraphNode& output)
+    {
+        NodeResult result;
+        result.File = request.File;
+        std::array<MaterialGraphGpu::Texels, 6> slices;
+        if (!request.Gpu || !MaterialGraphGpu::Wait(request.Gpu, 30.0, slices) ||
+            slices[0].empty() || slices[0].size() != slices[1].size())
+        {
+            result.Error = "GPU field extraction failed. Check VM support and GPU availability.";
+            return result;
+        }
+        const auto* color = MaterialGraphEval::ResolveSource(request.Graph, output, PinIndex(Pin::BaseColor));
+        if (color && request.Graph.UsesCustomHlsl(color->Id))
+        {
+            result.Error = "Splat color requires a CPU-evaluable Base Color.";
+            return result;
+        }
+        TextureCache textures;
+        LoadTextures(request.TexturePaths, 512, textures, nullptr);
+        MaterialGraphEval::Topology topology;
+        MaterialGraphEval::BuildTopology(request.Graph, topology);
+        Evaluator evaluator(request.Graph, topology, MakeSampler(textures));
+        const float sign = evaluator.Linked(output, PinIndex(Pin::Density)) ? -1.0f : 1.0f;
+        std::vector<std::array<float, 17>> records;
+        for (size_t i = 0; i < slices[0].size(); ++i)
+        {
+            const auto& p = slices[0][i];
+            if (!(p[3] > 0)) continue;
+            const auto& g = slices[1][i];
+            Context context;
+            context.Time = request.Time;
+            for (int c = 0; c < 3; ++c)
+            {
+                context.Position[c] = p[c];
+                context.Normal[c] = sign * g[c];
+            }
+            context.UV[0] = p[0] / request.TerrainSize + 0.5f;
+            context.UV[1] = p[2] / request.TerrainSize + 0.5f;
+            evaluator.Reset(context);
+            const auto rgb = evaluator.Input(output, PinIndex(Pin::BaseColor));
+            const auto dc = [&](int c) {
+                const float channel = rgb.V[rgb.N == 1 ? 0 : c];
+                return (Saturate(channel) - 0.5f) / 0.2820947918f;
+            };
+            const auto& n = context.Normal;
+            const float z = 1.0f + n[2];
+            const float length = std::sqrt(z*z + n[0]*n[0] + n[1]*n[1]);
+            const float scale = std::log(p[3]);
+            records.push_back({p[0], p[1], p[2], n[0], n[1], n[2], dc(0), dc(1), dc(2),
+                               std::log(19.0f), scale, scale, scale + std::log(0.15f),
+                               length > 0 ? z / length : 0.0f, length > 0 ? -n[1] / length : 1.0f,
+                               length > 0 ? n[0] / length : 0.0f, 0.0f});
+        }
+        if (records.empty())
+        {
+            result.Error = "No zero crossings in field bounds.";
+            return result;
+        }
+        // Fit the generated surface to the orthographic preview, keeping the PLY at full precision.
+        std::array<float, 3> low{records[0][0], records[0][1], records[0][2]}, high = low;
+        for (const auto& r : records)
+            for (int c = 0; c < 3; ++c)
+            {
+                low[c] = std::min(low[c], r[c]);
+                high[c] = std::max(high[c], r[c]);
+            }
+        const float span = std::max({high[0]-low[0], high[1]-low[1], high[2]-low[2]}) +
+                           5.0f * std::exp(records.front()[10]);
+        const size_t count = std::min(records.size(), size_t(MaterialGraphVm::kMaxTexels));
+        const auto quantize = [](float v, unsigned limit) { return unsigned(Saturate(v) * limit + 0.5f); };
+        for (size_t i = 0; i < count; ++i)
+        {
+            const auto& r = records[i * records.size() / count];
+            const auto coordinate = [&](int c) {
+                return quantize(0.5f + (r[c] - (low[c] + high[c]) * 0.5f) / span, 4095);
+            };
+            const auto byte = [&](int c) { return quantize(r[c] * 0.2820947918f + 0.5f, 255); };
+            const auto normal = [&](int c) { return quantize(r[c] * 0.5f + 0.5f, 255); };
+            const float sigma = std::exp(r[10]) / span * std::sqrt(float(records.size()) / count);
+            result.SplatPreview.push_back({
+                float(coordinate(0) | (coordinate(1) << 12)),
+                float(coordinate(2) | (quantize(sigma, 4095) << 12)),
+                float(normal(3) | (normal(4) << 8) | (normal(5) << 16)),
+                float(byte(6) | (byte(7) << 8) | (byte(8) << 16))});
+        }
+        std::sort(result.SplatPreview.begin(), result.SplatPreview.end(), [](const auto& a, const auto& b) {
+            return (unsigned(a[1]) & 4095u) < (unsigned(b[1]) & 4095u);
+        });
+        result.SplatCount = records.size();
+        result.Metrics = MaterialGraphGpu::CompletedFieldMetrics(request.Gpu);
+        if (request.PreviewOnly)
+        {
+            result.Success = true;
+            return result;
+        }
+        std::ofstream file(request.File, std::ios::binary);
+        file << "ply\nformat binary_little_endian 1.0\nelement vertex " << records.size() << "\n";
+        for (const char* name : {"x","y","z","nx","ny","nz","f_dc_0","f_dc_1","f_dc_2","opacity",
+                                 "scale_0","scale_1","scale_2","rot_0","rot_1","rot_2","rot_3"})
+            file << "property float " << name << "\n";
+        file << "end_header\n";
+        file.write(reinterpret_cast<const char*>(records.data()), records.size() * sizeof(records.front()));
+        file.close();
+        if (!file)
+        {
+            result.Error = "Failed to write Gaussian PLY.";
+            return result;
+        }
+        result.Success = true;
+
+        return result;
+    }
+
     NodeResult RunNode(const NodeRequest& request, ProcStudio::Mesh* solidMesh)
     {
         const auto start = std::chrono::steady_clock::now();
@@ -1010,10 +1133,19 @@ namespace MaterialGraphBake
                 {
                     continue;
                 }
-                const auto* source = MaterialGraphEval::ResolveSource(request.Graph, candidate, PinIndex(Pin::CaveVoid));
+                const bool volume = request.Graph.Settings.IsField();
+                const auto pin = !volume ? Pin::CaveVoid :
+                    (MaterialGraphEval::ResolveSource(request.Graph, candidate, PinIndex(Pin::Density)) ?
+                        Pin::Density : Pin::SignedDistance);
+                const auto* source = MaterialGraphEval::ResolveSource(request.Graph, candidate, PinIndex(pin));
+                if (volume && !source)
+                {
+                    result.Error = "Missing field source.";
+                    return result;
+                }
                 if (source && request.Graph.UsesCustomHlsl(source->Id))
                 {
-                    result.Error = "Cave Void は CPU で評価するため、上流に CustomHLSL を使用できません";
+                    result.Error = "CPU field extraction does not support CustomHLSL.";
                     return result;
                 }
                 if (source)
@@ -1028,11 +1160,23 @@ namespace MaterialGraphBake
         image.Width = resolution;
         image.Height = resolution;
         image.Pixels.resize(static_cast<size_t>(resolution) * resolution);
+        if (request.ExportSplats && caveOutput)
+            return ExportFieldSplats(request, *caveOutput);
+        MaterialGraphGpu::Texels lattice;
         bool gpuDone = false;
         if (request.Gpu)
         {
             std::array<MaterialGraphGpu::Texels, 6> slices;
-            if (MaterialGraphGpu::Wait(request.Gpu, 30.0, slices) && slices[0].size() == image.Pixels.size())
+            const bool ready = MaterialGraphGpu::Wait(request.Gpu, 30.0, slices);
+            if (ready && request.SolidTerrain && request.Graph.Settings.IsField() &&
+                slices[0].size() >= static_cast<size_t>(request.FieldSampleCount()))
+            {
+                lattice = std::move(slices[0]);
+                result.FieldGpu = true;
+                result.Metrics = MaterialGraphGpu::CompletedFieldMetrics(request.Gpu);
+                gpuDone = true;
+            }
+            else if (ready && slices[0].size() == image.Pixels.size())
             {
                 for (size_t i = 0; i < image.Pixels.size(); ++i)
                 {
@@ -1059,7 +1203,7 @@ namespace MaterialGraphBake
         }
         TextureCache textures;
         std::vector<std::string> warnings;
-        if (!gpuDone || caveOutput)
+        if (!gpuDone || (caveOutput && lattice.empty()))
         {
             LoadTextures(request.TexturePaths, std::clamp(resolution * 2, 256, 4096), textures, &warnings);
         }
@@ -1068,7 +1212,8 @@ namespace MaterialGraphBake
         MaterialGraphEval::BuildTopology(request.Graph, topology);
         const int threads =
             gpuDone ? 1 : std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 32);
-        std::atomic<int> nextRow{gpuDone ? resolution : 0}; // GPU で済んだら CPU では評価しない
+        const bool skipImage = gpuDone || (request.SolidTerrain && request.Graph.Settings.IsField());
+        std::atomic<int> nextRow{skipImage ? resolution : 0};
         const auto worker = [&]() {
             Evaluator evaluator(request.Graph, topology, sampler);
             for (int y = nextRow.fetch_add(1); y < resolution; y = nextRow.fetch_add(1))
@@ -1142,7 +1287,7 @@ namespace MaterialGraphBake
             if (caveOutput)
             {
                 Evaluator evaluator(request.Graph, topology, sampler);
-                result.Success = WriteCaveTerrain(request, image, *caveOutput, evaluator, result.Error, solidMesh);
+                result.Success = WriteCaveTerrain(request, image, *caveOutput, evaluator, result.Error, lattice, solidMesh);
             }
             else
             {

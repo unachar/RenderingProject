@@ -1,0 +1,345 @@
+{
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":1290,\"y\":0}},\"node:30\":{\"location\":{\"x\":0,\"y\":0}},\"node:36\":{\"location\":{\"x\":350,\"y\":0}},\"node:41\":{\"location\":{\"x\":0,\"y\":340}},\"node:45\":{\"location\":{\"x\":350,\"y\":510}},\"node:50\":{\"location\":{\"x\":720,\"y\":180}},\"node:54\":{\"location\":{\"x\":0,\"y\":630}},\"node:60\":{\"location\":{\"x\":0,\"y\":940}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":-69.7742767333984375,\"y\":-21.3725719451904297},\"visible_rect\":{\"max\":{\"x\":1725.43115234375,\"y\":1292.341064453125},\"min\":{\"x\":-239.065765380859375,\"y\":-72.7591476440429688}},\"zoom\":0.288623511791229248}}",
+  "links" : 
+  [
+    {
+      "id" : 40,
+      "source" : 31,
+      "target" : 38
+    },
+    {
+      "id" : 44,
+      "source" : 42,
+      "target" : 39
+    },
+    {
+      "id" : 59,
+      "source" : 55,
+      "target" : 47
+    },
+    {
+      "id" : 66,
+      "source" : 61,
+      "target" : 48
+    },
+    {
+      "id" : 67,
+      "source" : 37,
+      "target" : 52
+    },
+    {
+      "id" : 68,
+      "source" : 46,
+      "target" : 53
+    },
+    {
+      "id" : 69,
+      "source" : 51,
+      "target" : 26
+    },
+    {
+      "id" : 70,
+      "source" : 31,
+      "target" : 2
+    },
+    {
+      "id" : 71,
+      "source" : 31,
+      "target" : 10
+    }
+  ],
+  "nodeNames" : 2,
+  "nodes" : 
+  [
+    {
+      "id" : 1,
+      "inputs" : 
+      [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29
+      ],
+      "kind" : "Material Output",
+      "name" : "Material Output",
+      "output" : 0,
+      "position" : 
+      [
+        1290.0,
+        0.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 30,
+      "inputs" : 
+      [
+        32,
+        33,
+        34,
+        35
+      ],
+      "kind" : "Mote Terrain Field",
+      "name" : "Mote Terrain Field",
+      "output" : 31,
+      "pinValues" : 
+      {
+        "2" : 4.0,
+        "3" : 4.0
+      },
+      "position" : 
+      [
+        0.0,
+        0.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 36,
+      "inputs" : 
+      [
+        38,
+        39
+      ],
+      "kind" : "Subtract",
+      "name" : "Subtract",
+      "output" : 37,
+      "position" : 
+      [
+        350.0,
+        0.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 41,
+      "inputs" : 
+      [
+        43
+      ],
+      "kind" : "World Height",
+      "name" : "World Height",
+      "output" : 42,
+      "position" : 
+      [
+        0.0,
+        340.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 45,
+      "inputs" : 
+      [
+        47,
+        48,
+        49
+      ],
+      "kind" : "Cave Union",
+      "name" : "Cave Union",
+      "output" : 46,
+      "position" : 
+      [
+        350.0,
+        510.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 50,
+      "inputs" : 
+      [
+        52,
+        53
+      ],
+      "kind" : "Min",
+      "name" : "Min",
+      "output" : 51,
+      "position" : 
+      [
+        720.0,
+        180.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 54,
+      "inputs" : 
+      [
+        56,
+        57,
+        58
+      ],
+      "kind" : "Cave Chamber",
+      "name" : "Cave Chamber",
+      "output" : 55,
+      "position" : 
+      [
+        0.0,
+        630.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 60,
+      "inputs" : 
+      [
+        62,
+        63,
+        64,
+        65
+      ],
+      "kind" : "Cave Tunnel",
+      "name" : "Cave Tunnel",
+      "output" : 61,
+      "position" : 
+      [
+        0.0,
+        940.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : false,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "blendableLocation" : 0,
+    "cull" : -1,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : true,
+    "materialDomain" : 2,
+    "materialMode" : 0,
+    "postLensEffects" : true,
+    "realtimeDetail" : true,
+    "runtimeEvaluation" : true,
+    "shadingModel" : -1,
+    "shadowMode" : -1,
+    "solidSpace" : 0,
+    "surface" : -1
+  },
+  "version" : 1
+}

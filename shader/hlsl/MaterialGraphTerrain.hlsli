@@ -30,6 +30,75 @@ inline float MGTerrainNoise(float x, float y, uint seed)
     return lower * (1.0f - blendY) + upper * blendY;
 }
 
+// Adapted from 3merillon/mote bd31d2a field.wgsl and stones.wgsl.
+// Local UV height field and vertical superellipsoid sections, not distance bounds.
+/*
+MIT License
+
+Copyright (c) 2026 3merillon
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+inline float MGMoteTerrain(float u, float v, float seed, float scale, float detail)
+{
+    uint key = uint(clamp(seed, 0.0f, 16777215.0f));
+    float x = u * scale;
+    float y = v * scale;
+    float relief = MGTerrainSmooth(0.15f, 0.85f, MGTerrainNoise(x * 0.45f, y * 0.45f, key));
+    float height = 0.28f + 0.42f * relief * relief;
+    float wave = 1.0f;
+    int count = int(clamp(detail, 1.0f, 10.0f));
+    for (int i = 0; i < count; ++i)
+    {
+        float n = MGTerrainNoise(x, y, key + 200u + uint(i)) - 0.5f;
+        float ridge = 0.34f - abs(n) * 1.5f;
+        float wild = clamp((height - 0.1f) * 2.0f, 0.25f, 1.5f);
+        float steep = 0.012f + relief * (0.165f * wild - 0.012f);
+        height += wave * 8.0f * steep * (n + (ridge - n) * (0.75f * relief));
+        x *= 2.0f;
+        y *= 2.0f;
+        wave *= 0.5f;
+    }
+    return height;
+}
+
+inline float MGMoteStone(float u, float v, float seed, float scale, float density)
+{
+    uint key = uint(clamp(seed, 0.0f, 16777215.0f));
+    float x = clamp(u * scale, -16000.0f, 16000.0f);
+    float y = clamp(v * scale, -16000.0f, 16000.0f);
+    float height = 0.0f;
+    for (int j = -1; j <= 1; ++j)
+    for (int i = -1; i <= 1; ++i)
+    {
+        int a = int(floor(x)) + i;
+        int b = int(floor(y)) + j;
+        if (MGTerrainHash(a, b, key) >= density) continue;
+        float r = 0.12f + 0.48f * MGTerrainHash(a, b, key + 1u);
+        float dx = (x - float(a) - MGTerrainHash(a, b, key + 2u)) / r;
+        float dy = (y - float(b) - MGTerrainHash(a, b, key + 3u)) / (0.8f * r);
+        float z = sqrt(max(0.0f, 1.0f - dx * dx * dx * dx - dy * dy * dy * dy));
+        height = max(height, r * sqrt(z));
+    }
+    return height;
+}
+
 inline float MGTerrainErosion(float u, float v, float height, float scale, float depth)
 {
     float frequency = max(abs(scale), 0.001f);

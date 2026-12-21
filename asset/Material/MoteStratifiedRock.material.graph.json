@@ -1,0 +1,208 @@
+{
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":700,\"y\":0}},\"node:30\":{\"location\":{\"x\":0,\"y\":0}},\"node:36\":{\"location\":{\"x\":340,\"y\":30}},\"node:41\":{\"location\":{\"x\":0,\"y\":350}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":-40.072540283203125,\"y\":-24.3427448272705078},\"visible_rect\":{\"max\":{\"x\":956.89288330078125,\"y\":671.82232666015625},\"min\":{\"x\":-72.6294403076171875,\"y\":-43.577667236328125}},\"zoom\":0.550740838050842285}}",
+  "links" : 
+  [
+    {
+      "id" : 40,
+      "source" : 31,
+      "target" : 38
+    },
+    {
+      "id" : 47,
+      "source" : 42,
+      "target" : 39
+    },
+    {
+      "id" : 48,
+      "source" : 37,
+      "target" : 22
+    },
+    {
+      "id" : 49,
+      "source" : 37,
+      "target" : 2
+    },
+    {
+      "id" : 50,
+      "source" : 37,
+      "target" : 10
+    }
+  ],
+  "nodeNames" : 2,
+  "nodes" : 
+  [
+    {
+      "id" : 1,
+      "inputs" : 
+      [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29
+      ],
+      "kind" : "Material Output",
+      "name" : "Material Output",
+      "output" : 0,
+      "position" : 
+      [
+        700.0,
+        0.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 30,
+      "inputs" : 
+      [
+        32,
+        33,
+        34,
+        35
+      ],
+      "kind" : "Mote Stone Field",
+      "name" : "Mote Stone Field",
+      "output" : 31,
+      "pinValues" : 
+      {
+        "2" : 6.0,
+        "3" : 0.85000002384185791
+      },
+      "position" : 
+      [
+        0.0,
+        0.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 36,
+      "inputs" : 
+      [
+        38,
+        39
+      ],
+      "kind" : "Add",
+      "name" : "Add",
+      "output" : 37,
+      "position" : 
+      [
+        340.0,
+        30.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 41,
+      "inputs" : 
+      [
+        43,
+        44,
+        45,
+        46
+      ],
+      "kind" : "Procedural Rock Strata",
+      "name" : "Procedural Rock Strata",
+      "output" : 42,
+      "position" : 
+      [
+        0.0,
+        350.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : false,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "blendableLocation" : 0,
+    "cull" : -1,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : true,
+    "materialDomain" : 0,
+    "materialMode" : 0,
+    "postLensEffects" : true,
+    "realtimeDetail" : true,
+    "runtimeEvaluation" : true,
+    "shadingModel" : -1,
+    "shadowMode" : -1,
+    "solidSpace" : 0,
+    "surface" : -1
+  },
+  "version" : 1
+}

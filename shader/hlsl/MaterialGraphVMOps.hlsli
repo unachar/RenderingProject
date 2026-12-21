@@ -379,6 +379,18 @@ MGVM_CASE(MG_OP_VORONOI)
         break;
 MGVM_END_CASE
 #endif
+#if MGVM_WANT(MG_OP_MOTE_TERRAIN)
+MGVM_CASE(MG_OP_MOTE_TERRAIN)
+        result = MGMoteTerrain(a.x, a.y, b.x, c.x, d.x).xxxx;
+        break;
+MGVM_END_CASE
+#endif
+#if MGVM_WANT(MG_OP_MOTE_STONE)
+MGVM_CASE(MG_OP_MOTE_STONE)
+        result = MGMoteStone(a.x, a.y, b.x, c.x, d.x).xxxx;
+        break;
+MGVM_END_CASE
+#endif
 #if MGVM_WANT(MG_OP_TERRAIN_EROSION)
 MGVM_CASE(MG_OP_TERRAIN_EROSION)
         result = MGTerrainErosion(a.x, a.y, b.x, c.x, d.x).xxxx;

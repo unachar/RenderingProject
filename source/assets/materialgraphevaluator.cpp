@@ -1755,6 +1755,14 @@ namespace MaterialGraphEval
                 Normalize3(n, up);
                 return Make(n, 3);
             }
+            case Kind::MoteTerrain:
+            case Kind::MoteStone: {
+                const Value uv = Promote(Input(node, 0, depth), 2);
+                const auto evaluate = node.Kind == Kind::MoteTerrain ? GraphMath::MGMoteTerrain : GraphMath::MGMoteStone;
+                result.V[0] = evaluate(uv.V[0], uv.V[1], Input(node, 1, depth).V[0],
+                                       Input(node, 2, depth).V[0], Input(node, 3, depth).V[0]);
+                return result;
+            }
             case Kind::TerrainErosion:
             case Kind::TerrainTemperature:
             case Kind::TerrainMoisture: {

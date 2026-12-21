@@ -18,6 +18,7 @@
 #include "materialmanager.h"
 #include "materialgraphpreview.h"
 #include "materialgraphtextures.h"
+#include "materialgraphevaluator.h"
 #include "materialpreview.h"
 #include "materialgraphbake.h"
 #include "proceduralio.h"
@@ -223,10 +224,20 @@ namespace
         uint64_t FailedDisplacementSignature = 0;
         std::string DisplacementStatus;
         bool SolidTerrainRequested = false;
+        bool SplatExportRequested = false;
+        bool SplatPreviewOnly = false;
+        bool OpaqueSplats = false;
+        int FieldQuality = 2;
+        int SplatResolution = 48;
+        MaterialGraphGpu::FieldMetrics LastFieldMetrics;
+        uint64_t SplatRevision = 0;
+        MaterialGraphGpu::Texels SplatPreview;
         std::future<MaterialGraphBake::NodeResult> SolidTerrainJob;
         std::string SolidTerrainStatus;
         int SolidTerrainResolution = 256;
         float SolidTerrainSize = 10.0f;
+        float FieldProbe[3]{};
+        float FieldStep = 0.01f;
         float SolidTerrainHeight = 2.5f;
         float SolidTerrainBaseDepth = 0.5f;
 
@@ -715,7 +726,7 @@ namespace
         const float width = ImGui::GetContentRegionAvail().x * 0.55f;
         // ---- Material Domain（UE と同じ）。Post Process は画面全体のポストプロセスになる
         {
-            static const char* domains[] = {"Surface", "Post Process"};
+            static const char* domains[] = {"Surface", "Post Process", "Field"};
             const MaterialGraphSettings before = settings;
             int domain = std::clamp(settings.Domain, 0, static_cast<int>(MaterialGraphDomain::Count) - 1);
             bool changed = false;
@@ -732,7 +743,8 @@ namespace
                 }
                 ImGui::EndCombo();
             }
-            ImGui::SetItemTooltip("Surface：メッシュの表面\n"
+            ImGui::SetItemTooltip("Field：Density（正が内部）または Signed Distance（負が内部）のゼロ面をソリッド化\n"
+                                  "Surface：メッシュの表面\n"
                                   "Post Process：画面全体のポストプロセス。Material Output の Emissive Color が最終色になり、\n"
                                   "Scene Texture ノードで画面を読みます。カメラの「ポストマテリアル」にドロップして使います");
             TrackSettingsEdit(document, before, changed);
@@ -871,10 +883,124 @@ namespace
     }
 
     // 描画時評価（GPU）/ テクスチャベイク / ライブ更新。左パネルで、セクションごとに開閉する
+    void DrawFieldProbe(GraphDocument& document)
+    {
+        using Pin = MaterialOutputPin;
+        if (!document.Graph.Settings.IsField() ||
+            !EditorPreferences::SectionHeader("Field Sample", ImGuiTreeNodeFlags_DefaultOpen))
+            return;
+
+        ImGui::DragFloat3("Position", document.FieldProbe, 0.01f);
+        ImGui::DragFloat("Step", &document.FieldStep, 0.001f, 0.0001f, 10.0f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
+        MaterialGraph graph;
+        std::string error;
+        if (!document.Graph.Expand(graph, error))
+        {
+            ImGui::TextWrapped("%s", error.c_str());
+            return;
+        }
+        const auto* density = TerrainOutputLink(graph, Pin::Density);
+        const auto* distance = TerrainOutputLink(graph, Pin::SignedDistance);
+        if (bool(density) == bool(distance))
+        {
+            ImGui::TextWrapped("Connect exactly one of Density or Signed Distance.");
+            return;
+        }
+        const auto* output = graph.FindPinNode((density ? density : distance)->TargetPin);
+        if (!output)
+            return;
+        for (const auto pin : {Pin::Density, Pin::SignedDistance, Pin::FieldGradient, Pin::MaterialId})
+        {
+            const auto* source = MaterialGraphEval::ResolveSource(graph, *output, static_cast<size_t>(pin));
+            if (source && graph.UsesCustomHlsl(source->Id))
+            {
+                ImGui::TextWrapped("CPU field sampling cannot evaluate CustomHLSL.");
+                return;
+            }
+        }
+        MaterialGraphEval::Topology topology;
+        MaterialGraphEval::BuildTopology(graph, topology);
+        MaterialGraphEval::Evaluator evaluator(graph, topology,
+            [](AssetHandle texture, float u, float v, bool raw, float out[4]) {
+                return MaterialGraphTextures::Sample(texture, u, v, raw, out);
+            });
+        const auto sample = [&](int axis, float offset) {
+            MaterialGraphEval::Context context;
+            context.Time = graph.Settings.BakeTime;
+            context.Normal[1] = 1;
+            context.Normal[2] = 0;
+            for (int i = 0; i < 3; ++i)
+                context.Position[i] = document.FieldProbe[i] + (axis == i ? offset : 0.0f);
+            context.UV[0] = context.Position[0] / document.SolidTerrainSize + 0.5f;
+            context.UV[1] = context.Position[2] / document.SolidTerrainSize + 0.5f;
+            evaluator.Reset(context);
+            return evaluator.Input(*output, static_cast<size_t>(density ? Pin::Density : Pin::SignedDistance)).V[0];
+        };
+        const float center = sample(-1, 0);
+        const float id = evaluator.Input(*output, static_cast<size_t>(Pin::MaterialId)).V[0];
+        auto gradient = evaluator.Input(*output, static_cast<size_t>(Pin::FieldGradient));
+        if (!TerrainOutputLink(graph, Pin::FieldGradient))
+        {
+            const float h = document.FieldStep;
+            for (int i = 0; i < 3; ++i)
+            {
+                const float positive = sample(i, h);
+                const float negative = sample(i, -h);
+                gradient.V[i] = (positive - negative) / (2 * h);
+            }
+        }
+        ImGui::Text("%s %.5g", density ? "Density" : "Signed Distance", center);
+        ImGui::Text("Gradient (%.3g, %.3g, %.3g)", gradient.V[0], gradient.V[1], gradient.V[2]);
+        ImGui::Text("Material ID %.0f", id);
+        ImGui::BeginDisabled(document.SolidTerrainJob.valid() || document.SolidTerrainRequested);
+        if (ImGui::Combo("Splat quality", &document.FieldQuality, "Low\0Medium\0High\0Ultra\0Custom\0"))
+        {
+            constexpr int quality[] = {16, 32, 48, 64};
+            if (document.FieldQuality < 4)
+                document.SplatResolution = quality[document.FieldQuality];
+        }
+        if (document.FieldQuality == 4)
+            ImGui::SliderInt("XZ cells", &document.SplatResolution, 16, 64, "%d", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::Button("Preview GPU Splats"))
+        {
+            document.SolidTerrainRequested = true;
+            document.SplatExportRequested = true;
+            document.SplatPreviewOnly = true;
+        }
+        ImGui::EndDisabled();
+        if (!document.SolidTerrainStatus.empty())
+            ImGui::TextWrapped("%s", document.SolidTerrainStatus.c_str());
+        if (document.LastFieldMetrics.DispatchMs >= 0)
+            ImGui::Text("Dispatch %.3f ms | UAV %.2f MiB", document.LastFieldMetrics.DispatchMs,
+                        document.LastFieldMetrics.OutputBytes / 1048576.0);
+        if (!document.SplatPreview.empty())
+        {
+            ImGui::Checkbox("Opaque discs", &document.OpaqueSplats);
+            MaterialGraphGpu::PreviewRequest preview;
+            preview.Owner = &document.Graph;
+            preview.Node = UINT64_MAX;
+            preview.Program = &document.SplatPreview;
+            preview.ProgramHash = document.SplatRevision;
+            preview.PreviewMode = MaterialGraphGpu::Mode::SplatPreview;
+            preview.Resolution = 96;
+            preview.Flags = static_cast<uint32_t>(document.SplatPreview.size());
+            preview.OutputPins = document.OpaqueSplats ? 1u : 0u;
+            MaterialGraphGpu::PreviewImage image;
+            if (MaterialGraphGpu::RequestPreview(preview, image) && image.Ready)
+            {
+                const float size = std::min(ImGui::GetContentRegionAvail().x, 224.0f);
+                ImGui::Image(static_cast<ImTextureID>(image.TextureId), ImVec2(size, size),
+                             ImVec2(image.U0, image.V0), ImVec2(image.U1, image.V1));
+                ImGui::SetItemTooltip("Last GPU extraction. %u samples shown. Refresh after graph edits.", preview.Flags);
+            }
+        }
+    }
+
     void DrawEvaluationSettings(GraphDocument& document, AssetHandle material)
     {
         auto& settings = document.Graph.Settings;
         const float width = ImGui::GetContentRegionAvail().x * 0.55f;
+        DrawFieldProbe(document);
         if (EditorPreferences::SectionHeader("描画時評価（GPU）", ImGuiTreeNodeFlags_DefaultOpen))
         {
             {
@@ -1042,11 +1168,16 @@ namespace
             {
                 ImGui::TextWrapped("%s", document.DisplacementStatus.c_str());
             }
-            const bool hasCave = TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid) != nullptr;
+            const bool field = settings.IsField();
+            const bool hasCave = field || TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid) != nullptr;
             if ((hasCave || TerrainOutputLink(document.Graph, MaterialOutputPin::Displacement)) &&
                 EditorPreferences::SectionHeader("地形をソリッド化"))
             {
-                if (hasCave)
+                if (field)
+                {
+                    ImGui::TextWrapped("Density（正が内部）または Signed Distance（負が内部）の一方を接続してください。X/Z は幅の半分ずつ、Y は底面から起伏の高さまでを評価します。");
+                }
+                else if (hasCave)
                 {
                     ImGui::TextWrapped("Cave Void で岩をくり抜きます。座標は地形の中央が X・Z の原点、Y が上方向です。");
                 }
@@ -1081,6 +1212,13 @@ namespace
                 if (ImGui::Button("ソリッド地形を書き出す"))
                 {
                     document.SolidTerrainRequested = true;
+                    document.SplatExportRequested = false;
+                }
+                if (field && ImGui::Button("Export GPU Gaussian PLY"))
+                {
+                    document.SolidTerrainRequested = true;
+                    document.SplatExportRequested = true;
+                    document.SplatPreviewOnly = false;
                 }
                 ImGui::EndDisabled();
             }
@@ -2963,6 +3101,8 @@ namespace
             {
                 return false;
             }
+            if (input >= static_cast<size_t>(MaterialOutputPin::Density) && document.Graph.Settings.IsField())
+                return false;
             return input > static_cast<size_t>(MaterialOutputPin::AO) && !frame.ConnectedPins.contains(node.InputPins[input]);
         };
         size_t foldedPins = 0;
@@ -4388,6 +4528,7 @@ namespace
     // ============================================================ ノード追加（UE のパレット）
     const char* const kCategoryOrder[] = {"Graph", "Parameters", "Constants", "Texture", "Coordinates", "Object", "Math",
                                           "Vector",     "Color",     "Normal / Height", "Procedural", "Render / Original", "Utility",
+                                          "Mote",
                                           "Shading", "Comment"};
 
     uint64_t AddNodeAt(GraphDocument& document, Kind kind, ImVec2 position, uint64_t reference)
@@ -4553,6 +4694,10 @@ namespace
                 return "normal map intensity tangent 法線 ノーマル 強度 凹凸";
             case Kind::UnpackORM:
                 return "channel unpack ao occlusion roughness metallic チャンネル 分解 粗さ 金属度";
+            case Kind::MoteTerrain:
+                return "procedural field height ridge 地形 尾根 高さ";
+            case Kind::MoteStone:
+                return "procedural field gravel rock 礫 岩 高さ";
             case Kind::TerrainErosion:
                 return "displacement 地形 侵食 浸食";
             case Kind::TerrainCliff:
@@ -4770,6 +4915,70 @@ namespace
             }
             drawReferences();
             return;
+        }
+        if (!document.PendingConnectPin && EditorMenus::Menu(VectorIcons::Icon::Node, "Procedural Field"))
+        {
+            struct FieldPreset
+            {
+                const char* Name;
+                Kind Source;
+                float Scale;
+                float Detail;
+                Kind Output;
+                int HeightInput;
+            };
+            const FieldPreset presets[] = {
+                {"Mote Mountain", Kind::MoteTerrain, 3, 7, Kind::TerrainErosion, 1},
+                {"Mote Cliff", Kind::MoteTerrain, 5, 6, Kind::TerrainCliff, 0},
+                {"Mote Rocky Ground", Kind::MoteTerrain, 4, 4, Kind::Add, 0},
+                {"Mote Gravel", Kind::MoteStone, 40, 0.95f, Kind::Multiply, 0},
+                {"Mote Desert", Kind::MoteTerrain, 2, 2, Kind::Multiply, 0},
+                {"Mote Stratified Rock", Kind::MoteStone, 6, 0.85f, Kind::Add, 0},
+                {"Mote Density Field", Kind::MoteTerrain, 4, 5, Kind::Subtract, 0},
+            };
+            for (const auto& preset : presets)
+            {
+                if (!EditorMenus::MenuItem(VectorIcons::Icon::Node, preset.Name, nullptr, false, true,
+                                           Category(preset.Source).Color))
+                    continue;
+
+                // Build off-document so a failed connection never leaves a partial preset.
+                auto graph = document.Graph;
+                const auto pos = document.AddPosition;
+                const auto source = graph.AddNode(preset.Source, pos.x, pos.y);
+                const auto output = graph.AddNode(preset.Output, pos.x + 320, pos.y);
+                std::vector<uint64_t> nodes{source, output};
+                if (preset.Output == Kind::Add || preset.Output == Kind::Subtract)
+                {
+                    const Kind other = preset.Output == Kind::Subtract ? Kind::WorldHeight :
+                        (preset.Source == Kind::MoteStone ? Kind::ProceduralRockStrata : Kind::MoteStone);
+                    nodes.push_back(graph.AddNode(other, pos.x, pos.y + 320));
+                }
+                if (std::find(nodes.begin(), nodes.end(), uint64_t(0)) != nodes.end())
+                {
+                    document.Error = "Field preset exceeds the node limit.";
+                    break;
+                }
+                auto* field = graph.FindNode(source);
+                field->PinValues[2] = preset.Scale;
+                field->PinValues[3] = preset.Detail;
+                auto* target = graph.FindNode(output);
+                if (preset.Output == Kind::Multiply)
+                    target->PinValues[1] = preset.Source == Kind::MoteStone ? 0.12f : 0.35f;
+                const auto pins = target->InputPins;
+                if (!graph.Connect(field->OutputPin, pins[preset.HeightInput], document.Error) ||
+                    (nodes.size() == 3 && !graph.Connect(graph.FindNode(nodes.back())->OutputPin, pins[1], document.Error)))
+                    break;
+
+                const auto before = document.Graph;
+                document.Graph = std::move(graph);
+                PushHistory(document, before);
+                document.RestorePositions = true;
+                document.PendingSelection = std::move(nodes);
+                ImGui::CloseCurrentPopup();
+                break;
+            }
+            ImGui::EndMenu();
         }
         EditorMenus::Section("すべてのノード");
         for (const char* category : kCategoryOrder)
@@ -5843,6 +6052,16 @@ namespace
             return nullptr;
         }
         desc.Program = program.Texels;
+        if (request.SolidTerrain && request.Graph.Settings.IsField())
+        {
+            desc.JobMode = request.ExportSplats ? MaterialGraphGpu::Mode::FieldSplats : MaterialGraphGpu::Mode::FieldLattice;
+            desc.FieldBounds = {request.TerrainSize, request.TerrainHeight, request.TerrainBaseDepth};
+            desc.Flags = request.FieldColumns() + 3;
+            desc.SlotMask = request.FieldLayers() + 3;
+            desc.Resolution = static_cast<int>(std::ceil(std::sqrt(double(request.FieldSampleCount()))));
+            desc.Time = request.Time;
+            return MaterialGraphGpu::Submit(std::move(desc));
+        }
         desc.JobMode = MaterialGraphGpu::Mode::BakeNode;
         desc.Resolution = request.Resolution;
         desc.Time = request.Time;
@@ -6085,34 +6304,74 @@ namespace
         {
             return;
         }
-        const auto result = document.SolidTerrainJob.get();
+        auto result = document.SolidTerrainJob.get();
         if (!result.Success)
         {
             document.SolidTerrainStatus = "ソリッド地形の書き出し失敗: " + result.Error;
             return;
         }
         std::string error;
+        document.LastFieldMetrics = result.Metrics;
+        if (result.SplatCount)
+        {
+            document.SplatPreview = std::move(result.SplatPreview);
+            ++document.SplatRevision;
+            if (document.SplatPreviewOnly)
+            {
+                document.SolidTerrainStatus = std::to_string(result.SplatCount) + " GPU splats";
+                return;
+            }
+            const auto file = result.File.filename().u8string();
+            document.SolidTerrainStatus = std::to_string(result.SplatCount) + " GPU splats: " +
+                                          std::string(file.begin(), file.end());
+            return;
+        }
         const auto handle = MaterialManager::Registry().Register(result.File, AssetType::Mesh, error);
         const auto filename = result.File.filename().u8string();
         const std::string displayName(filename.begin(), filename.end());
-        document.SolidTerrainStatus = handle ? "書き出し完了: " + displayName
+        document.SolidTerrainStatus = handle ? (result.FieldGpu ? "GPU Field: " : "書き出し完了: ") + displayName
                                             : "OBJ を書き出しました。アセット登録失敗: " + error;
     }
 
     bool PrepareHeightNode(const MaterialGraph& graph, bool solidTerrain, MaterialGraphBake::NodeRequest& request,
                            std::string& status)
     {
-        const auto* link = TerrainOutputLink(graph, MaterialOutputPin::Displacement);
+        const bool field = solidTerrain && graph.Settings.IsField();
+        if (field && bool(TerrainOutputLink(graph, MaterialOutputPin::Density)) ==
+                     bool(TerrainOutputLink(graph, MaterialOutputPin::SignedDistance)))
+        {
+            status = "Field requires exactly one of Density or Signed Distance.";
+            return false;
+        }
+        const auto* link = field ? nullptr : TerrainOutputLink(graph, MaterialOutputPin::Displacement);
         const bool hasCave = solidTerrain && TerrainOutputLink(graph, MaterialOutputPin::CaveVoid);
-        if (!link && !hasCave)
+        if (!field && !link && !hasCave)
         {
             status = "Material Output の Displacement Mapping に高さを接続してください";
             return false;
         }
         // グラフのコピーに一時的な Convert To Texture を足し、Displacement の式をその Value へ繋いで焼く
         // （CPU / GPU の評価・保存は Convert To Texture の「Value から作成」と同じ処理）
-        request.Graph = graph;
+        if (field)
+        {
+            if (!graph.Expand(request.Graph, status))
+                return false;
+        }
+        else
+            request.Graph = graph;
         uint64_t sourcePin = link ? link->SourcePin : 0;
+        if (field)
+        {
+            const auto* scalar = TerrainOutputLink(request.Graph, MaterialOutputPin::Density);
+            if (!scalar)
+                scalar = TerrainOutputLink(request.Graph, MaterialOutputPin::SignedDistance);
+            if (!scalar)
+            {
+                status = "Field source unavailable after expansion.";
+                return false;
+            }
+            sourcePin = scalar->SourcePin;
+        }
         const auto* source = graph.FindPinNode(sourcePin);
         if (solidTerrain && source && source->Kind == Kind::DisplacementMapping)
         {
@@ -6190,7 +6449,8 @@ namespace
             }
             return;
         }
-        const bool hasCave = solidTerrain && TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid);
+        const bool hasCave = solidTerrain && (document.Graph.Settings.IsField() ||
+                                             TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid));
         request.Resolution = std::clamp(settings.BakeResolution, 64, 4096);
         request.Time = settings.BakeTime;
         request.Sampler = MaterialSamplerType::Linear;
@@ -6199,17 +6459,20 @@ namespace
         if (solidTerrain)
         {
             request.SolidTerrain = true;
-            request.Resolution = std::min(document.SolidTerrainResolution, hasCave ? 128 : 512);
+            request.ExportSplats = document.SplatExportRequested && settings.IsField();
+            request.PreviewOnly = request.ExportSplats && document.SplatPreviewOnly;
+            request.Resolution = request.ExportSplats ? document.SplatResolution :
+                                 std::min(document.SolidTerrainResolution, hasCave ? 128 : 512);
             request.TerrainSize = document.SolidTerrainSize;
             request.TerrainHeight = document.SolidTerrainHeight;
             request.TerrainBaseDepth = document.SolidTerrainBaseDepth;
             const auto directory = materialPath.parent_path();
-            const auto stem = materialPath.stem().wstring() + L"_SolidTerrain";
+            const auto stem = materialPath.stem().wstring() + (request.ExportSplats ? L"_Splats" : L"_SolidTerrain");
             std::error_code pathError;
             for (unsigned int suffix = 0; ; ++suffix)
             {
                 const auto name = suffix == 0 ? stem : stem + L"_" + std::to_wstring(suffix);
-                request.File = directory / (name + L".obj");
+                request.File = directory / (name + (request.ExportSplats ? L".ply" : L".obj"));
                 bool exists = std::filesystem::exists(request.File, pathError);
                 if (!exists && !pathError)
                 {

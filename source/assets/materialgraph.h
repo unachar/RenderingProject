@@ -218,7 +218,9 @@ enum class MaterialNodeKind
     // ---- ポストプロセス（UE の Material Domain = Post Process 用ノード）
     SceneTexture,   // 画面のテクスチャ（UE の SceneTexture）。Value[0] = MaterialSceneTextureId
     ViewSize,       // 描画解像度（ピクセル）
-    SceneTexelSize  // 1 ピクセルの UV 幅（1 / ViewSize）
+    SceneTexelSize, // 1 ピクセルの UV 幅（1 / ViewSize）
+    MoteTerrain,
+    MoteStone
 };
 
 // マテリアルの用途（UE の Material Domain）
@@ -226,6 +228,7 @@ enum class MaterialGraphDomain : int
 {
     Surface = 0,     // メッシュの表面
     PostProcess = 1, // 画面全体のポストプロセス（Material Output の Emissive Color が最終色）
+    Field = 2,
     Count
 };
 
@@ -355,6 +358,10 @@ enum class MaterialOutputPin : size_t
     DisplacementScale,
     DisplacementScroll,
     CaveVoid,
+    Density,
+    SignedDistance,
+    MaterialId,
+    FieldGradient,
     Count
 };
 
@@ -414,6 +421,8 @@ struct MaterialGraphSettings
     int BlendableLocation = 0; // MaterialBlendableLocation（Domain = PostProcess のときだけ使う）
     // エンジンのレンズ効果（ビネット / フィルムグレイン / PostProcessInput0 の色収差）を掛けるか
     bool PostLensEffects = true;
+    bool IsField() const { return Domain == static_cast<int>(MaterialGraphDomain::Field); }
+
     bool IsPostProcess() const
     {
         return Domain == static_cast<int>(MaterialGraphDomain::PostProcess);

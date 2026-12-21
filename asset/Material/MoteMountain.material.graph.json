@@ -1,0 +1,174 @@
+{
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":700,\"y\":0}},\"node:30\":{\"location\":{\"x\":0,\"y\":0}},\"node:36\":{\"location\":{\"x\":340,\"y\":30}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":-50.9999847412109375,\"y\":-9.0000152587890625},\"visible_rect\":{\"max\":{\"x\":344.000030517578125,\"y\":256.66668701171875},\"min\":{\"x\":-34.0000038146972656,\"y\":-6.00000095367431641}},\"zoom\":1.49999988079071045}}",
+  "links" : 
+  [
+    {
+      "id" : 42,
+      "source" : 31,
+      "target" : 39
+    },
+    {
+      "id" : 43,
+      "source" : 37,
+      "target" : 22
+    },
+    {
+      "id" : 44,
+      "source" : 37,
+      "target" : 2
+    },
+    {
+      "id" : 45,
+      "source" : 37,
+      "target" : 10
+    }
+  ],
+  "nodeNames" : 2,
+  "nodes" : 
+  [
+    {
+      "id" : 1,
+      "inputs" : 
+      [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29
+      ],
+      "kind" : "Material Output",
+      "name" : "Material Output",
+      "output" : 0,
+      "position" : 
+      [
+        700.0,
+        0.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 30,
+      "inputs" : 
+      [
+        32,
+        33,
+        34,
+        35
+      ],
+      "kind" : "Mote Terrain Field",
+      "name" : "Mote Terrain Field",
+      "output" : 31,
+      "pinValues" : 
+      {
+        "2" : 3.0,
+        "3" : 7.0
+      },
+      "position" : 
+      [
+        0.0,
+        0.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 36,
+      "inputs" : 
+      [
+        38,
+        39,
+        40,
+        41
+      ],
+      "kind" : "Terrain Erosion",
+      "name" : "Terrain Erosion",
+      "output" : 37,
+      "position" : 
+      [
+        340.0,
+        30.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : false,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "blendableLocation" : 0,
+    "cull" : -1,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : true,
+    "materialDomain" : 0,
+    "materialMode" : 0,
+    "postLensEffects" : true,
+    "realtimeDetail" : true,
+    "runtimeEvaluation" : true,
+    "shadingModel" : -1,
+    "shadowMode" : -1,
+    "solidSpace" : 0,
+    "surface" : -1
+  },
+  "version" : 1
+}

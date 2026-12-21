@@ -106,6 +106,8 @@
 #define MG_OP_PROCEDURAL_CELL_EDGES 59
 #define MG_OP_PROCEDURAL_ROCK_STRATA 60
 #define MG_OP_FLOW_MAP 61
+#define MG_OP_MOTE_TERRAIN 62
+#define MG_OP_MOTE_STONE 63
 
 struct MaterialGraphVmInput
 {

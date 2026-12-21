@@ -116,7 +116,11 @@ namespace
            {"Displacement Mapping", Type::Numeric},
            {"Displacement Scale", Type::Scalar, {0.1f}},
            {"Displacement Scroll", Type::Vector2},
-           {"Cave Void", Type::Scalar}}},
+           {"Cave Void", Type::Scalar},
+           {"Density", Type::Scalar},
+           {"Signed Distance", Type::Scalar},
+           {"Material ID", Type::Scalar},
+           {"Field Gradient", Type::Vector3}}},
         {Kind::Group, "Comment Group", Type::Numeric, {}},
         {Kind::Constant2Vector, "Constant2Vector", Type::Vector2, {{"R", Type::Scalar}, {"G", Type::Scalar}}},
         {Kind::Constant3Vector,
@@ -583,7 +587,11 @@ namespace
         // ---- ポストプロセス（UE の Material Domain = Post Process）
         {Kind::SceneTexture, "Scene Texture", Type::Vector4, {{"UV", Type::Vector2}}},
         {Kind::ViewSize, "View Size", Type::Vector2, {}},
-        {Kind::SceneTexelSize, "Scene Texel Size", Type::Vector2, {}}};
+        {Kind::SceneTexelSize, "Scene Texel Size", Type::Vector2, {}},
+        {Kind::MoteTerrain, "Mote Terrain Field", Type::Scalar,
+         {{"UV", Type::Vector2}, {"Seed", Type::Scalar, {1}}, {"Scale", Type::Scalar, {4}}, {"Octaves", Type::Scalar, {5}}}},
+        {Kind::MoteStone, "Mote Stone Field", Type::Scalar,
+         {{"UV", Type::Vector2}, {"Seed", Type::Scalar, {1}}, {"Scale", Type::Scalar, {16}}, {"Density", Type::Scalar, {0.7f}}}}};
 
     constexpr std::span<const MaterialNodeDefinition> NodeDefinitions{NodeDefinitionTable};
 
@@ -3181,6 +3189,8 @@ const char* MaterialGraph::OutputPinInactiveReason(MaterialOutputPin pin, const 
         // UE と同じく、Post Process ドメインでは Emissive Color が画面の最終色になる
         return pin == Pin::Emissive ? nullptr : "Post Process ドメインでは Emissive Color だけを使います";
     }
+    if (pin >= Pin::Density)
+        return settings.IsField() ? nullptr : "Select the Field domain to use this output.";
     if (pin == Pin::ShadingStrength && settings.ShadingModel == 0)
     {
         return "Shading Model が Default Lit のときは使えません";

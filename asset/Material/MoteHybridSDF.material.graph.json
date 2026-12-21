@@ -1,0 +1,272 @@
+{
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":1290,\"y\":0}},\"node:30\":{\"location\":{\"x\":0,\"y\":0}},\"node:36\":{\"location\":{\"x\":0,\"y\":350}},\"node:38\":{\"location\":{\"x\":300,\"y\":350}},\"node:41\":{\"location\":{\"x\":920,\"y\":320}},\"node:46\":{\"location\":{\"x\":320,\"y\":640}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":-166.499984741210938,\"y\":-128.500015258789062},\"visible_rect\":{\"max\":{\"x\":2554.83349609375,\"y\":1694.7274169921875},\"min\":{\"x\":-1057.61181640625,\"y\":-815.5079345703125}},\"zoom\":0.156957387924194336}}",
+  "links" : 
+  [
+    {
+      "id" : 45,
+      "source" : 37,
+      "target" : 40
+    },
+    {
+      "id" : 49,
+      "source" : 37,
+      "target" : 48
+    },
+    {
+      "id" : 50,
+      "source" : 47,
+      "target" : 29
+    },
+    {
+      "id" : 51,
+      "source" : 39,
+      "target" : 43
+    },
+    {
+      "id" : 52,
+      "source" : 42,
+      "target" : 27
+    },
+    {
+      "id" : 53,
+      "source" : 31,
+      "target" : 2
+    },
+    {
+      "id" : 54,
+      "source" : 31,
+      "target" : 10
+    }
+  ],
+  "nodeNames" : 2,
+  "nodes" : 
+  [
+    {
+      "id" : 1,
+      "inputs" : 
+      [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29
+      ],
+      "kind" : "Material Output",
+      "name" : "Material Output",
+      "output" : 0,
+      "position" : 
+      [
+        1290.0,
+        0.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 30,
+      "inputs" : 
+      [
+        32,
+        33,
+        34,
+        35
+      ],
+      "kind" : "Mote Terrain Field",
+      "name" : "Mote Terrain Field",
+      "output" : 31,
+      "pinValues" : 
+      {
+        "2" : 4.0,
+        "3" : 4.0
+      },
+      "position" : 
+      [
+        0.0,
+        0.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 36,
+      "inputs" : [],
+      "kind" : "World Position",
+      "name" : "World Position",
+      "output" : 37,
+      "position" : 
+      [
+        0.0,
+        350.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 38,
+      "inputs" : 
+      [
+        40
+      ],
+      "kind" : "Length",
+      "name" : "Length",
+      "output" : 39,
+      "position" : 
+      [
+        300.0,
+        350.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 41,
+      "inputs" : 
+      [
+        43,
+        44
+      ],
+      "kind" : "Subtract",
+      "name" : "Subtract",
+      "output" : 42,
+      "pinValues" : 
+      {
+        "1" : 0.44999998807907104
+      },
+      "position" : 
+      [
+        920.0,
+        320.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 46,
+      "inputs" : 
+      [
+        48
+      ],
+      "kind" : "Normalize",
+      "name" : "Normalize",
+      "output" : 47,
+      "position" : 
+      [
+        320.0,
+        640.0
+      ],
+      "size" : 
+      [
+        260.0,
+        220.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : false,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "blendableLocation" : 0,
+    "cull" : -1,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : true,
+    "materialDomain" : 2,
+    "materialMode" : 0,
+    "postLensEffects" : true,
+    "realtimeDetail" : true,
+    "runtimeEvaluation" : true,
+    "shadingModel" : -1,
+    "shadowMode" : -1,
+    "solidSpace" : 0,
+    "surface" : -1
+  },
+  "version" : 1
+}
