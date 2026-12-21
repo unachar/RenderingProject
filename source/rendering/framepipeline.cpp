@@ -22,6 +22,38 @@
 #include "componentmanager.h"
 #include "editorvisibility.h"
 
+namespace
+{
+    // PS_SRV at both pass boundaries. Only a real raster update opens the write
+    // interval; a full-DXR or completely cached frame never invalidates the atlas.
+    struct ShadowAtlasWriteScope
+    {
+        ID3D12GraphicsCommandList* Commands;
+        ID3D12Resource* Atlas;
+        bool Writing = false;
+
+        void Begin()
+        {
+            if (!Writing && Atlas)
+            {
+                const auto b = CD3DX12_RESOURCE_BARRIER::Transition(Atlas,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                Commands->ResourceBarrier(1, &b);
+                Writing = true;
+            }
+        }
+        ~ShadowAtlasWriteScope()
+        {
+            if (Writing)
+            {
+                const auto b = CD3DX12_RESOURCE_BARRIER::Transition(Atlas,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                Commands->ResourceBarrier(1, &b);
+            }
+        }
+    };
+}
+
 void FramePipeline::Execute()
 {
     ID3D12GraphicsCommandList* commandList = GraphicsDevice::GetCommandList();
@@ -70,7 +102,9 @@ void FramePipeline::Execute()
             graph.AddPass(
                 "Shadow",
                 [shadowDepth, gpuScene](RenderGraph::PassBuilder& builder) {
-                    builder.Read(gpuScene).Write(shadowDepth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    // The pass owns a balanced internal DSV interval. Its contract with
+                    // subsequent consumers stays read-only even when no page is dirty.
+                    builder.Read(gpuScene).Write(shadowDepth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 },
                 [](ID3D12GraphicsCommandList* passCommandList) {
                     RenderProfiler::ScopedEvent profile("Shadow", passCommandList);
@@ -84,6 +118,7 @@ void FramePipeline::Execute()
                     {
                         return;
                     }
+                    ShadowAtlasWriteScope atlasWrite{passCommandList, importedShadow.Get()};
                     const UINT shadowLightCount = LightingResources::GetShadowLightCount();
                     for (UINT shadowIndex = 0; shadowIndex < shadowLightCount; ++shadowIndex)
                     {
@@ -91,6 +126,7 @@ void FramePipeline::Execute()
                         {
                             continue;
                         }
+                        atlasWrite.Begin();
                         if (LightingResources::UseStaticShadowCache(shadowIndex))
                         {
                             UINT stationarySlice = 0;
