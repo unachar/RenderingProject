@@ -129,7 +129,7 @@ HRESULT D3DCompileFromFile(const wchar_t*, const D3D_SHADER_MACRO* macros, int, 
 }
 struct Effects
 {
-    static inline MockHeap* s_Lights = &heap;
+    static inline BYTE* s_MappedLights = heap.bytes;
     static inline bool s_MegaLightsFog = false;
     @FOG@
     @STRIDE@
@@ -269,5 +269,8 @@ int main()
     sunById[36].SyncDirectionalLight = true;
     publish({2}, 0); // no selected sun
     publish({36}, 1, 1.98f); // 3.0 * deferred strength 0.6 * noon calibration 1.10
+    Effects::s_MappedLights = nullptr;
+    assert(Effects::UploadLights(1) == 0);
+    Effects::s_MappedLights = heap.bytes;
     puts("Fog sun selection, shadow ownership, camera filters, order, cap and upload stride passed");
 }
