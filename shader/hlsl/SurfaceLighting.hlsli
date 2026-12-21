@@ -1890,7 +1890,14 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
         ambient *= environmentScale;
     }
     // 昼間など月の放射照度が 0 のときは、月の方向や大気透過・雲レイマーチを一切評価しない。
-    float3 rawMoonIrradiance = VirtualMoonIrradiance();
+    float3 rawMoonIrradiance = 0.0f;
+#ifdef SHADER_RAYTRACING
+    // With no TLAS-backed moon visibility source, the moon is a sky disc only.
+    [branch] if (SceneRayFlags.y > .5f && SceneRayFlags.z > .5f)
+    {
+        rawMoonIrradiance = VirtualMoonIrradiance();
+    }
+#endif
     [branch] if (any(rawMoonIrradiance > 1e-6f))
     {
         float3 moonDirection = VirtualMoonDirection();
