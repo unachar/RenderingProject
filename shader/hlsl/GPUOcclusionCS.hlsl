@@ -1,6 +1,8 @@
 #include "GPUVisibilityCommon.hlsli"
 
-groupshared uint s_GroupStats[5];
+// A group has 64 lanes, so all five counts fit in one base-65 integer
+// (65^5 - 1 is less than 2^32). No carry can cross digit boundaries.
+groupshared uint s_PackedGroupStats;
 
 // AABB 全体を 1 ピクセル拡張して覆う。投影が不確かな場合は可視として扱う。
 bool ProjectBounds(GPUInstanceData instance, out float2 minimum, out float2 maximum, out float nearest)
@@ -105,9 +107,9 @@ void Reset(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 {
-    if (groupIndex < 5u)
+    if (groupIndex == 0u)
     {
-        s_GroupStats[groupIndex] = 0u;
+        s_PackedGroupStats = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -204,34 +206,29 @@ void main(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
         gResult[slot] = result;
     }
 
-    // Aggregate per-thread statistics in groupshared memory to reduce global atomic traffic by up to 64x.
+    // Accumulate the five 0/1 decisions with one shared atomic per opaque.
     uint unused;
     if (localTotal != 0u)
     {
-        InterlockedAdd(s_GroupStats[0], localTotal, unused);
-    }
-    if (localFrustumCulled != 0u)
-    {
-        InterlockedAdd(s_GroupStats[1], localFrustumCulled, unused);
-    }
-    if (localFrustumVisible != 0u)
-    {
-        InterlockedAdd(s_GroupStats[2], localFrustumVisible, unused);
-    }
-    if (localTested != 0u)
-    {
-        InterlockedAdd(s_GroupStats[3], localTested, unused);
-    }
-    if (localOccluded != 0u)
-    {
-        InterlockedAdd(s_GroupStats[4], localOccluded, unused);
+        const uint packed = localTotal + 65u * localFrustumCulled + 4225u * localFrustumVisible
+                            + 274625u * localTested + 17850625u * localOccluded;
+        InterlockedAdd(s_PackedGroupStats, packed, unused);
     }
 
     GroupMemoryBarrierWithGroupSync();
 
     [branch] if (groupIndex < 5u)
     {
-        const uint count = s_GroupStats[groupIndex];
+        const uint packed = s_PackedGroupStats;
+        uint count;
+        switch (groupIndex)
+        {
+        case 0u: count = packed % 65u; break;
+        case 1u: count = (packed / 65u) % 65u; break;
+        case 2u: count = (packed / 4225u) % 65u; break;
+        case 3u: count = (packed / 274625u) % 65u; break;
+        default: count = packed / 17850625u; break;
+        }
         if (count != 0u)
         {
             gStatistics.InterlockedAdd(groupIndex * 4u, count, unused);
