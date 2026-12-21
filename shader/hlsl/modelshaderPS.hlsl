@@ -301,6 +301,13 @@ float3 ComputeRefraction(SurfaceData surface, float3 position, float3 normal, fl
 
 static float g_PomForwardDepth = 0.0f;
 
+float4 FinishForwardLegacyColor(float4 baseColor, float4 emissionAO)
+{
+    baseColor.rgb = baseColor.rgb * emissionAO.a + emissionAO.rgb;
+    baseColor.rgb *= baseColor.a;
+    return baseColor;
+}
+
 float4 ShadeForward(in PSInput3D In, bool frontFace = true)
 {
     float3 glassIncident = -SurfaceViewDirectionCommon(In.WorldPos, CameraPos);
@@ -386,6 +393,13 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
 #endif
     baseColor.a = saturate(baseColor.a * MaterialAlpha);
     clip(baseColor.a - (1.0f / 255.0f));
+
+    // Draw-uniform: unlike an auto-class vertex ID this cannot split a derivative quad.
+    // Primary parallax depth, material graph and coverage are already final.
+    [branch] if (MaterialMode == 1 && ShaderClass == 10 && MaterialIsTransparent == 0)
+    {
+        return FinishForwardLegacyColor(baseColor, assetEmissionAO);
+    }
 
     float3 surfaceNormal = In.Normal * ((FlipNormal != 0) ? -1.0f : 1.0f);
     if (UseNormalMap != 0)
@@ -781,9 +795,7 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
         baseColor.rgb = directReflection + envReflection;
     }
 
-    baseColor.rgb = baseColor.rgb * assetEmissionAO.a + assetEmissionAO.rgb;
-    baseColor.rgb *= baseColor.a;
-    return baseColor;
+    return FinishForwardLegacyColor(baseColor, assetEmissionAO);
 }
 
 // ---------------------------------------------------------------------------------------------
