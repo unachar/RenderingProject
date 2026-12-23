@@ -46,3 +46,14 @@ if(TARGET geometrynodes_vulkan)
   target_compile_definitions(geometry_nodes_studio PRIVATE GEO_TOOL_IMGUI)
   target_link_libraries(geometry_nodes_studio geometrynodes_vulkan imgui_core)
 endif()
+if(TARGET imgui_core)
+  set(JSONCPP ${ROOT}/External/RTXNS/external/donut/thirdparty/jsoncpp)
+  add_executable(editor_ui_preview editor_ui_preview.cpp samplegraphs.cpp previewrenderer.cpp
+    ${ROOT}/source/editor/editorworkspace.cpp ${ROOT}/source/editor/editorpreferences.cpp
+    ${ROOT}/source/editor/profilerview.cpp ${ROOT}/source/editor/rendergraphview.cpp
+    ${ROOT}/source/editor/geometrynodeeditor.cpp ${ROOT}/source/editor/geometrynodecanvas.cpp ${ROOT}/source/editor/geometrynodepanels.cpp
+    ${JSONCPP}/src/lib_json/json_reader.cpp ${JSONCPP}/src/lib_json/json_value.cpp ${JSONCPP}/src/lib_json/json_writer.cpp)
+  target_include_directories(editor_ui_preview PRIVATE editor_stub ${ROOT}/source/rendering ${ROOT}/source/assets ${ROOT}/source/editor ${JSONCPP}/include ${JSONCPP}/src/lib_json)
+  target_compile_definitions(editor_ui_preview PRIVATE GEO_TOOL_IMGUI)
+  target_link_libraries(editor_ui_preview geometrynodes_vulkan imgui_core)
+endif()

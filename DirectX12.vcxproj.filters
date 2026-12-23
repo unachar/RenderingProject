@@ -1474,6 +1474,39 @@
     <DxcShader Include="shader\hlsl\GeometryNodesSurfaceSampleCS.hlsl">
       <Filter>shader\hlsl</Filter>
     </DxcShader>
+    <ClInclude Include="source\editor\editorsearch.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClInclude Include="source\editor\profilerview.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClCompile Include="source\editor\profilerview.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
+    <ClInclude Include="source\editor\rendergraphview.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClCompile Include="source\editor\rendergraphview.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
+    <ClInclude Include="source\editor\editorprofiler.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClCompile Include="source\editor\editorprofiler.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
+    <ClInclude Include="source\rendering\rendergraphsnapshot.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="source\rendering\rendergraphinspector.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
+    <ClCompile Include="source\rendering\rendergraphinspector.cpp">
+      <Filter>rendering</Filter>
+    </ClCompile>
+    <ClInclude Include="source\procedural\terrainnoisebatch.h">
+      <Filter>procedural</Filter>
+    </ClInclude>
     <ClCompile Include="source\procedural\proceduralscene.cpp">
       <Filter>procedural</Filter>
     </ClCompile>

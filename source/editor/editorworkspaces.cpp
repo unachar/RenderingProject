@@ -1,6 +1,7 @@
 ﻿#include "pch.h"
 #include "niagarawindow.h"
 #include "geometrynodewindow.h"
+#include "editorprofiler.h"
 #include "unacodespacewindow.h"
 #include "unablueprintwindow.h"
 #include "imguimanager.h"
@@ -95,6 +96,10 @@ void ImGuiManager::InitializeWorkspaces()
         registry.RegisterWindow({"preferences", "エディター設定", "エディター設定", &m_ShowPreferencesWindow,
                                  EditorShell::DrawPreferencesWindow, kSettings, "Editor Preferences"});
 
+        registry.RegisterWindow({"profiler", "プロファイラー", "プロファイラー", &EditorProfiler::s_Visible, EditorProfiler::Draw,
+                                 kDebug, "Profiler GPU CPU Timeline VRAM Memory Frame Time"});
+        registry.RegisterWindow({"render_graph", "Render Graph", "Render Graph", &EditorProfiler::s_GraphVisible,
+                                 EditorProfiler::DrawGraph, kDebug, "Render Graph Pass Barrier Resource Lifetime"});
         registry.RegisterWindow({"render_debug", "描画の概要", "描画概要", &m_ShowRenderDebugger,
                                  DrawRenderDebuggerWindow, kDebug, "Rendering Overview"});
         registry.RegisterWindow({"performance", "パフォーマンス", "パフォーマンス", &m_ShowPerformanceWindow,

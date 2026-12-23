@@ -1567,12 +1567,37 @@ void ImGuiManager::DrawHierarchyWindow()
     EntityID dropParent = g_kINVALID_ENTITY;
     bool reparentRequested = false;
     OutlinerFolderIndex folderIndex;
+    // キーボードでの移動先が無くならないよう、画面の上下に余裕を持たせる
+    const float listTop = ImGui::GetWindowPos().y;
+    const float listBottom = listTop + ImGui::GetWindowHeight();
+    const float offscreenMargin = textLineHeight * 24.0f;
     std::function<void(EntityID)> drawEntity = [&](EntityID entity) {
         if (drawn.test(entity))
         {
             return;
         }
         drawn.set(entity);
+        // 画面外の行は、場所だけを空ける（名前の組み立て・種類の判定・ウィジェットを省く）。
+        // 子を開いている行は、階層の線と字下げが要るので通常どおり作る
+        if (!anyFilterActive && m_RenamingEntity != entity && !ImGui::GetDragDropPayload())
+        {
+            const float rowTop = ImGui::GetCursorScreenPos().y;
+            if (rowTop + offscreenMargin < listTop || rowTop - offscreenMargin > listBottom)
+            {
+                ImGui::PushID(static_cast<int>(entity));
+                const auto offscreenChildren = children.find(entity);
+                const bool expanded = offscreenChildren != children.end() && !offscreenChildren->second.empty() &&
+                                      ImGui::TreeNodeGetOpen(ImGui::GetID("Entity"));
+                if (!expanded)
+                {
+                    visible.push_back(entity);
+                    ImGui::Dummy(ImVec2(0.0f, textLineHeight));
+                    ImGui::PopID();
+                    return;
+                }
+                ImGui::PopID();
+            }
+        }
         const char* displayName = GetEntityDisplayName(entity);
         if (entityFilter.IsActive() && !entityFilter.PassFilter(displayName) && m_RenamingEntity != entity)
         {

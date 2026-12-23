@@ -355,6 +355,7 @@ void ImGuiManager::DrawMaterialEditorWindow()
     ImGui::BeginChild("Properties", ImVec2(0, -ImGui::GetTextLineHeightWithSpacing()));
     MaterialAssetData editing = runtime.Editing;
     bool changed = false;
+    EditorPreferences::BeginSettings();
     if (EditorPreferences::SectionHeader("Surface", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::TextUnformatted("Shader: PBR");
@@ -403,7 +404,7 @@ void ImGuiManager::DrawMaterialEditorWindow()
         changed |= DrawTextureSlot("Normal", editing.Textures[1], true);
         changed |= ImGui::SliderFloat("Strength", &editing.NormalScale, 0, 8);
     }
-    if (EditorPreferences::SectionHeader("Parallax Occlusion Mapping"))
+    if (EditorPreferences::SectionHeader("Parallax Occlusion Mapping", EditorPreferences::DetailLevel::Advanced))
     {
         changed |= DrawTextureSlot("Height (POM)", editing.Textures[5], true);
         changed |= ImGui::SliderFloat("Parallax Depth", &editing.ParallaxDepth, 0.0f, 0.2f, "%.3f");
@@ -427,7 +428,7 @@ void ImGuiManager::DrawMaterialEditorWindow()
             }
         }
     }
-    if (EditorPreferences::SectionHeader("Ambient Occlusion"))
+    if (EditorPreferences::SectionHeader("Ambient Occlusion", EditorPreferences::DetailLevel::Advanced))
     {
         changed |= DrawTextureSlot("AO", editing.Textures[3]);
         changed |= ImGui::SliderFloat("AO Strength", &editing.AOStrength, 0, 1);
@@ -468,7 +469,7 @@ void ImGuiManager::DrawMaterialEditorWindow()
                 "ClearCoat=塗装の層 / Sheen=布の光沢 / Skin=肌の散乱 / Hair=髪のハイライト / Anisotropic=ヘアライン金属");
         }
     }
-    if (EditorPreferences::SectionHeader("Advanced"))
+    if (EditorPreferences::SectionHeader("Advanced", EditorPreferences::DetailLevel::Debug))
     {
         int cull = static_cast<int>(editing.Cull);
         if (ImGui::Combo("Cull Mode", &cull, "Back\0None\0Front\0"))
@@ -491,6 +492,7 @@ void ImGuiManager::DrawMaterialEditorWindow()
         ImGui::Text("Handle: %s", FormatAssetHandle(openMaterial).c_str());
         ImGui::Text("Runtime revision: %llu", runtime.Revision);
     }
+    EditorPreferences::EndSettings();
     const bool opticsChanged =
         MaterialOpticsUI::Draw(editing.IOR, editing.Transmission, editing.Roughness, editing.TransmissionRoughness,
                                editing.Thickness, editing.AbsorptionCoefficient.data());

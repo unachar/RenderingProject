@@ -21,6 +21,7 @@
 #include "editorqol.h"
 #include "backgroundtasks.h"
 #include "assetthumbnailmanager.h"
+#include "editorsearch.h"
 #include <unordered_map>
 #include <fstream>
 #include <filesystem>
@@ -32,6 +33,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -62,6 +64,8 @@ namespace
         std::string SearchKey; // 小文字化した検索対象
         std::function<void()> Run;
         bool Enabled = true;
+        std::string LabelKey; // 小文字化した Label
+        bool Content = false; // オブジェクト・アセット。検索語を入れたときだけ候補に出す
     };
 
     struct PaletteState
@@ -77,7 +81,50 @@ namespace
         std::vector<std::string> Recent;
     };
 
+    // アセットの一覧。フォルダーの走査は別スレッドで行い、終わったものから候補に加える
+    struct AssetIndex
+    {
+        std::future<std::vector<std::filesystem::path>> Worker;
+        std::vector<std::filesystem::path> Paths;
+        double ScannedAt = -1.0;
+
+        void Request()
+        {
+            if (Worker.valid() || (ScannedAt >= 0.0 && ImGui::GetTime() - ScannedAt < 30.0))
+            {
+                return;
+            }
+            Worker = std::async(std::launch::async, [] {
+                std::vector<std::filesystem::path> found;
+                std::error_code error;
+                std::filesystem::recursive_directory_iterator it("asset", std::filesystem::directory_options::skip_permission_denied, error);
+                for (const std::filesystem::recursive_directory_iterator end; !error && it != end; it.increment(error))
+                {
+                    std::error_code status;
+                    if (it->is_regular_file(status) && found.size() < 50000)
+                    {
+                        found.push_back(it->path());
+                    }
+                }
+                return found;
+            });
+        }
+        bool Poll()
+        {
+            if (!Worker.valid() || Worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            {
+                return false;
+            }
+            Paths = Worker.get();
+            ScannedAt = ImGui::GetTime();
+            return true;
+        }
+    };
+
+    constexpr const char* kObjectCategory = "オブジェクト";
+    constexpr const char* kAssetCategory = "アセット";
     PaletteState g_Palette;
+    AssetIndex g_AssetIndex;
     std::function<void()> g_DeferredCommand;
 
     // ------------------------------------------------------------------ その他の状態
@@ -830,6 +877,42 @@ void EditorShell::ToggleShortcutHelp()
     g_ShowShortcuts = !g_ShowShortcuts;
 }
 
+namespace
+{
+    void AddContentCommands(std::vector<PaletteCommand>& out)
+    {
+        const auto add = [&](const char* category, std::string label, std::string hint, std::function<void()> run) {
+            PaletteCommand command;
+            command.Category = category;
+            command.LabelKey = ToLowerAscii(label.c_str());
+            command.SearchKey = ToLowerAscii((command.Category + " " + label + " " + hint).c_str());
+            command.Label = std::move(label);
+            command.Shortcut = std::move(hint);
+            command.Run = std::move(run);
+            command.Content = true;
+            out.push_back(std::move(command));
+        };
+        for (const EntityID entity : ComponentManager::GetDenseEntities<NameComponent>())
+        {
+            const auto& name = ComponentManager::GetComponentUnchecked<NameComponent>(entity);
+            const auto reference = Registry::GetEntityRef(entity);
+            add(kObjectCategory, name.Name, name.EditorFolder, [reference] {
+                if (Registry::IsCurrent(reference))
+                {
+                    EditorShell::SelectAndFocus(reference.Id);
+                }
+            });
+        }
+        for (const auto& path : g_AssetIndex.Paths)
+        {
+            const auto file = path.filename().u8string();
+            const auto folder = path.parent_path().generic_u8string();
+            add(kAssetCategory, std::string(file.begin(), file.end()), std::string(folder.begin(), folder.end()),
+                [path] { EditorShell::OpenAsset(path); });
+        }
+    }
+}
+
 void EditorShell::OpenCommandPalette()
 {
     auto& palette = g_Palette;
@@ -841,6 +924,19 @@ void EditorShell::OpenCommandPalette()
     palette.Commands.clear();
 
     BuildCommandList(&palette.Commands);
+    g_AssetIndex.Request();
+    AddContentCommands(palette.Commands);
+}
+
+void EditorShell::SelectAndFocus(uint32_t entity)
+{
+    ImGuiManager::SelectEntity(entity);
+    EditorSceneNavigation::FocusOn(entity);
+}
+
+void EditorShell::OpenAsset(const std::filesystem::path& path)
+{
+    ImGuiManager::OpenAssetItem(path);
 }
 
 // 型（PaletteCommand）は無名名前空間にあるので、ヘッダーには void* で宣言している
@@ -861,6 +957,7 @@ void EditorShell::BuildCommandList(void* output)
             command.Shortcut = user->second;
         }
         command.SearchKey = ToLowerAscii((command.Category + " " + command.Label + " " + command.Shortcut).c_str());
+        command.LabelKey = ToLowerAscii(command.Label.c_str());
         command.Run = std::move(run);
         command.Enabled = enabled;
         out.push_back(std::move(command));
@@ -952,6 +1049,12 @@ void EditorShell::BuildCommandList(void* output)
     add("視点", "下", "Ctrl+Num 7", [] { SetViewDirection(0.0f, 1.0f, 0.0f); });
     add("表示", "ライト可視化 切り替え", "",
         [] { ImGuiManager::m_ShowLightDebug = !ImGuiManager::m_ShowLightDebug; });
+    for (int i = 0; i < static_cast<int>(EditorPreferences::DetailLevel::Count); ++i)
+    {
+        const auto level = static_cast<EditorPreferences::DetailLevel>(i);
+        add("表示", std::string("設定の細かさ: ") + EditorPreferences::DetailLevelName(level), "",
+            [level] { EditorPreferences::Get().Detail = level; }, level != EditorPreferences::Get().Detail);
+    }
     add("表示", "ツールバー 切り替え", "",
         [] { EditorPreferences::Get().ShowToolbar = !EditorPreferences::Get().ShowToolbar; });
     add("表示", "ステータスバー 切り替え", "",
@@ -1031,54 +1134,46 @@ namespace
     {
         auto& palette = g_Palette;
         palette.Filtered.clear();
-        const std::string query = ToLowerAscii(palette.Query);
-        std::vector<std::string> tokens;
-        size_t start = 0;
-        while (start < query.size())
+        // 先頭の記号で範囲を絞れる：> コマンド、@ オブジェクト、# アセット
+        std::string query = ToLowerAscii(palette.Query);
+        const char scope = query.empty() ? '\0' : query.front();
+        const bool scoped = scope == '>' || scope == '@' || scope == '#';
+        if (scoped)
         {
-            const size_t end = query.find(' ', start);
-            const std::string token = query.substr(start, end == std::string::npos ? std::string::npos : end - start);
-            if (!token.empty())
-            {
-                tokens.push_back(token);
-            }
-            if (end == std::string::npos)
-            {
-                break;
-            }
-            start = end + 1;
+            query.erase(0, 1);
         }
+        const bool blank = query.find_first_not_of(' ') == std::string::npos;
 
-        std::vector<std::pair<int, int>> scored; // (score, index)
+        std::vector<std::pair<int, int>> scored; // (score, index)。小さいほど上
         for (int i = 0; i < static_cast<int>(palette.Commands.size()); ++i)
         {
             const auto& command = palette.Commands[i];
-            int score = 0;
-            bool match = true;
-            for (const auto& token : tokens)
-            {
-                const size_t found = command.SearchKey.find(token);
-                if (found == std::string::npos)
-                {
-                    match = false;
-                    break;
-                }
-                const std::string labelLower = ToLowerAscii(command.Label.c_str());
-                const size_t inLabel = labelLower.find(token);
-                score += inLabel == 0 ? 0 : (inLabel != std::string::npos ? 10 + static_cast<int>(inLabel) : 60);
-            }
-            if (!match)
+            if (command.Content ? (scope == '>' || (blank && !scoped)) : (scope == '@' || scope == '#'))
             {
                 continue;
             }
+            if (command.Content && scoped && (scope == '@') != (command.Category == kObjectCategory))
+            {
+                continue;
+            }
+            const int match = EditorSearch::Match(query, command.LabelKey, command.SearchKey);
+            if (match < 0)
+            {
+                continue;
+            }
+            int score = -match;
             const auto recent = std::find(palette.Recent.begin(), palette.Recent.end(), command.Label);
             if (recent != palette.Recent.end())
             {
-                score -= 100 - static_cast<int>(recent - palette.Recent.begin());
+                score -= 300 - static_cast<int>(recent - palette.Recent.begin());
             }
             if (!command.Enabled)
             {
-                score += 200;
+                score += 2000;
+            }
+            if (command.Content && !scoped)
+            {
+                score += 100; // 同じくらい一致するなら、操作を先に出す
             }
             scored.emplace_back(score, i);
         }
@@ -1125,6 +1220,12 @@ namespace
         {
             return;
         }
+        if (g_AssetIndex.Poll())
+        {
+            std::erase_if(palette.Commands, [](const PaletteCommand& command) { return command.Content; });
+            AddContentCommands(palette.Commands);
+            palette.LastQuery = "\x01"; // 走査が終わったので、同じ検索語で絞り込み直す
+        }
         if (palette.LastQuery != palette.Query)
         {
             RefilterPalette();
@@ -1156,7 +1257,7 @@ namespace
             }
             ImGui::SetNextItemWidth(-1.0f);
             const bool enter = ImGui::InputTextWithHint(
-                "##Query", "コマンドを検索（例: ライト / 保存 / テーマ / 正面）", palette.Query, sizeof(palette.Query),
+                "##Query", "操作・オブジェクト・アセットを検索（例: 保存、ライト、岩.geograph）", palette.Query, sizeof(palette.Query),
                 ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory, PaletteInputCallback);
             if (palette.LastQuery != palette.Query)
             {
@@ -1174,7 +1275,7 @@ namespace
             ImGui::BeginChild("##PaletteResults", ImVec2(0.0f, visibleRows * rowHeight), ImGuiChildFlags_None);
             if (count == 0)
             {
-                ImGui::TextDisabled("一致するコマンドがありません");
+                ImGui::TextDisabled("見つかりません。別の言葉か、短い言葉で試してください");
             }
             ImGuiListClipper clipper;
             clipper.Begin(count, rowHeight);
@@ -1226,7 +1327,7 @@ namespace
             }
             palette.ScrollToSelected = false;
             ImGui::EndChild();
-            ImGui::TextDisabled("↑↓ 選択   Enter 実行   Esc 閉じる   %d 件", count);
+            ImGui::TextDisabled("↑↓ 選択   Enter 実行   Esc 閉じる   |   > 操作だけ   @ オブジェクト   # アセット   |   %d 件", count);
 
             if (enter && count > 0)
             {

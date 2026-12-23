@@ -120,6 +120,15 @@ namespace EditorPreferences
         bool ShowInGameView = false;    // ゲームビュー（エディター表示を隠す）でも描く
     };
 
+    // 表示する設定の細かさ。隠した項目の値は変わらず、検索（F3）からはいつでも開ける
+    enum class DetailLevel : int
+    {
+        Basic = 0, // 普段の制作で使うものだけ
+        Advanced,  // 品質・性能の調整も含める（既定）
+        Debug,     // 計測・検証用もすべて
+        Count
+    };
+
     struct SnapSettings
     {
         bool Translate = false;
@@ -164,6 +173,7 @@ namespace EditorPreferences
         std::string AssetRecent;         // '|' 区切り、新しい順
 
         int UndoLimit = 30;
+        DetailLevel Detail = DetailLevel::Advanced;
         SnapSettings Snap;
         CodeEditorSettings CodeEditor;
         GizmoSettings Gizmos;
@@ -217,6 +227,13 @@ namespace EditorPreferences
     // 引数と戻り値は ImGui::CollapsingHeader と同じ。
     bool SectionHeader(const char* label, ImGuiTreeNodeFlags flags = 0);
     bool SectionHeader(const char* label, bool* visible, ImGuiTreeNodeFlags flags = 0);
+    // この細かさより詳しい設定なら、見出しごと出さない。隠した数は EndSettings が末尾に案内する
+    bool SectionHeader(const char* label, DetailLevel level, ImGuiTreeNodeFlags flags = 0);
+    const char* DetailLevelName(DetailLevel level);
+    void DrawDetailLevelControl(); // 「基本 / 詳細 / デバッグ」の切り替え
+    // 細かさで項目を隠すパネルの先頭と末尾で呼ぶ。隠した見出しがあれば、件数と表示するボタンを末尾に出す
+    void BeginSettings();
+    void EndSettings();
     // 「ラベル | 値」の行で、ラベル列に使う幅。行の残り幅から決める
     float PropertyLabelWidth(float availableWidth);
 

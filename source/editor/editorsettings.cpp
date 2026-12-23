@@ -434,6 +434,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
         return;
     }
 
+    EditorPreferences::BeginSettings();
     if (EditorPreferences::SectionHeader("システム", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::TextUnformatted("レンダリング API: DirectX 12");
@@ -464,11 +465,14 @@ void ImGuiManager::DrawProjectSettingsWindow()
         ImGui::EndDisabled();
         ImGui::Checkbox("レイトレーシング反射", &rays.Reflections);
         ImGui::Checkbox("ノイズ除去を使用", &rays.Denoise);
-        ImGui::Checkbox("NRDの時間・安定化設定を固定", &rays.StableNrdProfile);
-        ImGui::Checkbox("GI・影・反射の低偏差サンプリング", &rays.StableSampling);
+        if (EditorPreferences::Get().Detail >= EditorPreferences::DetailLevel::Advanced)
+        {
+            ImGui::Checkbox("NRDの時間・安定化設定を固定", &rays.StableNrdProfile);
+            ImGui::Checkbox("GI・影・反射の低偏差サンプリング", &rays.StableSampling);
+        }
         ImGui::Checkbox("ニューラル補助で影・反射レイを削減", &rays.NeuralRaySampling);
         ImGui::SetItemTooltip("面積のあるローカルライトの影と、履歴が安定した粗い面の反射に適用します。");
-        if (ImGui::TreeNode("加速構造 (BLAS)"))
+        if (EditorPreferences::Get().Detail == EditorPreferences::DetailLevel::Debug && ImGui::TreeNode("加速構造 (BLAS)"))
         {
             ImGui::Checkbox("RTX Mega Geometry を使用", &rays.MegaGeometry);
             if (!Raytracing::IsMegaGeometrySupported())
@@ -580,7 +584,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
         ImGui::SliderFloat("露光", &m_Exposure, 0.01f, 10.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
     }
 
-    if (EditorPreferences::SectionHeader("Advanced GPU", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("Advanced GPU", EditorPreferences::DetailLevel::Debug, ImGuiTreeNodeFlags_DefaultOpen))
     {
         bool meshShaders = RendererSettings::GetMeshShadersEnabled();
         ImGui::BeginDisabled(!MeshShaderPipeline::IsAvailable());
@@ -1287,7 +1291,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
         ImGui::EndDisabled();
     }
 
-    if (EditorPreferences::SectionHeader("照明予算", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("照明予算", EditorPreferences::DetailLevel::Advanced, ImGuiTreeNodeFlags_DefaultOpen))
     {
         int screenBudget = RendererSettings::GetScreenLightBudget();
         if (ImGui::SliderInt("画面内 Physical Light", &screenBudget, 1, 32))
@@ -1351,7 +1355,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
             "ライトは GPU 上でタイル別 instance list と volumetric shaft list に圧縮され、ピクセル当たりの評価数はタイル重複予算を超えません。");
     }
 
-    if (EditorPreferences::SectionHeader("IES配光", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("IES配光", EditorPreferences::DetailLevel::Advanced, ImGuiTreeNodeFlags_DefaultOpen))
     {
         bool iesEnabled = RendererSettings::GetIesProfilesEnabled();
         if (ImGui::Checkbox("IESプロファイルを有効化", &iesEnabled))
@@ -1554,7 +1558,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
         }
     }
 
-    if (EditorPreferences::SectionHeader("Local Height Fog", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("Local Height Fog", EditorPreferences::DetailLevel::Advanced, ImGuiTreeNodeFlags_DefaultOpen))
     {
         if (ImGui::Button("Height Fog を追加"))
         {
@@ -1615,6 +1619,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
             "最大16個の局所フォグを1つの定数バッファにまとめて処理します。複数配置時も描画パスは増えません。");
     }
 
+    EditorPreferences::EndSettings();
     ImGui::End();
 }
 

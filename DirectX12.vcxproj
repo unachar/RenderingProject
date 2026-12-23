@@ -1129,6 +1129,21 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <DxcShader Include="shader\hlsl\GeometryNodesSurfaceSampleCS.hlsl">
       <ShaderType>Compute</ShaderType>
     </DxcShader>
+    <ClInclude Include="source\editor\editorsearch.h" />
+    <ClInclude Include="source\editor\profilerview.h" />
+    <ClCompile Include="source\editor\profilerview.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\editor\rendergraphview.h" />
+    <ClCompile Include="source\editor\rendergraphview.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\editor\editorprofiler.h" />
+    <ClCompile Include="source\editor\editorprofiler.cpp" />
+    <ClInclude Include="source\rendering\rendergraphsnapshot.h" />
+    <ClInclude Include="source\rendering\rendergraphinspector.h" />
+    <ClCompile Include="source\rendering\rendergraphinspector.cpp" />
+    <ClInclude Include="source\procedural\terrainnoisebatch.h" />
     <ClCompile Include="source\procedural\proceduralscene.cpp" />
     <ClInclude Include="source\procedural\proceduralscene.h" />
     <ClCompile Include="source\rendering\raytracing.cpp" />

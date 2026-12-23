@@ -87,6 +87,10 @@
     <UnityBuildExclusion Include="source\procedural\geometrygraphruntime.cpp" />
     <UnityBuildExclusion Include="source\rendering\proceduralinstances.cpp" />
     <UnityBuildExclusion Include="source\rendering\geometrygpudevice.cpp" />
+    <UnityBuildExclusion Include="source\editor\profilerview.cpp" />
+    <UnityBuildExclusion Include="source\editor\rendergraphview.cpp" />
+    <UnityBuildExclusion Include="source\editor\editorprofiler.cpp" />
+    <UnityBuildExclusion Include="source\rendering\rendergraphinspector.cpp" />
   </ItemGroup>
   <Target Name="ExcludeFilesFromUnityBuild" BeforeTargets="CreateUnityFiles" Condition="'@(UnityBuildExclusion)' != ''">
     <ItemGroup>

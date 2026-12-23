@@ -214,6 +214,7 @@ class EditorWorkspaceManager
     void SaveLayoutLibrary();
     // レイアウト改訂（既定の配置を変えたとき）に、旧配置をライブラリへ退避してから新しい既定に置き換える
     void MigrateDefaultLayout();
+    void AddMissingWorkspaces();
     std::string DisplayedLayoutName() const;
     void CaptureActive();
     void ApplyActive();

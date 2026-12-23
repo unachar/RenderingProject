@@ -356,6 +356,7 @@ namespace EditorPreferences
             out << "viewport_stats_v2=" << (s.ShowViewportStats ? 1 : 0) << "\n";
             out << "outliner_type=" << (s.ShowOutlinerTypeColumn ? 1 : 0) << "\n";
             out << "undo_limit=" << s.UndoLimit << "\n";
+            out << "detail_level=" << static_cast<int>(s.Detail) << "\n";
             out << "viewport_axis=" << (s.ShowViewportAxis ? 1 : 0) << "\n";
             out << "viewport_speed=" << (s.ShowViewportSpeed ? 1 : 0) << "\n";
             out << "viewport_view_mode=" << static_cast<int>(s.ViewportViewMode) << "\n";
@@ -405,6 +406,7 @@ namespace EditorPreferences
             s.Rounding = std::clamp(s.Rounding, 0.0f, 8.0f);
             s.FontSize = std::clamp(s.FontSize, 12.0f, 24.0f);
             s.UndoLimit = std::clamp(s.UndoLimit, 5, 200);
+            s.Detail = static_cast<DetailLevel>(std::clamp(static_cast<int>(s.Detail), 0, static_cast<int>(DetailLevel::Count) - 1));
             if (static_cast<int>(s.ViewportViewMode) < 0 || s.ViewportViewMode >= ViewMode::Count)
             {
                 s.ViewportViewMode = ViewMode::Lit;
@@ -602,6 +604,8 @@ namespace EditorPreferences
                     s.ShowOutlinerTypeColumn = ParseBool(value);
                 else if (key == "undo_limit")
                     s.UndoLimit = atoi(value.c_str());
+                else if (key == "detail_level")
+                    s.Detail = static_cast<DetailLevel>(atoi(value.c_str()));
                 else if (key == "snap_t")
                     s.Snap.Translate = ParseBool(value);
                 else if (key == "snap_r")
@@ -899,6 +903,81 @@ namespace EditorPreferences
         return open;
     }
 
+    namespace
+    {
+        int g_HiddenSections = 0;
+        DetailLevel g_HiddenLevel = DetailLevel::Basic; // 隠した中で最も浅いもの
+    }
+
+    const char* DetailLevelName(DetailLevel level)
+    {
+        switch (level)
+        {
+            case DetailLevel::Basic:
+                return "基本";
+            case DetailLevel::Advanced:
+                return "詳細";
+            default:
+                return "デバッグ";
+        }
+    }
+
+    bool SectionHeader(const char* label, DetailLevel level, ImGuiTreeNodeFlags flags)
+    {
+        if (level > g_Settings.Detail)
+        {
+            g_HiddenLevel = g_HiddenSections == 0 ? level : (std::min)(g_HiddenLevel, level);
+            ++g_HiddenSections;
+            return false;
+        }
+        return SectionHeader(label, flags);
+    }
+
+    void BeginSettings()
+    {
+        g_HiddenSections = 0;
+        DrawDetailLevelControl();
+    }
+
+    void EndSettings()
+    {
+        if (g_HiddenSections == 0)
+        {
+            return;
+        }
+        ImGui::Spacing();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("ほかに %d 件の設定があります", g_HiddenSections);
+        ImGui::SameLine();
+        const std::string label = std::string("「") + DetailLevelName(g_HiddenLevel) + "」まで表示";
+        if (ImGui::SmallButton(label.c_str()))
+        {
+            g_Settings.Detail = g_HiddenLevel;
+        }
+        g_HiddenSections = 0;
+    }
+
+    void DrawDetailLevelControl()
+    {
+        ImGui::SetNextItemWidth(ImGui::CalcTextSize("表示: デバッグ").x + ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2);
+        const std::string preview = std::string("表示: ") + DetailLevelName(g_Settings.Detail);
+        if (ImGui::BeginCombo("##DetailLevel", preview.c_str()))
+        {
+            static constexpr const char* kSummaries[] = {"普段の制作で使う設定だけ", "品質と性能の調整も含める", "計測と検証用もすべて"};
+            for (int i = 0; i < static_cast<int>(DetailLevel::Count); ++i)
+            {
+                const auto level = static_cast<DetailLevel>(i);
+                if (ImGui::Selectable(DetailLevelName(level), level == g_Settings.Detail))
+                {
+                    g_Settings.Detail = level;
+                }
+                ImGui::SetItemTooltip("%s", kSummaries[i]);
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("設定パネルに出す項目の細かさ。隠した項目の値は変わりません");
+    }
+
     float PropertyLabelWidth(float availableWidth)
     {
         // 狭いパネルでも値の欄が残るよう、ラベルは最大 40% まで。広いパネルでは読みやすい幅で止める
@@ -1124,6 +1203,10 @@ namespace EditorPreferences
             if (ImGui::BeginTabItem("編集"))
             {
                 ImGui::SetNextItemWidth(220.0f);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("設定の細かさ");
+                ImGui::SameLine();
+                DrawDetailLevelControl();
                 ImGui::SliderInt("元に戻す回数", &s.UndoLimit, 5, 200, "%d 回", ImGuiSliderFlags_AlwaysClamp);
                 ImGui::SetItemTooltip("多くするとメモリ使用量が増えます（各ステップはコンポーネントのスナップショット）");
                 ImGui::SeparatorText("スナップ（Ctrl を押している間は反転）");

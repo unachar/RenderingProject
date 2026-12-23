@@ -20,7 +20,8 @@ namespace
     constexpr size_t MaxLayoutNameBytes = 60;
     // 既定の配置の改訂番号。上げると、"Layout" ワークスペースの配置を新しい既定へ移行する（旧配置はライブラリへ退避）
     //  3: 既定を「スタジオ」（左アウトライナー / 右インスペクター / 下コンテンツ・ログ）に変更
-    constexpr int kDefaultLayoutRevision = 3;
+    //  4: 作業別の 11 ワークスペースにした。既存のワークスペースと配置は変えず、足りないものだけを追加する
+    constexpr int kDefaultLayoutRevision = 4;
     constexpr const char* kPresetKeyPrefix = "preset:";
     constexpr const char* kUserKeyPrefix = "user:";
     constexpr const char* kLayoutPopupId = "##LayoutMenuPopup";
@@ -82,9 +83,18 @@ namespace
               {"inspector", Right},
               {"render_settings", RightBottom},
               {"console", Bottom}}},
-            {"shading", "シェーディング", "マテリアルグラフとビューポートを並べる", kPurposeCategory, 0.32f, 0.22f, 0.26f,
-             0.5f, 0.5f,
-             {{"material", Center}, {"scene", Left}, {"inspector", Right}, {"assets", Bottom}, {"console", Bottom}}},
+            {"modeling", "モデリング", "広いビューポートと、形状・配置の詳細", kPurposeCategory, 0.17f, 0.24f, 0.24f, 0.5f, 0.5f,
+             {{"scene", Center}, {"hierarchy", Left}, {"inspector", Right}, {"history", RightBottom}, {"assets", Bottom}}},
+            {"geometry", "ジオメトリノード", "上に結果、下にノード。右で値を調整", kPurposeCategory, 0.0f, 0.22f, 0.56f, 0.5f, 0.42f,
+             {{"scene", Center}, {"hierarchy", Right}, {"inspector", RightBottom}, {"geometry_nodes", Bottom}, {"assets", Bottom}}},
+            {"shading", "マテリアル", "マテリアルグラフとビューポートを並べる", kPurposeCategory, 0.32f, 0.22f, 0.26f, 0.5f, 0.5f,
+             {{"material", Center}, {"scene", Left}, {"inspector", Right}, {"assets", Bottom}, {"textures", Bottom}, {"console", Bottom}}},
+            {"lighting", "ライティング", "ライトの一覧と、影・反射・露光の設定", kPurposeCategory, 0.18f, 0.25f, 0.0f, 0.5f, 0.5f,
+             {{"scene", Center}, {"hierarchy", Left}, {"inspector", Right}, {"raytracing", RightBottom}, {"render_settings", RightBottom}}},
+            {"world", "ワールド", "空・雲・大気・天候を、風景を見ながら調整", kPurposeCategory, 0.0f, 0.27f, 0.0f, 0.5f, 0.55f,
+             {{"scene", Center}, {"atmosphere", Right}, {"clouds", RightBottom}, {"science_settings", RightBottom}}},
+            {"terrain", "地形・惑星", "地形と惑星の生成設定", kPurposeCategory, 0.17f, 0.27f, 0.30f, 0.5f, 0.55f,
+             {{"scene", Center}, {"hierarchy", Left}, {"procedural", Right}, {"inspector", RightBottom}, {"geometry_nodes", Bottom}, {"procedural_studio", Bottom}}},
             {"animation", "アニメーション", "プレビューとタイムラインを同時に見る", kPurposeCategory, 0.17f, 0.24f, 0.32f,
              0.5f, 0.5f,
              {{"scene", Center},
@@ -92,15 +102,15 @@ namespace
               {"inspector", Right},
               {"animation", RightBottom},
               {"sequencer", Bottom}}},
+            {"vfx", "VFX", "パーティクルのグラフと、シーンでの見え方", kPurposeCategory, 0.36f, 0.0f, 0.22f, 0.62f, 0.5f,
+             {{"niagara", Center}, {"scene", Left}, {"inspector", LeftBottom}, {"assets", Bottom}, {"console", Bottom}}},
+            {"rendering", "レンダリング", "画質の設定と、バッファーの確認", kPurposeCategory, 0.0f, 0.27f, 0.28f, 0.5f, 0.6f,
+             {{"scene", Center}, {"render_settings", Right}, {"project_settings", Right}, {"raytracing", RightBottom}, {"gbuffer", Bottom}, {"render_debug", Bottom}}},
+            {"profiling", "プロファイリング", "時間・メモリ・Render Graph を並べて原因を探す", kPurposeCategory, 0.34f, 0.0f, 0.46f, 0.62f, 0.5f,
+             {{"profiler", Center}, {"scene", Left}, {"performance", LeftBottom}, {"render_graph", Bottom}, {"gpu_driven", Bottom}, {"virtual_geometry", Bottom}, {"asset_streaming", Bottom}}},
             {"sequencer", "シーケンサー", "カット編集向けの広いタイムライン", kPurposeCategory, 0.17f, 0.23f, 0.36f, 0.5f,
              0.5f,
              {{"scene", Center}, {"hierarchy", Left}, {"inspector", Right}, {"sequencer", Bottom}, {"assets", Bottom}}},
-            {"rendering", "レンダリング", "描画設定と計測を一画面に", kPurposeCategory, 0.20f, 0.26f, 0.26f, 0.5f, 0.5f,
-             {{"scene", Center},
-              {"render_debug", Left},
-              {"render_settings", Right},
-              {"performance", Bottom},
-              {"gbuffer", Bottom}}},
             {"procedural", "プロシージャル", "生成グラフとパラメーター", kPurposeCategory, 0.20f, 0.26f, 0.24f, 0.5f, 0.5f,
              {{"procedural_studio", Center}, {"textures", Left}, {"procedural", Right}, {"console", Bottom}}},
         };
@@ -119,28 +129,40 @@ namespace
         return nullptr;
     }
 
-    // ワークスペースの種類ごとの初期レイアウト
+    // 作業の順に並べる。Preset は保存キー（変更しない。Shading などは以前の版から使っている名前）
+    struct WorkspaceKind
+    {
+        const char* Preset;
+        const char* Name;
+        const char* Layout;
+        const char* OldName; // 以前の版の既定名。利用者が変えていなければ、新しい名前に置き換える
+    };
+    constexpr WorkspaceKind kWorkspaceKinds[] = {
+        {"Layout", "シーン", "studio", "Layout"},
+        {"Modeling", "モデリング", "modeling", nullptr},
+        {"Geometry", "ジオメトリノード", "geometry", nullptr},
+        {"Shading", "マテリアル", "shading", "Shading"},
+        {"Lighting", "ライティング", "lighting", nullptr},
+        {"World", "ワールド", "world", nullptr},
+        {"Terrain", "地形・惑星", "terrain", nullptr},
+        {"Animation", "アニメーション", "animation", "Animation"},
+        {"Vfx", "VFX", "vfx", nullptr},
+        {"Rendering", "レンダリング", "rendering", "Rendering"},
+        {"Profiling", "プロファイリング", "profiling", nullptr},
+        // 以前の版で作られたもの。新しくは作らない
+        {"Sequencer", "シーケンサー", "sequencer", "Sequencer"},
+        {"Procedural", "プロシージャル", "procedural", "Procedural"},
+    };
+    constexpr size_t kStandardWorkspaces = 11;
+
     const char* DefaultPresetFor(const std::string& workspacePreset)
     {
-        if (workspacePreset == "Shading")
+        for (const auto& kind : kWorkspaceKinds)
         {
-            return "shading";
-        }
-        if (workspacePreset == "Animation")
-        {
-            return "animation";
-        }
-        if (workspacePreset == "Sequencer")
-        {
-            return "sequencer";
-        }
-        if (workspacePreset == "Rendering")
-        {
-            return "rendering";
-        }
-        if (workspacePreset == "Procedural")
-        {
-            return "procedural";
+            if (workspacePreset == kind.Preset)
+            {
+                return kind.Layout;
+            }
         }
         return kDefaultPresetId;
     }
@@ -892,9 +914,9 @@ void EditorWorkspaceManager::Initialize(bool persistent)
         ApplyActive();
         return;
     }
-    for (const char* preset : {"Layout", "Shading", "Animation", "Sequencer", "Rendering", "Procedural"})
+    for (size_t i = 0; i < kStandardWorkspaces; ++i)
     {
-        m_Workspaces.push_back(MakeWorkspace(preset, preset));
+        m_Workspaces.push_back(MakeWorkspace(kWorkspaceKinds[i].Name, kWorkspaceKinds[i].Preset));
     }
     m_LayoutRevision = kDefaultLayoutRevision;
 
@@ -908,9 +930,13 @@ void EditorWorkspaceManager::MigrateDefaultLayout()
     {
         return;
     }
+    if (m_LayoutRevision < 4)
+    {
+        AddMissingWorkspaces();
+    }
     for (auto& workspace : m_Workspaces)
     {
-        if (workspace.Preset != "Layout")
+        if (m_LayoutRevision >= 3 || workspace.Preset != "Layout")
         {
             continue;
         }
@@ -931,6 +957,40 @@ void EditorWorkspaceManager::MigrateDefaultLayout()
     m_LayoutRevision = kDefaultLayoutRevision;
     m_ForceSave = true;
     SaveLayoutLibrary();
+}
+
+void EditorWorkspaceManager::AddMissingWorkspaces()
+{
+    const std::string activeId = m_Active < m_Workspaces.size() ? m_Workspaces[m_Active].Id : std::string();
+    size_t insertAt = 0;
+    for (size_t i = 0; i < std::size(kWorkspaceKinds); ++i)
+    {
+        const auto& kind = kWorkspaceKinds[i];
+        const auto existing = std::find_if(m_Workspaces.begin(), m_Workspaces.end(), [&](const Workspace& workspace) {
+            return workspace.Preset == kind.Preset;
+        });
+        if (existing != m_Workspaces.end())
+        {
+            if (kind.OldName && existing->Name == kind.OldName)
+            {
+                existing->Name = kind.Name;
+            }
+            insertAt = static_cast<size_t>(existing - m_Workspaces.begin()) + 1;
+        }
+        else if (i < kStandardWorkspaces && m_Workspaces.size() < MaxWorkspaces)
+        {
+            // 並びは標準の順に合わせる（直前の種類のすぐ後ろへ入れる）
+            m_Workspaces.insert(m_Workspaces.begin() + static_cast<std::ptrdiff_t>(insertAt), MakeWorkspace(kind.Name, kind.Preset));
+            ++insertAt;
+        }
+    }
+    for (size_t i = 0; i < m_Workspaces.size(); ++i)
+    {
+        if (m_Workspaces[i].Id == activeId)
+        {
+            m_Active = i;
+        }
+    }
 }
 
 std::vector<std::string> EditorWorkspaceManager::CaptureSelectedTabs() const
@@ -1028,8 +1088,16 @@ void EditorWorkspaceManager::UpdateTabRestore()
             count = tabBar->Tabs.Size;
             changed = true;
         }
-        if (ImGui::TabBarFindTabByID(tabBar, it->second))
+        if (ImGuiTabItem* tab = ImGui::TabBarFindTabByID(tabBar, it->second))
         {
+            // 最後に現れたパネルにフォーカスが残っていると、復元が終わった次のフレームに
+            // ImGui がそのパネルのタブへ戻してしまう。前面にするタブへフォーカスも移す
+            const ImGuiContext& context = *ImGui::GetCurrentContext();
+            const ImGuiWindow* focused = context.NavWindow ? context.NavWindow->RootWindow : nullptr;
+            if (focused && focused->DockNode == node && focused->TabId != it->second && tab->Window && !context.ActiveId)
+            {
+                ImGui::FocusWindow(tab->Window);
+            }
             if (tabBar->SelectedTabId != it->second)
             {
                 tabBar->SelectedTabId = it->second;
@@ -1295,7 +1363,16 @@ void EditorWorkspaceManager::DrawTabBar()
     ImGui::PopStyleVar(2);
     if (open)
     {
-        DrawTabs(0.0f);
+        // 右端に設定の細かさを置く。どのワークスペースにいても、同じ場所で切り替えられる
+        const float control = ImGui::CalcTextSize("表示: デバッグ").x + ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2;
+        DrawTabs(control + ImGui::GetFrameHeight());
+        const float right = ImGui::GetWindowWidth() - control - ImGui::GetStyle().WindowPadding.x;
+        ImGui::SameLine();
+        if (right > ImGui::GetCursorPosX())
+        {
+            ImGui::SetCursorPosX(right);
+            EditorPreferences::DrawDetailLevelControl();
+        }
         // ドック領域との境界線
         const ImVec2 min = ImGui::GetWindowPos();
         const ImVec2 size = ImGui::GetWindowSize();

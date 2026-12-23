@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "geometrynodewindow.h"
 #include "editordesign.h"
+#include "editorworkspace.h"
 #include "geometrygraphruntime.h"
 #include "geometrynodeeditor.h"
 #include "geometrynodes/geometryoutput.h"
@@ -249,7 +250,7 @@ void GeometryNodeWindow::Draw()
     s.Editor.Tick(ImGui::GetIO().DeltaTime);
 
     ImGui::SetNextWindowSize(ImVec2(1100, 640), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("ジオメトリノード", &s_Visible, s.Editor.Dirty() ? ImGuiWindowFlags_UnsavedDocument : 0))
+    if (EditorWindowRegistry::BeginEditorWindow("ジオメトリノード", &s_Visible, s.Editor.Dirty() ? ImGuiWindowFlags_UnsavedDocument : 0))
     {
         if (!s.Error.empty())
         {

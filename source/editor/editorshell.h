@@ -9,6 +9,7 @@
 // ============================================================================
 #include <imgui.h>
 #include <string>
+#include <filesystem>
 #include <cstdint>
 
 class EditorShell
@@ -44,6 +45,9 @@ class EditorShell
     static void DrawAddMenuItems();
     static void DrawViewMenuItems();
     static void OpenCommandPalette();
+    // 検索結果から開く（コマンド検索が使う）
+    static void SelectAndFocus(uint32_t entity);
+    static void OpenAsset(const std::filesystem::path& path);
     static void ToggleShortcutHelp();
     // #16 コマンドのショートカット表示（ユーザー割り当てがあればそれ、無ければ既定）
     static const char* Shortcut(const char* category, const char* label, const char* fallback);
