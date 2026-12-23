@@ -16,6 +16,7 @@
 #include "unacodespacewindow.h"
 #include "world.h"
 #include <fstream>
+#include <unistd.h>
 #include <imgui_internal.h>
 #include <sstream>
 
@@ -345,7 +346,7 @@ void OnUpdate(float dt)
 int main(int argc, char** argv)
 {
     if (argc < 2) return std::printf("usage: script_ui_test <spv folder> [folder for screenshots]\n"), 2;
-    const auto folder = std::filesystem::temp_directory_path() / "una_script_ui_test";
+    const auto folder = std::filesystem::temp_directory_path() / ("una_script_ui_test_" + std::to_string(getpid())); // Runs may overlap.
     std::filesystem::remove_all(folder);
     std::filesystem::create_directories(folder);
     const std::filesystem::path shots = argc > 2 ? std::filesystem::absolute(argv[2]) : std::filesystem::path();

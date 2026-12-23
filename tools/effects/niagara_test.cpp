@@ -5,6 +5,7 @@
 #include "vulkanbackend.h"
 #include "../assets/materialgraphmath.h"
 #include <cmath>
+#include <unistd.h>
 
 using namespace Niagara;
 using Kind = MaterialNodeKind;
@@ -392,7 +393,7 @@ namespace
             system.Emitters[0].Modules.push_back(MakeModule(kind));
             system.Emitters[0].Modules.back().Id = NextId(system);
         }
-        const auto path = std::filesystem::temp_directory_path() / "niagara_test.naiagara";
+        const auto path = std::filesystem::temp_directory_path() / ("niagara_test_" + std::to_string(getpid()) + ".naiagara");
         std::string error;
         System loaded;
         Check(Save(path, system, error) && Load(path, loaded, error), "save and load: " + error);

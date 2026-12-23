@@ -30,7 +30,10 @@ using Kind = MaterialNodeKind;
 struct Node { MaterialNodeKind Kind; std::string Name; };
 struct MaterialGraph { std::vector<Node> Nodes; };
 """ + model[model.index("    enum class ParameterType"):model.index("    struct Particle")] + (
-        function("const Parameter* FindParameter(") + function("int ParticleInputComponents(")
+        # The names that parameters may not take.
+        model[model.index("    struct BuiltinInput"):model.index("    std::span<const BuiltinInput>")]
+        + source[source.index("        constexpr BuiltinInput Builtins[]"):source.index("        int ParticleInputComponents(")]
+        + function("const Parameter* FindParameter(") + function("int ParticleInputComponents(")
         + function("bool ParameterNode(") + function("bool RenameParameter(", "    ")
     ) + r"""
 int main()
