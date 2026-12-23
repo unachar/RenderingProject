@@ -1100,6 +1100,7 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
         return;
     }
     RenderGraph graph;
+    graph.SetName("GPU Driven 描画");
     graph.ReserveResources(DrawGraphResourceCapacity);
     RenderGraph::ImportedResource input{};
     input.HasFinalState = true;
@@ -1337,6 +1338,7 @@ void GPUDrivenRenderer::BuildHiZ(ID3D12GraphicsCommandList* commands)
         return;
     }
     RenderGraph graph;
+    graph.SetName("オクルーダー深度");
     graph.ReserveResources(DrawGraphResourceCapacity);
     const auto vertices =
         Import(graph, "Occluder Vertices", state.Vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);

@@ -1,0 +1,107 @@
+#include "pch.h"
+#include "proceduralinstances.h"
+#include "graphicsdevice.h"
+#include <algorithm>
+#include <numeric>
+
+namespace
+{
+    struct Retired
+    {
+        UINT64 Fence = 0;
+        ComPtr<ID3D12Resource> Resource;
+    };
+    std::vector<ProceduralInstances::SetPtr> g_Sets;
+    std::vector<Retired> g_Retired;
+}
+
+UINT64 ProceduralInstanceSet::GpuBytes() const
+{
+    UINT64 bytes = 0;
+    for (const auto& resource : {VertexBuffer, Input, Output})
+    {
+        if (resource)
+        {
+            bytes += resource->GetDesc().Width;
+        }
+    }
+    return bytes;
+}
+
+const std::vector<ProceduralInstances::SetPtr>& ProceduralInstances::Sets()
+{
+    return g_Sets;
+}
+
+void ProceduralInstances::Add(SetPtr set)
+{
+    g_Sets.push_back(std::move(set));
+}
+
+void ProceduralInstances::Retain(ComPtr<ID3D12Resource> resource)
+{
+    if (resource)
+    {
+        g_Retired.push_back({GraphicsDevice::GetPendingSubmissionFence(), std::move(resource)});
+    }
+}
+
+void ProceduralInstances::Remove(const SetPtr& set)
+{
+    if (!set || std::erase(g_Sets, set) == 0)
+    {
+        return;
+    }
+    Retain(set->VertexBuffer);
+    Retain(set->Input);
+    Retain(set->Output);
+}
+
+void ProceduralInstances::Collect()
+{
+    if (g_Retired.empty())
+    {
+        return;
+    }
+    const UINT64 completed = GraphicsDevice::GetCompletedFence();
+    std::erase_if(g_Retired, [completed](const Retired& entry) { return entry.Fence <= completed; });
+}
+
+void ProceduralInstances::Shutdown()
+{
+    g_Sets.clear();
+    g_Retired.clear();
+}
+
+const std::vector<uint32_t>& ProceduralInstances::SelectForRays(ProceduralInstanceSet& set, const XMFLOAT3& camera, size_t budget)
+{
+    const size_t count = set.Transforms.size();
+    budget = (std::min)(budget, count);
+    // 全部入るなら選ばない。入らないときも、カメラが 2 m 以上動くまでは同じ組を使う（TLAS と GI の履歴を揺らさない）
+    const float dx = camera.x - set.RayCenter.x, dy = camera.y - set.RayCenter.y, dz = camera.z - set.RayCenter.z;
+    if (set.RayBudget == budget && set.RayInstances.size() == budget && (budget == count || dx * dx + dy * dy + dz * dz < 4.0f))
+    {
+        return set.RayInstances;
+    }
+    set.RayBudget = budget, set.RayCenter = camera;
+    set.RayInstances.resize(count);
+    std::iota(set.RayInstances.begin(), set.RayInstances.end(), 0u);
+    if (budget < count)
+    {
+        const XMMATRIX world =
+            XMLoadFloat4x4(&ComponentManager::GetComponentUnchecked<TransformComponent>(set.Carrier).WorldMatrix);
+        const XMVECTOR eye = XMLoadFloat3(&camera);
+        std::vector<float> distance(count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            const auto& m = set.Transforms[i];
+            const XMVECTOR p = XMVector3Transform(XMVectorSet(m._41, m._42, m._43, 1), world);
+            distance[i] = XMVectorGetX(XMVector3LengthSq(XMVectorSubtract(p, eye)));
+        }
+        std::nth_element(set.RayInstances.begin(), set.RayInstances.begin() + static_cast<std::ptrdiff_t>(budget), set.RayInstances.end(),
+                         [&](uint32_t a, uint32_t b) { return distance[a] < distance[b]; });
+        set.RayInstances.resize(budget);
+        std::sort(set.RayInstances.begin(), set.RayInstances.end());
+    }
+    return set.RayInstances;
+}

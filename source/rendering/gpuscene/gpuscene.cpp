@@ -935,6 +935,7 @@ void GpuScene::Execute(ID3D12GraphicsCommandList* commands)
     scene.Stats.InstanceUploadedBytes = instanceBytes;
     scene.Stats.UploadedBytes = instanceBytes + meshBytes + materialBytes;
     RenderGraph graph;
+    graph.SetName("GPU Scene 更新・可視判定");
     auto import = [&](const char* name, GpuSceneBuffer& buffer) {
         RenderGraph::ImportedResource resource{};
         resource.Name = name;

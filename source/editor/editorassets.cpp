@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "niagarawindow.h"
+#include "geometrynodewindow.h"
 #include "unacodespacewindow.h"
 #include "unablueprintwindow.h"
 #include "../effects/niagara.h"
@@ -2599,7 +2600,8 @@ void ImGuiManager::PlaceAssetInScene(const filesystem::path& path, const ImVec2&
 
     const bool prefab = IsPrefabFile(path);
     const bool niagara = AssetRegistry::Classify(path) == AssetType::Niagara;
-    if (!prefab && !niagara && !IsModelFile(path))
+    const bool geometryGraph = GeometryNodeWindow::IsGraphFile(path);
+    if (!prefab && !niagara && !geometryGraph && !IsModelFile(path))
     {
         AddLog("シーンD&D無視: %s", relative.c_str());
         return;
@@ -2611,9 +2613,9 @@ void ImGuiManager::PlaceAssetInScene(const filesystem::path& path, const ImVec2&
         return;
     }
 
-    if (niagara)
+    if (niagara || geometryGraph)
     {
-        const auto entity = PlaceNiagaraAsset(path);
+        const auto entity = niagara ? PlaceNiagaraAsset(path) : GeometryNodeWindow::Place(path);
         if (Registry::IsAlive(entity))
         {
             ComponentManager::GetComponentUnchecked<TransformComponent>(entity).Position = pos;
@@ -2792,6 +2794,13 @@ void ImGuiManager::DrawAssetCreateMenuItems(const filesystem::path& directory)
                                "表面の見た目を決めるマテリアルを作成し、マテリアルエディターで開きます。"))
     {
         CreateMaterialAsset(directory);
+    }
+
+    if (EditorMenus::LargeItem("CreateGeometryGraph", Icon::Node, typeColor(".geograph"), "ジオメトリグラフ",
+                               "ノードで形状や配置を作るグラフを作成し、ジオメトリノードで開きます。"))
+    {
+        GeometryNodeWindow::Create(MakeUniqueAssetPath(directory, "NewGeometryGraph", ".geograph"));
+        m_AssetBrowserRescan = true;
     }
 
     EditorMenus::Section("高度なアセットを作成");
@@ -3573,6 +3582,11 @@ void ImGuiManager::OpenAssetItem(const filesystem::path& path)
     if (AssetRegistry::Classify(path) == AssetType::Niagara)
     {
         ShowNiagaraAsset(path);
+        return;
+    }
+    if (GeometryNodeWindow::IsGraphFile(path))
+    {
+        GeometryNodeWindow::Open(path);
         return;
     }
     if (AssetRegistry::Classify(path) == AssetType::Material)

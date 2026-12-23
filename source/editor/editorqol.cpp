@@ -63,6 +63,7 @@ namespace
             MakeAccess<PostProcessComponent>("postProcess", "ポストプロセス"),
             MakeAccess<PhysicsComponent>("physics", "物理"),
             MakeAccess<ProceduralMotionComponent>("motion", "プロシージャルモーション"),
+            MakeAccess<GeometryGraphComponent>("geometryGraph", "ジオメトリグラフ"),
             MakeAccess<NiagaraComponent>("niagara", "Niagara"),
             MakeAccess<ScriptComponent>("script", "UNA スクリプト"),
             MakeAccess<TimelineComponent>("timeline", "タイムライン"),

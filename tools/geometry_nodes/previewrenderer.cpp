@@ -255,7 +255,7 @@ namespace GeoTool
             const uint32_t arguments[4] = {p.VertexCount, 0, 0, 0};
             m_Device.Submit(); // 引数バッファーはホストから書く
             std::memcpy(static_cast<Buffer&>(*p.Arguments).Mapped, arguments, 16);
-            m_Device.Dispatch(GpuKernel::Cull, {p.Instances}, {p.Visible, p.Arguments}, &k, sizeof(k), (p.InstanceCount + 63) / 64, 1, 1);
+            m_Device.Run(GpuKernel::Cull, {p.Instances}, {p.Visible, p.Arguments}, &k, sizeof(k), (p.InstanceCount + 63) / 64, 1, 1);
         }
         m_Device.Commands();
         const auto drawParts = [&](bool shadow, uint32_t mode, VkPipeline pipeline, bool solid) {

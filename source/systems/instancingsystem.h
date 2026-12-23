@@ -19,6 +19,7 @@ struct SpriteComponent;
 struct MeshComponent;
 struct MeshData;
 struct StaticMeshData;
+struct ProceduralInstanceSet;
 class AnimationModelResource;
 class StaticModelResource;
 
@@ -86,7 +87,13 @@ class InstancingSystem final : public SystemBase
                           vector<GpuBatchRecord>& records);
     void DrawCulledBatch(const DrawContext& ctx, const InstanceBatch& batch, const GpuBatchRecord& record,
                          const function<void()>& bindGraphics);
-    void FinishGpuCulling(const DrawContext& ctx);
+    void FinishGpuCulling(const DrawContext& ctx, const vector<InstanceBatch>& batches,
+                          const vector<GpuBatchRecord>& records);
+    // ジオメトリグラフの大量インスタンス：行列が変わったときだけ GPU へ送る
+    bool UploadProceduralInstances(const DrawContext& ctx, ProceduralInstanceSet& set);
+    static void TransitionProceduralOutputs(ID3D12GraphicsCommandList* list, const vector<InstanceBatch>& batches,
+                                            const vector<GpuBatchRecord>& records, D3D12_RESOURCE_STATES before,
+                                            D3D12_RESOURCE_STATES after);
 
     static constexpr UINT kMaxInstancesPerFrame = 32768;
     static constexpr UINT kMaxBatchesPerFrame = 4096;

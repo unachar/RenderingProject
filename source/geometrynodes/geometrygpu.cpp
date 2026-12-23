@@ -18,7 +18,7 @@ namespace GeoNodes
             for (uint32_t first = 0; first < count; first += kMaxGroups * groupSize)
             {
                 constants[firstSlot] = first;
-                if (!device.Dispatch(kernel, srvs, uavs, constants, constantCount * 4, (std::min)(Groups(count - first, groupSize), kMaxGroups), 1, 1))
+                if (!device.Run(kernel, srvs, uavs, constants, constantCount * 4, (std::min)(Groups(count - first, groupSize), kMaxGroups), 1, 1))
                     return false;
             }
             return true;
@@ -137,12 +137,12 @@ namespace GeoNodes
             return error = "GPU メモリを確保できません", false;
         {
             const uint32_t constants[12] = {Bits(origin.x), Bits(origin.y), Bits(origin.z), Bits(voxelSize), n[0], n[1], n[2], 0, program.Instructions, program.Outputs[0], 0, 0};
-            if (!device.Dispatch(GpuKernel::SurfaceSample, program.Srvs(none), {values}, constants, sizeof(constants), Groups(n[0], 4), Groups(n[1], 4), Groups(n[2], 4)))
+            if (!device.Run(GpuKernel::SurfaceSample, program.Srvs(none), {values}, constants, sizeof(constants), Groups(n[0], 4), Groups(n[1], 4), Groups(n[2], 4)))
                 return error = "GPU の処理に失敗しました", false;
         }
         const uint32_t constants[12] = {Bits(origin.x), Bits(origin.y), Bits(origin.z), Bits(voxelSize), n[0], n[1], n[2], 0, Bits(color.x), Bits(color.y), Bits(color.z), Bits(color.w)};
         const uint32_t gx = Groups(n[0] - 1, 4), gy = Groups(n[1] - 1, 4), gz = Groups(n[2] - 1, 4);
-        if (!device.Dispatch(GpuKernel::SurfaceCount, {values}, {counts}, constants, sizeof(constants), gx, gy, gz))
+        if (!device.Run(GpuKernel::SurfaceCount, {values}, {counts}, constants, sizeof(constants), gx, gy, gz))
             return error = "GPU の処理に失敗しました", false;
         uint32_t quads = 0;
         const GpuBufferPtr offsets = GpuScan(device, counts, cells, quads);
@@ -155,7 +155,7 @@ namespace GeoNodes
         if (bytes > device.MemoryBudget() / 2 || bytes > 0xffffffffull)
             return error = "表面の三角形が多すぎます。Voxel Size を大きくしてください", false;
         out.Vertices = device.CreateBuffer(bytes, 4);
-        if (!out.Vertices || !device.Dispatch(GpuKernel::SurfaceEmit, {values, offsets}, {out.Vertices}, constants, sizeof(constants), gx, gy, gz))
+        if (!out.Vertices || !device.Run(GpuKernel::SurfaceEmit, {values, offsets}, {out.Vertices}, constants, sizeof(constants), gx, gy, gz))
             return error = "GPU の処理に失敗しました", false;
         out.VertexCount = quads * 6;
         return true;

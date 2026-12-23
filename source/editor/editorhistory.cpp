@@ -4,6 +4,7 @@
 #include "editorpreferences.h"
 #include "editorwidgets.h"
 #include "proceduralscene.h"
+#include "geometrygraphruntime.h"
 #include "sun.h"
 #include "world.h"
 #include "scenehierarchy.h"
@@ -106,6 +107,11 @@ ImGuiManager::EntitySnapshot ImGuiManager::CaptureEntity(EntityID entity)
     {
         snapshot.HasPlaneChunk = true;
         snapshot.PlaneChunk = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity);
+    }
+    if (ComponentManager::HasComponent<GeometryGraphComponent>(entity))
+    {
+        snapshot.HasGeometryGraph = true;
+        snapshot.GeometryGraph = ComponentManager::GetComponentUnchecked<GeometryGraphComponent>(entity);
     }
     if (ComponentManager::HasComponent<NiagaraComponent>(entity))
     {
@@ -290,6 +296,14 @@ void ImGuiManager::ApplySnapshotAfterGpuIdle(const EntitySnapshot& snapshot)
     else if (ComponentManager::HasComponent<PlaneChunkComponent>(snapshot.Entity))
     {
         ComponentManager::RemoveComponent(snapshot.Entity, ComponentTypeTraits<PlaneChunkComponent>::value());
+    }
+    if (snapshot.HasGeometryGraph)
+    {
+        RestoreSnapshotComponent(snapshot.Entity, snapshot.GeometryGraph);
+    }
+    else if (ComponentManager::HasComponent<GeometryGraphComponent>(snapshot.Entity))
+    {
+        ComponentManager::RemoveComponent(snapshot.Entity, ComponentTypeTraits<GeometryGraphComponent>::value());
     }
     if (snapshot.HasNiagara)
     {
@@ -591,6 +605,15 @@ void ImGuiManager::RestoreHistoryGroupAfterGpuIdle(const vector<EntitySnapshot>&
     MaterialManager::NotifyAssignmentsChanged();
 }
 
+void ImGuiManager::ReleaseGeneratedIds(const vector<EntitySnapshot>& snapshots)
+{
+    // 消したオブジェクトの番号を、ジオメトリグラフの生成物が使っていることがある。戻す前に空ける
+    for (const auto& snapshot : snapshots)
+    {
+        GeometryGraphRuntime::ReleaseId(snapshot.Entity);
+    }
+}
+
 void ImGuiManager::Undo()
 {
     FinalizeUndoCaptureIfIdle();
@@ -603,6 +626,7 @@ void ImGuiManager::Undo()
     if (!ProceduralScene::StopPlanetPreviewForHistory())
         return;
     auto snapshots = move(m_UndoStack.back());
+    ReleaseGeneratedIds(snapshots);
     m_UndoStack.pop_back();
     vector<EntitySnapshot> inverse;
     inverse.reserve(snapshots.size());
@@ -627,6 +651,7 @@ void ImGuiManager::Redo()
     if (!ProceduralScene::StopPlanetPreviewForHistory())
         return;
     auto snapshots = move(m_RedoStack.back());
+    ReleaseGeneratedIds(snapshots);
     m_RedoStack.pop_back();
     vector<EntitySnapshot> inverse;
     inverse.reserve(snapshots.size());

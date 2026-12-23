@@ -61,6 +61,32 @@
     <UnityBuildExclusion Include="source\virtualgeometry\virtualgeometrycompression.cpp" />
     <UnityBuildExclusion Include="source\virtualgeometry\virtualgeometrypages.cpp" />
     <!-- UNITY_EXCLUSIONS_END -->
+    <UnityBuildExclusion Include="source\geometrynodes\geometryfield.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\geometrygpu.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\geometrygraph.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\geometryio.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\geometryoutput.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\geometrysdf.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\geometryset.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\geoparallel.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\geoprogram.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\graphevaluator.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\nodelibrary.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\nodes_attribute.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\nodes_curve.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\nodes_math.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\nodes_mesh.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\nodes_point.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\nodes_terrain.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\nodes_utility.cpp" />
+    <UnityBuildExclusion Include="source\geometrynodes\nodes_volume.cpp" />
+    <UnityBuildExclusion Include="source\editor\geometrynodecanvas.cpp" />
+    <UnityBuildExclusion Include="source\editor\geometrynodeeditor.cpp" />
+    <UnityBuildExclusion Include="source\editor\geometrynodepanels.cpp" />
+    <UnityBuildExclusion Include="source\editor\geometrynodewindow.cpp" />
+    <UnityBuildExclusion Include="source\procedural\geometrygraphruntime.cpp" />
+    <UnityBuildExclusion Include="source\rendering\proceduralinstances.cpp" />
+    <UnityBuildExclusion Include="source\rendering\geometrygpudevice.cpp" />
   </ItemGroup>
   <Target Name="ExcludeFilesFromUnityBuild" BeforeTargets="CreateUnityFiles" Condition="'@(UnityBuildExclusion)' != ''">
     <ItemGroup>

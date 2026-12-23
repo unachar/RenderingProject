@@ -98,6 +98,35 @@ class RenderGraph
         return handle.Index < m_Resources.size() ? m_Resources[handle.Index].Resource : nullptr;
     }
 
+    // 結果がどこにも使われないパスを Compile で取り除く。グラフごとに明示して使う
+    // （外から取り込んだリソースへ書くパス、書き込みを宣言していないパス、Export した結果を作るパスは必ず残る）
+    void EnableCulling()
+    {
+        m_Culling = true;
+        m_IsCompiled = false;
+    }
+    // 一時リソースの中身を、グラフの外（GetResource）で使うことを宣言する
+    void Export(ResourceHandle resource)
+    {
+        if (resource.Index < m_Resources.size())
+        {
+            m_Resources[resource.Index].Exported = true;
+            m_IsCompiled = false;
+        }
+    }
+    size_t GetCulledPassCount() const
+    {
+        return m_IsCompiled ? m_Passes.size() - m_ExecutionOrder.size() : 0;
+    }
+
+    // 可視化（rendergraphinspector.h）用。設定されていなければ、実行時の費用は判定 1 回だけ
+    void SetName(const char* name)
+    {
+        m_Name = name;
+    }
+    using Observer = void (*)(const RenderGraph& graph, const uint32_t* barriersPerPass);
+    inline static Observer s_Observer = nullptr;
+
     bool Compile();
     // For graphs replayed with the same imports. Transients still use runtime barrier tracking.
     // As with Execute(), finish declaring passes and usages before recording command lists.
@@ -122,6 +151,7 @@ class RenderGraph
 
   private:
     friend class RenderGraphQueueExecutor;
+    friend class RenderGraphInspector;
     TransientArena* m_Arena = nullptr;
 
     struct Usage
@@ -143,6 +173,7 @@ class RenderGraph
         D3D12_RESOURCE_STATES FinalState = D3D12_RESOURCE_STATE_COMMON;
         bool HasFinalState = false;
         bool AutomaticBarriers = true;
+        bool Exported = false;
         UINT Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 
         bool IsTransient() const
@@ -179,6 +210,7 @@ class RenderGraph
     template <typename Visitor>
     void VisitBarrierBatches(ID3D12GraphicsCommandList* commandList, Visitor&& visit);
     bool RequiresBarrierCommandList() const;
+    void CullUnusedPasses();
 
     void AddUsage(uint32_t passIndex, ResourceHandle resource, D3D12_RESOURCE_STATES state, Access access);
     bool Fail(const string& message);
@@ -189,5 +221,7 @@ class RenderGraph
     vector<uint32_t> m_ExecutionOrder;
     string m_LastError;
     bool m_IsCompiled = false;
+    bool m_Culling = false;
+    const char* m_Name = "Render Graph";
     uint32_t m_MaxPassUsages = 0;
 };

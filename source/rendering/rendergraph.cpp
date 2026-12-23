@@ -206,8 +206,50 @@ bool RenderGraph::Compile()
     m_ExecutionOrder.resize(m_Passes.size());
     std::iota(m_ExecutionOrder.begin(), m_ExecutionOrder.end(), 0u);
 
+    if (m_Culling)
+    {
+        CullUnusedPasses();
+    }
+
     m_IsCompiled = true;
     return true;
+}
+
+void RenderGraph::CullUnusedPasses()
+{
+    // 後ろから見て、生きているパスが読む一時リソースを作るパスだけを残す。
+    // 一部だけを書くパスもあり得るので、Write の前にある書き込みも残す（消し過ぎない側に倒す）。
+    vector<uint8_t> needed(m_Resources.size());
+    for (size_t i = 0; i < m_Resources.size(); ++i)
+    {
+        needed[i] = m_Resources[i].Exported;
+    }
+    vector<uint32_t> alive;
+    alive.reserve(m_Passes.size());
+    for (size_t index = m_Passes.size(); index-- > 0;)
+    {
+        const auto& usages = m_Passes[index].Usages;
+        bool writes = false;
+        bool keep = false;
+        for (const auto& usage : usages)
+        {
+            if (IsWriteAccess(usage.AccessMode))
+            {
+                writes = true;
+                keep |= !m_Resources[usage.Resource.Index].IsTransient() || needed[usage.Resource.Index];
+            }
+        }
+        if (writes && !keep)
+        {
+            continue;
+        }
+        for (const auto& usage : usages)
+        {
+            needed[usage.Resource.Index] |= usage.AccessMode != Access::Write;
+        }
+        alive.push_back(static_cast<uint32_t>(index));
+    }
+    m_ExecutionOrder.assign(alive.rbegin(), alive.rend());
 }
 
 bool RenderGraph::RequiresBarrierCommandList() const
@@ -250,6 +292,12 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
     {
         return Fail("RenderGraph automatic barriers require a command list.");
     }
+    const Observer observer = s_Observer;
+    vector<uint32_t> barrierCounts;
+    if (observer)
+    {
+        barrierCounts.reserve(m_ExecutionOrder.size() + 1);
+    }
 
     if (m_BarrierPlan)
     {
@@ -265,14 +313,26 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
         };
         for (size_t i = 0; i < m_ExecutionOrder.size(); ++i)
         {
+            if (observer)
+            {
+                barrierCounts.push_back(static_cast<uint32_t>(plan->Ends[i] - first));
+            }
             emit(plan->Ends[i]);
             m_Passes[m_ExecutionOrder[i]].Execute(commandList);
+        }
+        if (observer)
+        {
+            barrierCounts.push_back(static_cast<uint32_t>(plan->Ends.back() - first));
         }
         emit(plan->Ends.back());
     }
     else
     {
         VisitBarrierBatches(commandList, [&](const auto& barriers, PassRecord* pass) {
+            if (observer)
+            {
+                barrierCounts.push_back(static_cast<uint32_t>(barriers.size()));
+            }
             if (!barriers.empty())
             {
                 commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
@@ -282,6 +342,10 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
                 pass->Execute(commandList);
             }
         });
+    }
+    if (observer)
+    {
+        observer(*this, barrierCounts.data());
     }
     return true;
 }
@@ -411,6 +475,7 @@ void RenderGraph::Reset()
     m_MaxPassUsages = 0;
     m_LastError.clear();
     m_IsCompiled = false;
+    m_Culling = false;
 }
 
 bool RenderGraph::Fail(const string& message)

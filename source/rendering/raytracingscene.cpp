@@ -15,6 +15,7 @@
 #include "texturemanager.h"
 #include "materialgraphshader.h"
 #include "editorvisibility.h"
+#include "proceduralinstances.h"
 
 namespace
 {
@@ -527,6 +528,40 @@ vector<RaytracingGeometry> GatherRaytracingGeometry()
             entry.Deforming = entry.SharedGeometryGeneration == 0;
         }
         geometry.push_back(move(entry));
+    }
+    // ジオメトリグラフの大量インスタンス。TLAS の上限があるので、カメラに近いものから入れる
+    // （外れたものは DXR の影・反射・GI に写らない。画面には描かれる）
+    if (const auto& sets = ProceduralInstances::Sets(); !sets.empty())
+    {
+        constexpr size_t kProceduralRayInstances = 4096;
+        size_t total = 0;
+        for (const auto& set : sets)
+        {
+            total += set->Transforms.size();
+        }
+        for (const auto& set : sets)
+        {
+            if (!Registry::IsAlive(set->Carrier) || !set->VertexBuffer || !IsOpaqueCaster(set->Carrier) ||
+                EditorVisibility::IsHidden(ComponentManager::GetComponentUnchecked<TransformComponent>(set->Carrier).Parent))
+            {
+                continue;
+            }
+            RaytracingGeometry entry;
+            entry.Vertices = set->VertexBuffer;
+            entry.VertexView = set->VertexBufferView;
+            SetMaterial(entry, set->Carrier);
+            const size_t budget = total <= kProceduralRayInstances
+                ? set->Transforms.size()
+                : (max)(size_t{1}, kProceduralRayInstances * set->Transforms.size() / total);
+            const XMMATRIX world =
+                XMLoadFloat4x4(&ComponentManager::GetComponentUnchecked<TransformComponent>(set->Carrier).WorldMatrix);
+            for (const uint32_t index : ProceduralInstances::SelectForRays(*set, g_DynamicEmissionView.Camera, budget))
+            {
+                entry.SurfaceOwner = (static_cast<uint64_t>(set->Carrier) << 32) | index;
+                XMStoreFloat4x4(&entry.World, XMLoadFloat4x4(&set->Transforms[index]) * world);
+                geometry.push_back(entry);
+            }
+        }
     }
     for (EntityID entity : World::GetView<StaticModelComponent, TransformComponent>())
     {

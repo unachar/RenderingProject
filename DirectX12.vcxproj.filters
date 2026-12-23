@@ -121,6 +121,9 @@
     <Filter Include="configuration">
       <UniqueIdentifier>{fcbd72f2-4891-4b95-ac51-6a59ed2a0d08}</UniqueIdentifier>
     </Filter>
+    <Filter Include="geometrynodes">
+      <UniqueIdentifier>{5d0c7a52-7f0e-4c0b-9a3b-6f3a1a7f2c11}</UniqueIdentifier>
+    </Filter>
     <Filter Include="procedural">
       <UniqueIdentifier>{a898f62f-b0b9-4196-8d3b-e68fcde44685}</UniqueIdentifier>
     </Filter>
@@ -1288,6 +1291,189 @@
     <ClInclude Include="source\procedural\proceduralmath.h">
       <Filter>procedural</Filter>
     </ClInclude>
+    <ClCompile Include="source\geometrynodes\geometryfield.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometryfield.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\geometrygpu.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometrygpu.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\geometrygraph.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometrygraph.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\geometryio.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometryio.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\geometryoutput.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometryoutput.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\geometrysdf.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometrysdf.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\geometryset.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometryset.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\geoparallel.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geoparallel.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\geoprogram.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geoprogram.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClInclude Include="source\geometrynodes\geotypes.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClInclude Include="source\geometrynodes\graphbuilder.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\graphevaluator.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\graphevaluator.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClInclude Include="source\geometrynodes\nodehelpers.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\nodelibrary.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\nodelibrary.h">
+      <Filter>geometrynodes</Filter>
+    </ClInclude>
+    <ClCompile Include="source\geometrynodes\nodes_attribute.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_curve.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_math.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_mesh.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_point.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_terrain.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_utility.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_volume.cpp">
+      <Filter>geometrynodes</Filter>
+    </ClCompile>
+    <ClInclude Include="source\editor\geometrynodeeditor.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClInclude Include="source\editor\geometrynodeeditorinternal.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClInclude Include="source\editor\geometrynodewindow.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClCompile Include="source\editor\geometrynodecanvas.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
+    <ClCompile Include="source\editor\geometrynodeeditor.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
+    <ClCompile Include="source\editor\geometrynodepanels.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
+    <ClCompile Include="source\editor\geometrynodewindow.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
+    <ClInclude Include="source\editor\editordesign.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClInclude Include="source\editor\editortheme.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClInclude Include="source\procedural\geometrygraphcomponent.h">
+      <Filter>procedural</Filter>
+    </ClInclude>
+    <ClInclude Include="source\procedural\geometrygraphruntime.h">
+      <Filter>procedural</Filter>
+    </ClInclude>
+    <ClCompile Include="source\procedural\geometrygraphruntime.cpp">
+      <Filter>procedural</Filter>
+    </ClCompile>
+    <ClInclude Include="source\procedural\noisebatch.h">
+      <Filter>procedural</Filter>
+    </ClInclude>
+    <ClInclude Include="source\rendering\proceduralinstances.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
+    <ClCompile Include="source\rendering\proceduralinstances.cpp">
+      <Filter>rendering</Filter>
+    </ClCompile>
+    <ClInclude Include="source\rendering\geometrygpudevice.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
+    <ClCompile Include="source\rendering\geometrygpudevice.cpp">
+      <Filter>rendering</Filter>
+    </ClCompile>
+    <DxcShader Include="shader\hlsl\GeometryNodesCompactCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GeometryNodesCullCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GeometryNodesFieldCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
+    <None Include="shader\hlsl\GeometryNodesOps.hlsli">
+      <Filter>shader\hlsl</Filter>
+    </None>
+    <None Include="shader\hlsl\GeometryNodesProgram.hlsli">
+      <Filter>shader\hlsl</Filter>
+    </None>
+    <DxcShader Include="shader\hlsl\GeometryNodesScanCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GeometryNodesScatterCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
+    <None Include="shader\hlsl\GeometryNodesSurface.hlsli">
+      <Filter>shader\hlsl</Filter>
+    </None>
+    <DxcShader Include="shader\hlsl\GeometryNodesSurfaceCountCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GeometryNodesSurfaceEmitCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GeometryNodesSurfaceSampleCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </DxcShader>
     <ClCompile Include="source\procedural\proceduralscene.cpp">
       <Filter>procedural</Filter>
     </ClCompile>

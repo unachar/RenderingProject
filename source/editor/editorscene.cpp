@@ -14,6 +14,7 @@
 #include "systemmanager.h"
 #include "timelinesystem.h"
 #include "proceduralscene.h"
+#include "geometrygraphruntime.h"
 #include "effects/niagarascene.h"
 #include "niagarawindow.h"
 #include "unablueprintwindow.h"
@@ -2681,7 +2682,8 @@ bool ImGuiManager::IsEditableEntity(EntityID entity)
         return false;
     }
 
-    if (ComponentManager::HasComponent<CameraComponent>(entity))
+    if (ComponentManager::HasComponent<CameraComponent>(entity) ||
+        ComponentManager::HasComponent<GeometryGraphComponent>(entity))
     {
         return true;
     }
@@ -2927,6 +2929,11 @@ namespace
         VisitLiveComponent<PlaneChunkComponent>(archive, "planeChunks", entity);
         VisitLiveComponent<ProceduralMotionComponent>(archive, "motion", entity);
         VisitLiveComponent<NiagaraComponent>(archive, "niagara", entity);
+        // 使っていないシーンの保存結果とハッシュを変えないよう、ある場合だけ書く
+        if (ComponentManager::HasComponent<GeometryGraphComponent>(entity))
+        {
+            VisitLiveComponent<GeometryGraphComponent>(archive, "geometryGraph", entity);
+        }
         VisitLiveComponent<ScriptComponent>(archive, "script", entity);
         VisitLiveComponent<Science::NaturalScienceComponent>(archive, "naturalScience", entity);
         VisitLiveComponent<MaterialComponent>(archive, "material", entity);
@@ -3547,6 +3554,7 @@ bool ImGuiManager::DestroySceneEntities()
     EditorVisibility::Clear();
     g_TrackingHash.Active = false; // 途中の変更判定は捨てる（エンティティが入れ替わるため）
     g_RecordCache.clear();         // 別のシーンの書き出し結果は使わない（ハッシュで弾かれるが、メモリを解放する）
+    GeometryGraphRuntime::Shutdown();
     ProceduralScene::ShutdownTerrainChunks();
     if (ProjectManager::IsPlaying())
     {
@@ -3587,6 +3595,7 @@ void ImGuiManager::RestoreLoadedEntityAfterGpuIdle(EntityID entity, Json::Value&
     SceneFile::Component(archive, "planeChunks", snapshot.HasPlaneChunk, snapshot.PlaneChunk);
     SceneFile::Component(archive, "motion", snapshot.HasProceduralMotion, snapshot.ProceduralMotion);
     SceneFile::Component(archive, "niagara", snapshot.HasNiagara, snapshot.Niagara);
+    SceneFile::Component(archive, "geometryGraph", snapshot.HasGeometryGraph, snapshot.GeometryGraph);
     SceneFile::Component(archive, "script", snapshot.HasScript, snapshot.Script);
     SceneFile::Component(archive, "naturalScience", snapshot.HasNaturalScience, snapshot.NaturalScience);
     SceneFile::Component(archive, "material", snapshot.HasMaterial, snapshot.Material);
@@ -5351,7 +5360,7 @@ const char* ImGuiManager::SceneComponentLabel(const string& key)
         {"name", "名前 / フォルダー"}, {"transform", "トランスフォーム"}, {"shader", "シェーダー"},
         {"staticModel", "スタティックモデル"}, {"animationModel", "アニメーションモデル"}, {"light", "ライト"},
         {"sun", "太陽光"}, {"terrain", "地形"}, {"planeChunks", "地形チャンク"}, {"motion", "プロシージャルモーション"},
-        {"niagara", "Niagara"}, {"script", "UNA スクリプト"}, {"naturalScience", "NaturalScience"}, {"material", "マテリアル"}, {"aabb", "AABB"}, {"sprite", "スプライト"},
+        {"niagara", "Niagara"}, {"geometryGraph", "ジオメトリグラフ"}, {"script", "UNA スクリプト"}, {"naturalScience", "NaturalScience"}, {"material", "マテリアル"}, {"aabb", "AABB"}, {"sprite", "スプライト"},
         {"mesh", "メッシュ"}, {"meshVertices", "メッシュ頂点"}, {"camera", "カメラ"}, {"postProcess", "ポストプロセス"},
         {"input", "入力"}, {"move", "移動"}, {"physics", "物理"}, {"timeline", "タイムライン"}, {"obb", "OBB"},
         {"lod", "LOD"}, {"instancing", "インスタンシング"},

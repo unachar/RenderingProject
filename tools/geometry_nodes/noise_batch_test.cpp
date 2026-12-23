@@ -1,5 +1,5 @@
 // noisebatch.h が 1 点版（noise.h）と完全に一致することと、速さを確かめる
-#include "../../source/procedural/noisebatch.h"
+#include "../../source/procedural/terrainnoisebatch.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -35,5 +35,37 @@ int main()
             ++failed, std::printf("FAILED fractal %d: %zu values differ\n", int(fractal), different);
     }
     std::printf("6 octave Perlin, %zu points: scalar %.1f ns, batch %.1f ns per point (%.1fx)\n", n, scalar / 5 / n * 1e9, batch / 5 / n * 1e9, scalar / batch);
+
+    // 地形の 2D ノイズ：全方式・端数・非有限値・合成
+    constexpr size_t rows = 400, columns = 259;
+    using Procedural::NoiseMethod;
+    std::vector<float> px(columns), row(columns);
+    for (int method = 0; method <= static_cast<int>(NoiseMethod::Composite); ++method)
+    {
+        Procedural::NoiseSettings s;
+        s.Method = static_cast<NoiseMethod>(method), s.Seed = 77, s.Octaves = 6, s.Frequency = 0.05f;
+        s.LayerCount = 4;
+        for (int l = 0; l < 4; ++l)
+            s.Layers[l].Noise.Method = static_cast<NoiseMethod>(l == 2 ? 2 : l), s.Layers[l].Noise.Seed = 5u + l, s.Layers[l].Weight = 0.3f + l;
+        double one = 0, four = 0;
+        size_t different = 0;
+        for (size_t r = 0; r < rows; ++r)
+        {
+            for (size_t i = 0; i < columns; ++i)
+                px[i] = r == 7 && i == 5 ? std::nanf("") : (float(i) - 100) * (r % 3 == 0 ? 20.0f : 0.37f);
+            const float yy = float(r) * 0.71f - 60;
+            std::vector<float> expected(columns);
+            double t = seconds();
+            for (size_t i = 0; i < columns; ++i)
+                expected[i] = Procedural::SampleNoise(px[i], yy, s);
+            one += seconds() - t, t = seconds();
+            Procedural::SampleNoiseRow(px.data(), yy, s, row.data(), columns);
+            four += seconds() - t;
+            different += std::memcmp(expected.data(), row.data(), columns * sizeof(float)) != 0;
+        }
+        if (different)
+            ++failed, std::printf("FAILED terrain method %d: %zu rows differ\n", method, different);
+        std::printf("terrain method %d: scalar %.1f ns, batch %.1f ns per point (%.1fx)\n", method, one / double(rows * columns) * 1e9, four / double(rows * columns) * 1e9, one / four);
+    }
     return failed != 0;
 }

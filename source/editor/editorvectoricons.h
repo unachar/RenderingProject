@@ -540,6 +540,10 @@ namespace VectorIcons
         {
             return {"マテリアル", IM_COL32(82, 186, 82, 255), Icon::Material};
         }
+        if (ext == ".geograph")
+        {
+            return {"ジオメトリグラフ", IM_COL32(72, 176, 160, 255), Icon::Node};
+        }
         if (ext == ".naiagara")
         {
             return {"Niagara システム", IM_COL32(236, 120, 40, 255), Icon::Niagara};

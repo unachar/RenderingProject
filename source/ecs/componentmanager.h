@@ -9,6 +9,7 @@
 #include "physicscomponent.h"
 #include "timelinecomponent.h"
 #include "proceduralcomponents.h"
+#include "geometrygraphcomponent.h"
 #include "effects/niagaracomponent.h"
 #include "scripting/scriptcomponent.h"
 #include "visibility/visibilitytypes.h"

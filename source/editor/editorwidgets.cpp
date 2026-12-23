@@ -6,6 +6,7 @@
 #include "graphicsdevice.h"
 #include "transformmath.h"
 #include "imguimanager.h"
+#include "geometrygraphruntime.h"
 #include "editorwidgets.h"
 #include "modelmanager.h"
 #include "world.h"
@@ -898,6 +899,12 @@ namespace EditorWidgets
             const auto& aabb = ComponentManager::GetComponentUnchecked<AABBComponent>(entity);
             center = aabb.Center;
             extents = aabb.Extents;
+            return true;
+        }
+
+        if (ComponentManager::HasComponent<GeometryGraphComponent>(entity) &&
+            GeometryGraphRuntime::GetLocalBounds(entity, center, extents))
+        {
             return true;
         }
 

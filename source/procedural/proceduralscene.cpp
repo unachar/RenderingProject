@@ -1,6 +1,6 @@
 #include "pch.h"
 #include "proceduralscene.h"
-#include "noise.h"
+#include "terrainnoisebatch.h"
 #include "primitivegeometry.h"
 #include "graphicsdevice.h"
 #include "renderconfiguration.h"
@@ -904,12 +904,20 @@ namespace
             graphPoint.PixelSize = 1.0f / (resolution * 4);
         }
         vector<float> heights(haloSide * haloSide);
+        vector<float> sampleX(haloSide), noise(haloSide);
+        for (int x = -1; x <= resolution + 1; ++x)
+        {
+            sampleX[x + 1] = static_cast<float>((coordinate.first * resolution + x) * double(size) / resolution);
+        }
         for (int z = -1; z <= resolution + 1; ++z)
         {
+            if (!evaluator)
+            {
+                const float sampleZ = static_cast<float>((coordinate.second * resolution + z) * double(size) / resolution);
+                Procedural::SampleNoiseRow(sampleX.data(), sampleZ, settings.Noise, noise.data(), noise.size());
+            }
             for (int x = -1; x <= resolution + 1; ++x)
             {
-                const float sampleX = static_cast<float>((coordinate.first * resolution + x) * double(size) / resolution);
-                const float sampleZ = static_cast<float>((coordinate.second * resolution + z) * double(size) / resolution);
                 float value;
                 if (evaluator)
                 {
@@ -922,7 +930,7 @@ namespace
                 }
                 else
                 {
-                    value = Procedural::SampleNoise(sampleX, sampleZ, settings.Noise);
+                    value = noise[x + 1];
                 }
                 const float minimum = evaluator ? 0.0f : -1.0f;
                 heights[(z + 1) * haloSide + x + 1] =

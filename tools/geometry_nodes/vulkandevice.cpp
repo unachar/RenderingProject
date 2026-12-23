@@ -254,7 +254,7 @@ namespace GeoTool
         return set;
     }
 
-    bool VulkanDevice::Dispatch(GpuKernel kernel, const std::vector<GpuBufferPtr>& srvs, const std::vector<GpuBufferPtr>& uavs, const void* constants, uint32_t constantBytes, uint32_t x, uint32_t y, uint32_t z)
+    bool VulkanDevice::Run(GpuKernel kernel, const std::vector<GpuBufferPtr>& srvs, const std::vector<GpuBufferPtr>& uavs, const void* constants, uint32_t constantBytes, uint32_t x, uint32_t y, uint32_t z)
     {
         const auto& info = KernelInfo(kernel);
         if (srvs.size() != info.Srvs || uavs.size() != info.Uavs || x > 65535 || y > 65535 || z > 65535)

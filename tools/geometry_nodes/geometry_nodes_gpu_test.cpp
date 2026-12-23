@@ -229,7 +229,7 @@ static void TestScatter(VulkanDevice& device)
         constants.Planes[i] = {0, 0, 0, 1};
     const uint32_t arguments[4] = {3, 0, 0, 0};
     const auto visible = device.CreateBuffer(size_t(instances.Count) * 4, 4), args = device.CreateBuffer(16, 4, arguments);
-    device.Dispatch(GpuKernel::Cull, {instances.Data}, {visible, args}, &constants, sizeof(constants), (instances.Count + 63) / 64, 1, 1);
+    device.Run(GpuKernel::Cull, {instances.Data}, {visible, args}, &constants, sizeof(constants), (instances.Count + 63) / 64, 1, 1);
     uint32_t result[4];
     device.Read(args, 0, 16, result);
     uint32_t expected = 0;

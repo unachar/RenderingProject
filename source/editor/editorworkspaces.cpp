@@ -1,5 +1,6 @@
 ﻿#include "pch.h"
 #include "niagarawindow.h"
+#include "geometrynodewindow.h"
 #include "unacodespacewindow.h"
 #include "unablueprintwindow.h"
 #include "imguimanager.h"
@@ -36,6 +37,8 @@ void ImGuiManager::InitializeWorkspaces()
 
         registry.RegisterWindow({"material", "マテリアルエディター", "マテリアルエディター", &m_ShowMaterialEditorWindow,
                                  DrawMaterialEditorWindow, kAuthoring, "Material Editor"});
+        registry.RegisterWindow({"geometry_nodes", "ジオメトリノード", "ジオメトリノード", &GeometryNodeWindow::s_Visible,
+                                 GeometryNodeWindow::Draw, kAuthoring, "Geometry Nodes Procedural Modeling Graph"});
         registry.RegisterWindow({"procedural_studio", "プロシージャルスタジオ", "プロシージャルスタジオ",
                                  &m_ShowProceduralStudioWindow,
                                  [] { ProceduralStudioWindow::Draw(&m_ShowProceduralStudioWindow); }, kAuthoring,

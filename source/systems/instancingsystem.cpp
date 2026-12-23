@@ -29,6 +29,7 @@
 #include "impostorrenderer.h"
 #include "gpuobjectculling.h"
 #include "persistentpsocache.h"
+#include "proceduralinstances.h"
 
 enum class InstanceKind : UINT8
 {
@@ -59,6 +60,13 @@ struct InstanceBatch
     AnimationModelResource* AnimatedModel = nullptr;
     StaticModelResource* StaticModel = nullptr;
     UINT AnimatedMeshIndex = 0;
+    // エンティティを持たない大量のインスタンス。Entities には運び手だけが入る
+    ProceduralInstanceSet* Procedural = nullptr;
+
+    UINT InstanceCount() const
+    {
+        return static_cast<UINT>(Procedural ? Procedural->Transforms.size() : Entities.size());
+    }
 };
 
 namespace
@@ -183,6 +191,33 @@ bool InstancingSystem::IsSkyEntity(EntityID entity)
         s_SkyEntitiesValid = true;
     }
     return !s_SkyEntities.empty() && find(s_SkyEntities.begin(), s_SkyEntities.end(), entity) != s_SkyEntities.end();
+}
+
+static bool IsProceduralSetVisible(const ProceduralInstanceSet& set)
+{
+    if (!Registry::IsAlive(set.Carrier) || !ComponentManager::HasComponent<MaterialComponent>(set.Carrier) ||
+        !ComponentManager::HasComponent<TransformComponent>(set.Carrier) || set.VertexCount == 0 || set.Transforms.empty())
+    {
+        return false;
+    }
+    const EntityID owner = ComponentManager::GetComponentUnchecked<TransformComponent>(set.Carrier).Parent;
+    return !EditorVisibility::IsHidden(set.Carrier) && !EditorVisibility::IsHidden(owner);
+}
+
+static InstanceBatch CreateProceduralBatch(ProceduralInstanceSet& set, ID3D12PipelineState* pso)
+{
+    InstanceBatch batch{};
+    batch.Kind = InstanceKind::Mesh;
+    batch.Entities = {set.Carrier};
+    batch.Pso = pso;
+    batch.VertexBuffer = set.VertexBufferView;
+    batch.VertexCount = set.VertexCount;
+    batch.LodDrawCounts = {set.VertexCount, set.VertexCount, set.VertexCount};
+    batch.BoundsCenter = set.BoundsCenter;
+    batch.BoundsExtents = set.BoundsExtents;
+    batch.HasBounds = true;
+    batch.Procedural = &set;
+    return batch;
 }
 
 static bool ShouldCastShadow(EntityID entity)
@@ -960,6 +995,15 @@ void InstancingSystem::BuildShadowBatches(DrawContext& ctx, BatchBuilder& builde
             });
         }
     }
+    for (const auto& set : ProceduralInstances::Sets())
+    {
+        if (IsProceduralSetVisible(*set) && ShouldCastShadow(set->Carrier) &&
+            MaterialSystem::CastsShadow(ComponentManager::GetComponentUnchecked<MaterialComponent>(set->Carrier)) &&
+            LightingResources::ShouldDrawEntityInCurrentShadowSubset(set->Carrier))
+        {
+            builder.batches.push_back(CreateProceduralBatch(*set, shadowPso));
+        }
+    }
 }
 
 InstanceBatch InstancingSystem::CreateAnimShadowBatch(const MeshData& mesh, AnimationModelResource* model,
@@ -1153,7 +1197,7 @@ void InstancingSystem::ExecuteShadowBatches(const DrawContext& ctx, vector<Insta
             ctx.commandList->ResourceBarrier(1, &barrier);
         }
     }
-    FinishGpuCulling(ctx);
+    FinishGpuCulling(ctx, batches, records);
 }
 
 void InstancingSystem::BuildMainBatches(DrawContext& ctx, BatchBuilder& builder)
@@ -1331,6 +1375,36 @@ void InstancingSystem::BuildMainBatches(DrawContext& ctx, BatchBuilder& builder)
         BatchKey key = MakeKey(entity, batch.Kind, pso, batch.VertexBuffer.BufferLocation, mesh.GeometryHash,
                                batch.VertexCount, 0, 0, texture, normal, HashMaterial(material));
         addEntity(entity, batch, key);
+    }
+
+    // ジオメトリグラフの大量インスタンス。1 組がそのまま 1 バッチになる。
+    for (const auto& set : ProceduralInstances::Sets())
+    {
+        if (!IsProceduralSetVisible(*set))
+        {
+            continue;
+        }
+        const MaterialComponent& material =
+            MaterialManager::Resolve(ComponentManager::GetComponentUnchecked<MaterialComponent>(set->Carrier));
+        if (!AcceptsPass(set->Carrier, &material, ctx))
+        {
+            continue;
+        }
+        ShaderDescription resource{};
+        resource.vsPath = "shader/hlsl/build/modelshaderInstancedVS.cso";
+        resource.psPath = ResolvePixelShader(set->Carrier, InstanceKind::Mesh);
+        resource.isModel = true;
+        resource.enableAlphaBlend = ctx.transparentPass;
+        ID3D12PipelineState* pso = PsoManager::GetOrCreateGraphicsPso(resource);
+        if (!pso)
+        {
+            continue;
+        }
+        InstanceBatch batch = CreateProceduralBatch(*set, pso);
+        batch.TextureIndex = material.UseTexture && material.TextureID >= 0 ? material.TextureID : ctx.defaultTexture;
+        batch.NormalIndex = material.NormalMapID >= 0 ? material.NormalMapID : ctx.defaultTexture;
+        batch.Material = &material;
+        builder.batches.push_back(move(batch));
     }
 
     // アニメーションモデル。
@@ -1742,7 +1816,7 @@ void InstancingSystem::ExecuteMainBatches(const DrawContext& ctx, vector<Instanc
             ctx.commandList->ResourceBarrier(1, &back);
         }
     }
-    FinishGpuCulling(ctx);
+    FinishGpuCulling(ctx, batches, records);
 }
 
 bool InstancingSystem::CullBatchesOnGpu(const DrawContext& ctx, vector<InstanceBatch>& batches, const GpuCullView& view,
@@ -1762,8 +1836,25 @@ bool InstancingSystem::CullBatchesOnGpu(const DrawContext& ctx, vector<InstanceB
     for (size_t index = 0; index < batches.size(); ++index)
     {
         InstanceBatch& batch = batches[index];
-        if (batch.Entities.empty() || m_FrameCursor + batch.Entities.size() > kMaxInstancesPerFrame ||
-            m_BatchCursor >= kMaxBatchesPerFrame)
+        if (batch.Entities.empty() || m_BatchCursor >= kMaxBatchesPerFrame)
+        {
+            continue;
+        }
+        if (batch.Procedural)
+        {
+            // 入力は組ごとの常駐バッファ。毎フレームの詰め直しも、フレーム全体の上限の消費もない。
+            if (!UploadProceduralInstances(ctx, *batch.Procedural))
+            {
+                continue;
+            }
+            GpuBatchRecord& record = records[index];
+            record.Count = batch.InstanceCount();
+            record.BatchIndex = m_BatchCursor++;
+            record.Valid = true;
+            ++validCount;
+            continue;
+        }
+        if (m_FrameCursor + batch.Entities.size() > kMaxInstancesPerFrame)
         {
             continue;
         }
@@ -1857,6 +1948,7 @@ bool InstancingSystem::CullBatchesOnGpu(const DrawContext& ctx, vector<InstanceB
                                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         list->ResourceBarrier(1, &toUav);
     }
+    TransitionProceduralOutputs(list, batches, records, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     // 3. カリング + LOD + インポスター（GPU）。
     list->SetComputeRootSignature(m_CullLodRootSignature.Get());
@@ -1903,8 +1995,12 @@ bool InstancingSystem::CullBatchesOnGpu(const DrawContext& ctx, vector<InstanceB
         constants.OutputBase = record.FirstInput;
         constants.CountOffset = record.BatchIndex * 3 * sizeof(UINT);
         constants.EnableImpostor = impostor ? 1u : 0u;
-        list->SetComputeRootShaderResourceView(0, inputBase + static_cast<UINT64>(record.FirstInput) *
-                                                                  sizeof(GpuInstanceInput));
+        const ProceduralInstanceSet* procedural = batches[index].Procedural;
+        list->SetComputeRootShaderResourceView(0, procedural ? procedural->Input->GetGPUVirtualAddress()
+                                                             : inputBase + static_cast<UINT64>(record.FirstInput) *
+                                                                               sizeof(GpuInstanceInput));
+        list->SetComputeRootUnorderedAccessView(1, procedural ? procedural->Output->GetGPUVirtualAddress()
+                                                              : m_LodInstances[0]->GetGPUVirtualAddress());
         list->SetComputeRoot32BitConstants(7, 36, &constants, 0);
         list->Dispatch((record.Count + 63) / 64, 1, 1);
     }
@@ -1951,7 +2047,92 @@ bool InstancingSystem::CullBatchesOnGpu(const DrawContext& ctx, vector<InstanceB
                                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
         list->ResourceBarrier(_countof(barriers), barriers);
     }
+    TransitionProceduralOutputs(list, batches, records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     return true;
+}
+
+bool InstancingSystem::UploadProceduralInstances(const DrawContext& ctx, ProceduralInstanceSet& set)
+{
+    const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(set.Carrier);
+    if (set.Uploaded && memcmp(&set.UploadedWorld, &transform.WorldMatrix, sizeof(XMFLOAT4X4)) == 0)
+    {
+        return true;
+    }
+    ID3D12Device* device = GraphicsDevice::GetDevice();
+    const size_t count = set.Transforms.size();
+    const auto create = [&](D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
+                            const wchar_t* name, ComPtr<ID3D12Resource>& out) {
+        const auto heap = CD3DX12_HEAP_PROPERTIES(type);
+        const auto description = CD3DX12_RESOURCE_DESC::Buffer(bytes, flags);
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, state, nullptr,
+                                                   IID_PPV_ARGS(&out))))
+        {
+            return false;
+        }
+        out->SetName(name);
+        return true;
+    };
+    const UINT64 inputBytes = static_cast<UINT64>(count) * sizeof(GpuInstanceInput);
+    if ((!set.Input && !create(D3D12_HEAP_TYPE_DEFAULT, inputBytes, D3D12_RESOURCE_FLAG_NONE,
+                               D3D12_RESOURCE_STATE_COMMON, L"Procedural Instance Input", set.Input)) ||
+        (!set.Output && !create(D3D12_HEAP_TYPE_DEFAULT, static_cast<UINT64>(count) * sizeof(XMFLOAT4X4),
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+                                L"Procedural Instance Output", set.Output)))
+    {
+        return false;
+    }
+    ComPtr<ID3D12Resource> upload;
+    GpuInstanceInput* mapped = nullptr;
+    const CD3DX12_RANGE noRead(0, 0);
+    if (!create(D3D12_HEAP_TYPE_UPLOAD, inputBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+                L"Procedural Instance Upload", upload) ||
+        FAILED(upload->Map(0, &noRead, reinterpret_cast<void**>(&mapped))))
+    {
+        return false;
+    }
+    const XMMATRIX world = XMLoadFloat4x4(&transform.WorldMatrix);
+    GpuInstanceInput input{};
+    input.LocalCenter = {set.BoundsCenter.x, set.BoundsCenter.y, set.BoundsCenter.z, 1.0f};
+    input.LocalExtents = {set.BoundsExtents.x, set.BoundsExtents.y, set.BoundsExtents.z, 0.0f};
+    input.LodDistances = {FLT_MAX, FLT_MAX, 1.0f, 0.0f};
+    for (size_t i = 0; i < count; ++i)
+    {
+        XMStoreFloat4x4(&input.World, XMLoadFloat4x4(&set.Transforms[i]) * world);
+        mapped[i] = input;
+    }
+    upload->Unmap(0, nullptr);
+    const auto toCopy = CD3DX12_RESOURCE_BARRIER::Transition(set.Input.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                             D3D12_RESOURCE_STATE_COPY_DEST);
+    const auto toCommon = CD3DX12_RESOURCE_BARRIER::Transition(set.Input.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                               D3D12_RESOURCE_STATE_COMMON);
+    // 行列が変わるのはフレームの更新中だけなので、転送は必ずそのフレームの最初のパスで起きる
+    ctx.commandList->ResourceBarrier(1, &toCopy);
+    ctx.commandList->CopyBufferRegion(set.Input.Get(), 0, upload.Get(), 0, inputBytes);
+    ctx.commandList->ResourceBarrier(1, &toCommon);
+    ProceduralInstances::Retain(upload);
+    set.UploadedWorld = transform.WorldMatrix;
+    set.Uploaded = true;
+    return true;
+}
+
+void InstancingSystem::TransitionProceduralOutputs(ID3D12GraphicsCommandList* list, const vector<InstanceBatch>& batches,
+                                                   const vector<GpuBatchRecord>& records, D3D12_RESOURCE_STATES before,
+                                                   D3D12_RESOURCE_STATES after)
+{
+    vector<D3D12_RESOURCE_BARRIER> barriers;
+    for (size_t index = 0; index < batches.size(); ++index)
+    {
+        if (batches[index].Procedural && records[index].Valid)
+        {
+            barriers.push_back(
+                CD3DX12_RESOURCE_BARRIER::Transition(batches[index].Procedural->Output.Get(), before, after));
+        }
+    }
+    if (!barriers.empty())
+    {
+        list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    }
 }
 
 void InstancingSystem::DrawCulledBatch(const DrawContext& ctx, const InstanceBatch& batch, const GpuBatchRecord& record,
@@ -1978,7 +2159,7 @@ void InstancingSystem::DrawCulledBatch(const DrawContext& ctx, const InstanceBat
             signature = m_DrawIndexedSignature.Get();
         }
         ctx.commandList->SetGraphicsRootShaderResourceView(
-            9,
+            9, batch.Procedural ? batch.Procedural->Output->GetGPUVirtualAddress() :
             m_LodInstances[lod]->GetGPUVirtualAddress() + static_cast<UINT64>(record.FirstInput) * sizeof(XMFLOAT4X4));
         const UINT64 argumentOffset =
             (static_cast<UINT64>(record.BatchIndex) * 3 + lod) * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
@@ -1986,8 +2167,11 @@ void InstancingSystem::DrawCulledBatch(const DrawContext& ctx, const InstanceBat
     }
 }
 
-void InstancingSystem::FinishGpuCulling(const DrawContext& ctx)
+void InstancingSystem::FinishGpuCulling(const DrawContext& ctx, const vector<InstanceBatch>& batches,
+                                        const vector<GpuBatchRecord>& records)
 {
+    TransitionProceduralOutputs(ctx.commandList, batches, records, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COMMON);
     // 次の Draw 呼び出しが COMMON から始められるよう戻す。
     D3D12_RESOURCE_BARRIER barriers[5] = {
         CD3DX12_RESOURCE_BARRIER::Transition(m_IndirectArguments.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,

@@ -49,7 +49,7 @@ namespace GeoTool
         ~VulkanDevice() override;
 
         GpuBufferPtr CreateBuffer(size_t bytes, uint32_t stride, const void* data = nullptr) override;
-        bool Dispatch(GpuKernel kernel, const std::vector<GpuBufferPtr>& srvs, const std::vector<GpuBufferPtr>& uavs, const void* constants, uint32_t constantBytes,
+        bool Run(GpuKernel kernel, const std::vector<GpuBufferPtr>& srvs, const std::vector<GpuBufferPtr>& uavs, const void* constants, uint32_t constantBytes,
                       uint32_t x, uint32_t y, uint32_t z) override;
         bool Read(const GpuBufferPtr& buffer, size_t offset, size_t bytes, void* out) override;
         size_t MemoryBudget() const override { return 512u << 20; }

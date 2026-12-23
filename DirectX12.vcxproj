@@ -1008,6 +1008,127 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClCompile Include="source\procedural\vertexdeformation.cpp" />
     <ClInclude Include="source\procedural\vertexdeformation.h" />
     <None Include="shader\hlsl\VertexDeformationCS.hlsl" />
+    <ClCompile Include="source\geometrynodes\geometryfield.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometryfield.h" />
+    <ClCompile Include="source\geometrynodes\geometrygpu.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometrygpu.h" />
+    <ClCompile Include="source\geometrynodes\geometrygraph.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometrygraph.h" />
+    <ClCompile Include="source\geometrynodes\geometryio.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometryio.h" />
+    <ClCompile Include="source\geometrynodes\geometryoutput.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometryoutput.h" />
+    <ClCompile Include="source\geometrynodes\geometrysdf.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometrysdf.h" />
+    <ClCompile Include="source\geometrynodes\geometryset.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geometryset.h" />
+    <ClCompile Include="source\geometrynodes\geoparallel.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geoparallel.h" />
+    <ClCompile Include="source\geometrynodes\geoprogram.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\geoprogram.h" />
+    <ClInclude Include="source\geometrynodes\geotypes.h" />
+    <ClInclude Include="source\geometrynodes\graphbuilder.h" />
+    <ClCompile Include="source\geometrynodes\graphevaluator.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\graphevaluator.h" />
+    <ClInclude Include="source\geometrynodes\nodehelpers.h" />
+    <ClCompile Include="source\geometrynodes\nodelibrary.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\geometrynodes\nodelibrary.h" />
+    <ClCompile Include="source\geometrynodes\nodes_attribute.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_curve.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_math.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_mesh.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_point.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_terrain.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_utility.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\geometrynodes\nodes_volume.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\editor\geometrynodeeditor.h" />
+    <ClInclude Include="source\editor\geometrynodeeditorinternal.h" />
+    <ClInclude Include="source\editor\geometrynodewindow.h" />
+    <ClCompile Include="source\editor\geometrynodecanvas.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\editor\geometrynodeeditor.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\editor\geometrynodepanels.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\editor\geometrynodewindow.cpp" />
+    <ClInclude Include="source\editor\editordesign.h" />
+    <ClInclude Include="source\editor\editortheme.h" />
+    <ClInclude Include="source\procedural\geometrygraphcomponent.h" />
+    <ClInclude Include="source\procedural\geometrygraphruntime.h" />
+    <ClCompile Include="source\procedural\geometrygraphruntime.cpp" />
+    <ClInclude Include="source\procedural\noisebatch.h" />
+    <ClInclude Include="source\rendering\proceduralinstances.h" />
+    <ClCompile Include="source\rendering\proceduralinstances.cpp" />
+    <ClInclude Include="source\rendering\geometrygpudevice.h" />
+    <ClCompile Include="source\rendering\geometrygpudevice.cpp" />
+    <DxcShader Include="shader\hlsl\GeometryNodesCompactCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GeometryNodesCullCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GeometryNodesFieldCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
+    <None Include="shader\hlsl\GeometryNodesOps.hlsli" />
+    <None Include="shader\hlsl\GeometryNodesProgram.hlsli" />
+    <DxcShader Include="shader\hlsl\GeometryNodesScanCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GeometryNodesScatterCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
+    <None Include="shader\hlsl\GeometryNodesSurface.hlsli" />
+    <DxcShader Include="shader\hlsl\GeometryNodesSurfaceCountCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GeometryNodesSurfaceEmitCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GeometryNodesSurfaceSampleCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
     <ClCompile Include="source\procedural\proceduralscene.cpp" />
     <ClInclude Include="source\procedural\proceduralscene.h" />
     <ClCompile Include="source\rendering\raytracing.cpp" />

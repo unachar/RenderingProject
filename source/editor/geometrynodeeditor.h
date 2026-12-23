@@ -36,6 +36,7 @@ class GeometryNodeEditor
     void SetDocument(GeoNodes::Document document, const std::string& path = {});
     const GeoNodes::Document& Document() const { return m_Document; }
     const std::string& Path() const { return m_Path; }
+    uint64_t Revision() const { return m_Revision; }
     bool Dirty() const { return m_SavedRevision != m_Revision; }
     std::map<std::string, GeoNodes::SocketValue>& Parameters() { return m_Parameters; }
     const std::shared_ptr<const GeoNodes::EvalResult>& Result() const { return m_Result; }

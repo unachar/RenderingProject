@@ -32,7 +32,7 @@ namespace GeoNodes
         // data が無ければ 0 で埋める。確保できなければ nullptr
         virtual GpuBufferPtr CreateBuffer(size_t bytes, uint32_t stride, const void* data = nullptr) = 0;
         // 前の Dispatch の書き込みが見えることを保証する（UAV バリアは実装側が入れる）
-        virtual bool Dispatch(GpuKernel kernel, const std::vector<GpuBufferPtr>& srvs, const std::vector<GpuBufferPtr>& uavs,
+        virtual bool Run(GpuKernel kernel, const std::vector<GpuBufferPtr>& srvs, const std::vector<GpuBufferPtr>& uavs,
                               const void* constants, uint32_t constantBytes, uint32_t x, uint32_t y, uint32_t z) = 0;
         // 積んだ処理を実行して待ち、読み戻す
         virtual bool Read(const GpuBufferPtr& buffer, size_t offset, size_t bytes, void* out) = 0;

@@ -1191,6 +1191,20 @@ namespace SceneFile
         a("previewInEditor", c.PreviewInEditor);
     }
 
+    inline void Visit(Archive& a, GeometryGraphComponent& c)
+    {
+        a("asset", c.AssetPath);
+        a("enabled", c.Enabled);
+        a("animate", c.Animate);
+        a("timeScale", c.TimeScale);
+        a("castShadow", c.CastShadow);
+        a.Array("parameters", c.Parameters, [](Archive& s, GeometryGraphParameter& p) {
+            s("id", p.Id);
+            s("number", p.Number);
+            s("text", p.Text);
+        });
+    }
+
     void Visit(Archive& a, Science::NaturalScienceComponent& c);
 
     inline void Visit(Archive& a, NiagaraComponent& c)

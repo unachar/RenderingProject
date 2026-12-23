@@ -1,6 +1,7 @@
 #pragma once
 // geometrynodeeditor*.cpp だけが使う補助（色・検索・書式・カーブの表示）
 #include "editordesign.h"
+#include "editorsearch.h"
 #include "geometrynodeeditor.h"
 #include <sstream>
 
@@ -71,37 +72,8 @@ namespace GeometryNodeEditorDetail
         return ImBezierCubicCalc(a, ImVec2(a.x + reach, a.y), ImVec2(b.x - reach, b.y), b, t);
     }
 
-    inline std::string Lower(const std::string& s)
-    {
-        std::string r = s;
-        for (char& c : r)
-            c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-        return r;
-    }
-
-    // 文字が順番どおりに含まれていれば一致。連続・単語の頭・先頭ほど高得点。含まれなければ -1
-    inline int Fuzzy(const std::string& query, const std::string& text)
-    {
-        if (query.empty())
-            return 0;
-        const size_t whole = text.find(query);
-        if (whole != std::string::npos)
-            return 1000 - static_cast<int>((std::min)(whole, size_t{200})) + (whole == 0 ? 400 : (text[whole - 1] == ' ' ? 200 : 0)) -
-                   static_cast<int>((std::min)(text.size(), size_t{100}));
-        int score = 0;
-        size_t at = 0, previous = std::string::npos;
-        for (char c : query)
-        {
-            if (c == ' ')
-                continue;
-            at = text.find(c, at);
-            if (at == std::string::npos)
-                return -1;
-            score += previous != std::string::npos && at == previous + 1 ? 12 : (at == 0 || text[at - 1] == ' ' ? 9 : 1);
-            previous = at++;
-        }
-        return score;
-    }
+    using EditorSearch::Fuzzy;
+    using EditorSearch::Lower;
 
     // 空白区切りの語をすべて含むノードだけに点を付ける（語ごとに、名前 > キーワード > 分類 > 説明）
     inline int NodeScore(const std::string& query, const NodeDesc& d)

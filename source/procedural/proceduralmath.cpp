@@ -1,5 +1,5 @@
 #include "proceduralmath.h"
-#include "noise.h"
+#include "terrainnoisebatch.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -35,15 +35,20 @@ namespace Procedural
         const float step = size / static_cast<float>(resolution);
         const float origin = -0.5f * size;
         std::vector<float> heights(static_cast<size_t>(side) * side);
+        std::vector<float> columns(static_cast<size_t>(side));
+        for (int column = 0; column < side; ++column)
+        {
+            columns[column] = origin + static_cast<float>(column) * step;
+        }
         auto fillRows = [&](int rowStart, int rowEnd) {
             for (int row = rowStart; row < rowEnd; ++row)
             {
                 const float z = origin + static_cast<float>(row) * step;
                 float* rowOut = heights.data() + static_cast<size_t>(row) * side;
+                SampleNoiseRow(columns.data(), z, settings.Noise, rowOut, static_cast<size_t>(side));
                 for (int column = 0; column < side; ++column)
                 {
-                    const float x = origin + static_cast<float>(column) * step;
-                    rowOut[column] = settings.BaseHeight + SampleNoise(x, z, settings.Noise) * height;
+                    rowOut[column] = settings.BaseHeight + rowOut[column] * height;
                 }
             }
         };

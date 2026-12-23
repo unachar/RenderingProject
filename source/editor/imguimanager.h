@@ -37,6 +37,7 @@ class ImGuiManager
     friend class TsrNeuralCapture; // 補助超解像の学習データ取得でシーンを直接読み込む
     friend class AnimationPreviewWindow;
     friend class SequencerEditorBridgeImpl;
+    friend struct GeometryNodeWindowAccess; // グラフの配置・選択・Undo
     friend class EditorShell;
     friend class EditorQol; // 独自 QOL（選択履歴 / ブックマーク / ピン留め / 変更点 / PIE の変更保持）
     friend class MaterialGraphEditor; // マテリアルインスタンスの作成 / 親を開く
@@ -185,6 +186,8 @@ class ImGuiManager
         ProceduralTerrainComponent ProceduralTerrain{};
         bool HasPlaneChunk = false;
         PlaneChunkComponent PlaneChunk{};
+        bool HasGeometryGraph = false;
+        GeometryGraphComponent GeometryGraph{};
         bool HasProceduralMotion = false;
         ProceduralMotionComponent ProceduralMotion{};
         bool HasMaterial = false;
@@ -223,6 +226,7 @@ class ImGuiManager
     inline static vector<vector<EntitySnapshot>> m_RedoStack;
     inline static bool m_HasPendingUndo = false;
     inline static vector<EntitySnapshot> m_PendingUndo;
+    static void ReleaseGeneratedIds(const vector<EntitySnapshot>& snapshots);
 
     static void StyleModernSlim();
     static void DrawDockSpace();

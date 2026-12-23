@@ -13,6 +13,7 @@
 #include "systems/scriptsystem.h"
 #include "animationpreviewwindow.h"
 #include "imguimanager.h"
+#include "geometrynodewindow.h"
 #include "editorqol.h"
 #include "editorshell.h"
 #include "editoricons.h"
@@ -831,6 +832,14 @@ void ImGuiManager::DrawInspectorWindow()
     DrawMaterialAssetSlots(m_SelectedEntity);
     DrawComponentInspector(m_SelectedEntity);
 
+    if (ComponentManager::HasComponent<GeometryGraphComponent>(m_SelectedEntity) &&
+        DrawRemovableComponentHeader(m_SelectedEntity, ComponentTypeTraits<GeometryGraphComponent>::value(), "Geometry Graph / ジオメトリグラフ"))
+    {
+        ImGui::PushID("GeometryGraph");
+        GeometryNodeWindow::DrawInspector(m_SelectedEntity);
+        ImGui::PopID();
+    }
+
     const EntityID entity = m_SelectedEntity;
     const auto* mesh = ComponentManager::HasComponent<MeshComponent>(entity)
         ? &ComponentManager::GetComponentUnchecked<MeshComponent>(entity) : nullptr;
@@ -898,6 +907,7 @@ void ImGuiManager::DrawInspectorWindow()
     const AddComponentEntry options[] = {
         {"AABB / Bounds", ComponentType::AABB},
         {"Camera / カメラ", ComponentType::CAMERA},
+        {"Geometry Graph / ジオメトリグラフ", ComponentTypeTraits<GeometryGraphComponent>::value()},
         {"Light / ライト", ComponentType::LIGHT},
         {"LOD Group", ComponentType::LOD, mesh || model},
         {"Material / マテリアル", ComponentType::MATERIAL},
