@@ -32,6 +32,7 @@ namespace GeoTool
         VkDevice Device = nullptr;
         VkImage Handle = nullptr;
         VkImageView View = nullptr;
+        VkImageView Raw = nullptr; // sRGB 画像を変換せずに読むビュー（UI への貼り付け用）
         VkDeviceMemory Memory = nullptr;
         VkFormat Format = VK_FORMAT_UNDEFINED;
         uint32_t Width = 0, Height = 0;
@@ -61,7 +62,7 @@ namespace GeoTool
         std::vector<uint8_t> ReadImage(Image& image);
         VkShaderModule Shader(const std::string& name);
         // 共通の並び：0〜31 = ストレージバッファー、32 = 定数、40〜47 = 画像
-        VkDescriptorSet Bind(const std::vector<std::pair<uint32_t, GpuBufferPtr>>& buffers, const void* constants, uint32_t constantBytes, const std::vector<std::pair<uint32_t, Image*>>& images = {});
+        VkDescriptorSet Bind(const std::vector<std::pair<uint32_t, GpuBufferPtr>>& buffers, const void* constants, uint32_t constantBytes, const std::vector<std::pair<uint32_t, Image*>>& images = {}, bool raw = false);
         VkPipelineLayout Layout() const { return m_Layout; }
         VkDevice Handle() const { return m_Device; }
         const std::string& Name() const { return m_Name; }

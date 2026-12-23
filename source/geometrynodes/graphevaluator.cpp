@@ -778,6 +778,8 @@ namespace GeoNodes
         m_Pending = std::move(document), m_PendingSettings = std::move(settings);
         if (cancelRunning)
             m_Cancel = true;
+        if (!m_Busy) // 計算スレッドが動き出す前でも「計算中」と答える（依頼直後に完了と誤解されないように）
+            m_Busy = true, m_Started = std::chrono::steady_clock::now();
         m_Wake.notify_all();
         return ++m_Request;
     }
@@ -809,7 +811,7 @@ namespace GeoNodes
                 evaluator.ResetSimulation();
             auto result = std::make_shared<EvalResult>(evaluator.Run(*document, settings, &m_Cancel));
             lock.lock();
-            m_Busy = false;
+            m_Busy = m_Pending != nullptr;
             if (!result->Cancelled)
                 m_Result = result, m_Completed = request;
         }

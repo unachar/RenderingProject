@@ -17,7 +17,7 @@ namespace GeoTool
     }
     Image::~Image()
     {
-        vkDestroyImageView(Device, View, nullptr), vkDestroyImage(Device, Handle, nullptr), vkFreeMemory(Device, Memory, nullptr);
+        vkDestroyImageView(Device, Raw, nullptr), vkDestroyImageView(Device, View, nullptr), vkDestroyImage(Device, Handle, nullptr), vkFreeMemory(Device, Memory, nullptr);
     }
 
     VKAPI_ATTR VkBool32 VKAPI_CALL VulkanDevice::OnMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void* user)
@@ -204,7 +204,7 @@ namespace GeoTool
         return module;
     }
 
-    VkDescriptorSet VulkanDevice::Bind(const std::vector<std::pair<uint32_t, GpuBufferPtr>>& buffers, const void* constants, uint32_t constantBytes, const std::vector<std::pair<uint32_t, Image*>>& images)
+    VkDescriptorSet VulkanDevice::Bind(const std::vector<std::pair<uint32_t, GpuBufferPtr>>& buffers, const void* constants, uint32_t constantBytes, const std::vector<std::pair<uint32_t, Image*>>& images, bool raw)
     {
         constexpr uint32_t kSets = 256;
         if (m_PoolUsed / kSets >= m_Pools.size())
@@ -245,7 +245,7 @@ namespace GeoTool
         }
         for (const auto& [binding, image] : images)
         {
-            imageInfos.push_back({nullptr, image->View, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+            imageInfos.push_back({nullptr, raw && image->Raw ? image->Raw : image->View, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
             write(binding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &imageInfos.back();
         }
         imageInfos.push_back({m_Sampler, nullptr, VK_IMAGE_LAYOUT_UNDEFINED});
@@ -297,6 +297,8 @@ namespace GeoTool
         image->Aspect = format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ii.imageType = VK_IMAGE_TYPE_2D, ii.format = format, ii.extent = {width, height, 1}, ii.mipLevels = ii.arrayLayers = 1, ii.samples = samples;
+        const bool srgb = format == VK_FORMAT_R8G8B8A8_SRGB && samples == VK_SAMPLE_COUNT_1_BIT;
+        ii.flags = srgb ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
         ii.usage = usage | (pixels ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
         VK(vkCreateImage(m_Device, &ii, nullptr, &image->Handle));
         VkMemoryRequirements r;
@@ -308,6 +310,9 @@ namespace GeoTool
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = image->Handle, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = format, vi.subresourceRange = {image->Aspect, 0, 1, 0, 1};
         VK(vkCreateImageView(m_Device, &vi, nullptr, &image->View));
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        if (srgb)
+            VK(vkCreateImageView(m_Device, &vi, nullptr, &image->Raw));
         if (pixels)
         {
             const auto staging = CreateBuffer(size_t(width) * height * 4, 4, pixels);

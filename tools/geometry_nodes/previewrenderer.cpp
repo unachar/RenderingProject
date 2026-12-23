@@ -428,7 +428,7 @@ namespace GeoTool
                 const uint64_t id = cmd.GetTexID();
                 VkDescriptorSet& set = sets[id];
                 if (!set)
-                    set = m_Device.Bind({}, &c, sizeof(c), {{40, m_Textures.at(id).get()}});
+                    set = m_Device.Bind({}, &c, sizeof(c), {{40, m_Textures.at(id).get()}}, true);
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m_Device.Layout(), 0, 1, &set, 0, nullptr);
                 vkCmdDrawIndexed(cb, cmd.ElemCount, 1, cmd.IdxOffset, int32_t(cmd.VtxOffset), 0);
             }

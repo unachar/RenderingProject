@@ -50,6 +50,15 @@ namespace GeoTool
             return Material(b, Move(b, c, center, {}, Float3(1.0f), x + 200, y), material, x + 400, y);
         }
 
+        // 上の座標は 200px 刻みで書いてあるので、ノードの大きさに合わせて広げる
+        Document Spaced(Document d)
+        {
+            for (auto& g : d.Graphs)
+                for (auto& n : g.Nodes)
+                    n.Position = {n.Position.x * 1.16f, n.Position.y * 1.32f};
+            return d;
+        }
+
         // ============================================================ 01 Forest
         Port Conifer(B& b, float x, float y, float height, float width, int seed)
         {
@@ -129,7 +138,7 @@ namespace GeoTool
             b.Frame("樹木の配置", {scatter, pick, plant, vary, tint, tinted, ramp});
             b.Frame("岩", {ico, rough, stone, flat, rockMaterial, rocks, rockPoints, rockPlace, rockVary});
             b.Frame("草", {blade, tuftPoints, lean, tuft, tuftSolid, grass, grassPoints, grassPlace, grassVary});
-            return b.Doc;
+            return Spaced(b.Doc);
         }
 
         // ============================================================ 02 Architecture
@@ -215,7 +224,7 @@ namespace GeoTool
             b.Frame("窓の部品", {wallLow, transom, lintel, window, glass});
             b.Frame("手すり", {bars, barIndex, barX, barPosition, bar, barPlace, barSolid});
             b.Frame("屋上", {roofGrid, unit, roofPoints, units, unitSize, lifted, at});
-            return b.Doc;
+            return Spaced(b.Doc);
         }
 
         // ============================================================ 03 Rock
@@ -247,7 +256,7 @@ namespace GeoTool
             b.Doc.Root().Find(b.Output().Node)->Position = {2420, 0}, b.Doc.Root().Find(b.Input().Node)->Position = {-480, 700};
             b.Frame("基本の形（SDF）", {core, lump, cut, blend, carve});
             b.Frame("色と苔", {tone, ramp, slope, patches, paint, moss, base, mossy});
-            return b.Doc;
+            return Spaced(b.Doc);
         }
 
         // ============================================================ 04 Planet
@@ -289,7 +298,7 @@ namespace GeoTool
             b.Frame("気候とバイオーム", {normal, direction, axes, wobble, heat, wet, biome, latitude, cooled});
             b.Frame("植生", {isForest, forestDensity, points, tree, trees, size});
             b.Frame("雲", {p2, radius, shellIn, shellOut, swirl, cover, cloudShape, density});
-            return b.Doc;
+            return Spaced(b.Doc);
         }
 
         // ============================================================ 05 Abstract SDF
@@ -323,7 +332,7 @@ namespace GeoTool
             b.Frame("繰り返す形", {bead, ring, first, repeat, column, second, twisted});
             b.Frame("時間で動くゆがみ", {time, drift, position, moved, warp, noise});
             b.Frame("霧", {p2, axis, distance, falloff, wisps, fog, thin});
-            return b.Doc;
+            return Spaced(b.Doc);
         }
 
         // ============================================================ 06 Cave
@@ -364,7 +373,7 @@ namespace GeoTool
             b.Frame("岩盤を削る", {rock, cave, hall, hollow, carve, rough, wall, cutter, open});
             b.Frame("置く場所の条件", {normal, axes, floorMask, roofMask, height, floorDensity, roofDensity});
             b.Frame("光る結晶", {crystal, clusters, crystals, crystalVary, noise, peak});
-            return b.Doc;
+            return Spaced(b.Doc);
         }
     }
 
