@@ -36,7 +36,7 @@ target_compile_options(una PUBLIC -Wall -Wextra -Wno-unknown-pragmas -Wno-missin
 target_link_libraries(una PUBLIC Threads::Threads)
 
 enable_testing()
-foreach(test language_test blueprint_test)
+foreach(test language_test blueprint_test editing_test)
   add_executable(${test} ${test}.cpp)
   target_link_libraries(${test} PRIVATE una)
   add_test(NAME ${test} COMMAND ${test})

@@ -5714,13 +5714,22 @@ namespace Una
             {
                 return ValueType::Int;
             }
-            if (first.Kind == TokenKind::StringLiteral)
+            if (first.Kind == TokenKind::StringLiteral || first.Kind == TokenKind::InterpolatedString)
             {
                 return ValueType::String;
+            }
+            if (first.Kind == TokenKind::LBracket) // [1, 2]
+            {
+                return ArrayTypeOf(GuessInitializerTokensType(tokens, startIdx + 1, activeSymbols));
             }
             if (first.Kind != TokenKind::Identifier)
             {
                 return ValueType::Void;
+            }
+            if (first.Text == "new" && startIdx + 1 < tokens.size()) // new float[8]
+            {
+                ValueType element = ValueType::Void;
+                return TryParseValueType(tokens[startIdx + 1].Text, element) ? ArrayTypeOf(element) : ValueType::Void;
             }
             if (first.Text == "true" || first.Text == "false")
             {
@@ -5736,9 +5745,17 @@ namespace Una
             }
 
             ValueType vecType = ValueType::Void;
-            if (TryParseValueType(first.Text, vecType) && IsVectorType(vecType))
+            if (TryParseValueType(first.Text, vecType))
             {
-                return vecType;
+                if (startIdx + 1 < tokens.size() && tokens[startIdx + 1].Kind == TokenKind::LBracket) // float[](8)
+                {
+                    return ArrayTypeOf(vecType);
+                }
+                if (IsVectorType(vecType) || vecType == ValueType::String || vecType == ValueType::Int ||
+                    vecType == ValueType::Float || vecType == ValueType::Bool)
+                {
+                    return vecType;
+                }
             }
 
             // GetComponent<T>() or AddComponent<T>()
@@ -5823,6 +5840,22 @@ namespace Una
                 }
             }
 
+            // values[i] → the element type
+            const auto takeIndexes = [&] {
+                while (IsArrayType(currentType) && idx < tokens.size() && tokens[idx].Kind == TokenKind::LBracket)
+                {
+                    int depth = 0;
+                    do
+                    {
+                        depth += tokens[idx].Kind == TokenKind::LBracket   ? 1
+                                 : tokens[idx].Kind == TokenKind::RBracket ? -1
+                                                                           : 0;
+                        ++idx;
+                    } while (idx < tokens.size() && depth > 0);
+                    currentType = ArrayElementType(currentType);
+                }
+            };
+            takeIndexes();
             while (currentType != ValueType::Void && idx + 1 < tokens.size() && tokens[idx].Kind == TokenKind::Dot &&
                    tokens[idx + 1].Kind == TokenKind::Identifier)
             {
@@ -5841,6 +5874,7 @@ namespace Una
                 if (const auto* field = ApiCatalog::FindMemberField(currentType, member))
                 {
                     currentType = field->FieldType;
+                    takeIndexes();
                     continue;
                 }
                 const auto methods = ApiCatalog::FindMemberMethods(currentType, member);
@@ -5848,6 +5882,7 @@ namespace Una
                 {
                     currentType = methods[0]->ReturnType;
                     skipParenGroup(idx);
+                    takeIndexes();
                     continue;
                 }
                 break;
@@ -5870,6 +5905,14 @@ namespace Una
             int braceDepth = 0;
             int parenDepth = 0;
             bool pendingHeaderScope = false;
+            std::vector<std::string_view> enums;
+            for (size_t i = 0; i + 1 < tokens.size(); ++i)
+            {
+                if (tokens[i].Kind == TokenKind::Identifier && tokens[i].Text == "enum")
+                {
+                    enums.push_back(tokens[i + 1].Text);
+                }
+            }
 
             for (size_t i = 0; i + 1 < tokens.size(); ++i)
             {
@@ -5913,10 +5956,21 @@ namespace Una
 
                 ValueType parsedType = ValueType::Void;
                 const bool isAuto = (tok.Text == "auto");
-                const bool isExplicitType = !isAuto && TryParseValueType(tok.Text, parsedType);
+                bool isExplicitType = !isAuto && TryParseValueType(tok.Text, parsedType);
+                if (!isAuto && !isExplicitType && std::find(enums.begin(), enums.end(), tok.Text) != enums.end())
+                {
+                    parsedType = ValueType::Int;
+                    isExplicitType = true;
+                }
                 if (!isAuto && !isExplicitType)
                 {
                     continue;
+                }
+                if (isExplicitType && i + 2 < tokens.size() && tokens[i + 1].Kind == TokenKind::LBracket &&
+                    tokens[i + 2].Kind == TokenKind::RBracket)
+                {
+                    parsedType = ArrayTypeOf(parsedType);
+                    i += 2;
                 }
                 if (i + 1 >= tokens.size() || tokens[i + 1].Kind != TokenKind::Identifier)
                 {
@@ -5948,6 +6002,12 @@ namespace Una
                 if (isAuto && i + 3 < tokens.size() && tokens[i + 2].Kind == TokenKind::Equal)
                 {
                     resolved = GuessInitializerTokensType(tokens, i + 3, outActive);
+                }
+                else if (isAuto && i + 3 < tokens.size() &&
+                         (tokens[i + 2].Kind == TokenKind::Colon || tokens[i + 2].Text == "in"))
+                {
+                    const ValueType array = GuessInitializerTokensType(tokens, i + 3, outActive);
+                    resolved = IsArrayType(array) ? ArrayElementType(array) : ValueType::Void;
                 }
                 if (resolved == ValueType::Void && !isAuto)
                 {
@@ -6084,6 +6144,26 @@ namespace Una
         int index = static_cast<int>(tokens.size()) - 1;
         while (index >= 0)
         {
+            if (tokens[index].Kind == TokenKind::RBracket)
+            {
+                int depth = 0;
+                do
+                {
+                    depth += tokens[index].Kind == TokenKind::RBracket   ? 1
+                             : tokens[index].Kind == TokenKind::LBracket ? -1
+                                                                         : 0;
+                    --index;
+                } while (index >= 0 && depth > 0);
+                const bool indexed = index >= 0 && (tokens[index].Kind == TokenKind::Identifier ||
+                                                    tokens[index].Kind == TokenKind::RParen ||
+                                                    tokens[index].Kind == TokenKind::RBracket);
+                if (!indexed)
+                {
+                    ++index; // An array literal is the receiver itself.
+                    break;
+                }
+                continue;
+            }
             if (tokens[index].Kind == TokenKind::RParen)
             {
                 int depth = 1;

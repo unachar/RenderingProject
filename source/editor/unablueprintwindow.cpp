@@ -960,9 +960,10 @@ namespace
                 }
                 continue;
             }
-            if (pinType == BP::PinType::Wildcard)
+            if (pinType == BP::PinType::Wildcard || pinType == BP::PinType::WildcardArray)
             {
-                if (std::find(action.WildTypes.begin(), action.WildTypes.end(), type) != action.WildTypes.end())
+                const BP::PinType element = pinType == BP::PinType::Wildcard ? type : BP::ArrayElementPinType(type);
+                if (std::find(action.WildTypes.begin(), action.WildTypes.end(), element) != action.WildTypes.end())
                 {
                     return true;
                 }
@@ -1016,7 +1017,7 @@ namespace
     int CategoryRank(const std::string& category)
     {
         static const char* kOrder[] = {"Events", "Events|Custom", "Input", "Flow Control", "UNA Original", "Variables",
-                                       "Functions", "Utilities", "Development", "Math", "Math|Comparison",
+                                       "Functions", "Array", "Utilities", "Development", "Math", "Math|Comparison",
                                        "Math|Boolean", "Math|Vector", "Math|Integer", "Utilities|Conversion",
                                        "Utilities|String", "Transform", "Components"};
         for (size_t i = 0; i < std::size(kOrder); ++i)

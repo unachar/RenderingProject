@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scripting/unacompiler.h"
+#include "unacodespacenavigation.h"
 #include <algorithm>
 #include <cctype>
 #include <string_view>
@@ -217,7 +218,15 @@ namespace Una::CodeSpace
             {
                 const size_t end = before.size() - 2;
                 const size_t start = WordStart(before, end);
-                m_Items = ApiCatalog::GetNamespaceCompletions(text.substr(start, end - start));
+                const std::string owner = text.substr(start, end - start);
+                m_Items = ApiCatalog::GetNamespaceCompletions(owner);
+                if (m_Items.empty())
+                {
+                    for (const auto& member : SymbolIndex(text).EnumMembers(owner))
+                    {
+                        m_Items.push_back({CompletionKind::Constant, member, member, owner + "::" + member, "enum の項目"});
+                    }
+                }
             }
             else if (before.ends_with('<'))
             {
@@ -272,6 +281,10 @@ namespace Una::CodeSpace
                     m_Items.push_back({sym.IsFunction ? CompletionKind::Function : CompletionKind::Variable,
                                        std::move(sym.Name), std::move(insertion), sym.Signature,
                                        sym.IsFunction ? "スクリプト内ユーザー定義関数" : "スクリプト内宣言済み変数"});
+                }
+                for (const auto& name : SymbolIndex(text).EnumNames())
+                {
+                    m_Items.push_back({CompletionKind::Type, name, name, "enum " + name, "スクリプト内で定義した enum"});
                 }
                 const auto& globals = ApiCatalog::GetGlobalCompletions();
                 m_Items.insert(m_Items.end(), globals.begin(), globals.end());
