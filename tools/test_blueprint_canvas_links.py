@@ -48,6 +48,9 @@ def draw(src, name):
 
 lookup = (block(bp, 'Node* Graph::FindPinOwner(') + '\n' + block(bp, 'const Node* Graph::FindPinOwner(')
           ).replace('if (pin.Id == pinId)', 'if ((VISIT_PIN(), pin.Id == pinId))')
+# Array pins share the colour of their element type.
+lookup += '\n' + '\n'.join(block(bp, start) for start in (
+    'PinType FromValueType(', 'ValueType ToValueType(', 'bool IsArrayPinType(', 'PinType ArrayElementPinType('))
 fixture = (root / 'tools/blueprint_canvas_links_fixture.cpp.in').read_text()
 program = (fixture.replace('/* lookup */', 'namespace Una::Blueprint {\n' + lookup + '\n}')
            .replace('/* color */', block(source, 'ImVec4 PinColorVec('))

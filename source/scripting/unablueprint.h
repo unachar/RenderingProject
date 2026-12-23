@@ -62,6 +62,7 @@ namespace Una::Blueprint
     bool CanConvert(PinType from, PinType to);
     // 変数・関数の引数に使える型の一覧（Exec / Wildcard を除く）
     const std::vector<PinType>& VariableTypes();
+    const std::vector<PinType>& ArrayElementTypes(); // 配列の要素にできる型
 
     // ノードの見た目の種類（ヘッダーの色や形に対応）
     enum class NodeStyle : uint8_t
@@ -181,6 +182,19 @@ namespace Una::Blueprint
         LookAtEntity,
         Countdown,
         SampleMatter,
+        // 配列
+        ArrayMake,
+        ArrayGet,
+        ArraySet,
+        ArrayLength,
+        ArrayLastIndex,
+        ArrayIsValidIndex,
+        ArrayRandom,
+        ArrayCall, // MethodName のメソッドを呼ぶ
+        ForEachLoop,
+        ForEachLoopWithBreak,
+        Timeline,
+        FormatText,
     };
 
     struct PinSpec
@@ -213,6 +227,7 @@ namespace Una::Blueprint
         const MemberFieldSignature* Field = nullptr;
         const MemberMethodSignature* Method = nullptr;
         ValueType OwnerType = ValueType::Void;
+        std::string MethodName; // ArrayCall が呼ぶ UNA のメソッド
         bool Impure = false; // 実行ピンを持つ
     };
 
@@ -243,7 +258,7 @@ namespace Una::Blueprint
         std::string Name;                       // 変数名 / 関数名 / イベント名 / キー名
         PinType ValueType = PinType::Wildcard;  // Wildcard の解決先 / リテラルの型 / コンポーネントの型
         int Count = 0;                          // Sequence / Switch / MultiGate の出力の数
-        std::vector<std::string> Cases;         // Switch on String の候補
+        std::vector<std::string> Cases;         // Switch on String の候補 / Timeline のキー（"時刻,値"）
         std::string Comment;                    // ノードのコメント吹き出し / コメント枠の見出し
         float Width = 0.0f;                     // コメント枠の大きさ
         float Height = 0.0f;
@@ -324,6 +339,25 @@ namespace Una::Blueprint
         std::string MakeUniqueName(const std::string& base) const;
     };
 
+    // Format Text の {名前} を、現れる順に重複なく返す
+    std::vector<std::string> FormatPlaceholders(const std::string& format);
+
+    struct TimelineKey
+    {
+        float Time = 0.0f;
+        float Value = 0.0f;
+    };
+    // Node::Count に保存する
+    enum class TimelineInterpolation : int
+    {
+        Linear = 0,
+        Smooth,
+        Step,
+    };
+    std::vector<TimelineKey> TimelineKeys(const Node& node); // 時刻順。空なら 0→1
+    void SetTimelineKeys(Node& node, const std::vector<TimelineKey>& keys);
+    float EvaluateTimeline(const std::vector<TimelineKey>& keys, TimelineInterpolation interpolation, float time);
+
     // 新しいアセット（BeginPlay / Tick を置いたイベントグラフ）
     Asset MakeDefaultAsset();
     // 関数グラフを追加（入口と戻り値ノードを置く）。戻り値：追加したグラフの番号
@@ -346,6 +380,11 @@ namespace Una::Blueprint
     bool CanConnect(const Graph& graph, uint32_t outputPin, uint32_t inputPin, std::string& outReason);
     // つなぐ（Exec 出力 / データ入力は 1 本だけなので、古いリンクは外す）。Wildcard はこのとき型が決まる
     bool Connect(Asset& asset, Graph& graph, uint32_t outputPin, uint32_t inputPin, std::string& outReason);
+
+    // 選んだノードを新しい関数へ移し、元の場所に呼び出しノードを置く（UE の Collapse to Function）。
+    // graphName は asset 内の文字列でもよいように値で受け取る。失敗したときは何も変えず、空の文字列を返して理由を outReason に入れる。戻り値は関数名
+    std::string CollapseToFunction(Asset& asset, std::string graphName, const std::vector<uint32_t>& nodeIds,
+                                   const std::string& name, std::string& outReason);
 
     // ---------------------------------------------------------------- 保存
     std::string Serialize(const Asset& asset);

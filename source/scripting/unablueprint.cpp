@@ -34,10 +34,28 @@ namespace Una::Blueprint
         return static_cast<ValueType>(static_cast<uint8_t>(type) - (type > PinType::Wildcard ? 1 : 0));
     }
 
+    bool IsArrayPinType(PinType type)
+    {
+        return type == PinType::WildcardArray || IsArrayType(ToValueType(type));
+    }
+
+    PinType ArrayPinTypeOf(PinType elementType)
+    {
+        return FromValueType(ArrayTypeOf(ToValueType(elementType)));
+    }
+
+    PinType ArrayElementPinType(PinType arrayType)
+    {
+        const ValueType type = ToValueType(arrayType);
+        return IsArrayType(type) ? FromValueType(ArrayElementType(type)) : PinType::Wildcard;
+    }
+
     const char* PinTypeCodeName(PinType type)
     {
         switch (type)
         {
+            case PinType::WildcardArray:
+                return "wildcard";
             case PinType::Exec:
                 return "exec";
             case PinType::Wildcard:
@@ -85,6 +103,24 @@ namespace Una::Blueprint
                 return "AnimationModel";
             case PinType::Wildcard:
                 return "Wildcard";
+            case PinType::BoolArray:
+                return "Boolean Array";
+            case PinType::IntArray:
+                return "Integer Array";
+            case PinType::FloatArray:
+                return "Float Array";
+            case PinType::Float2Array:
+                return "Vector2D Array";
+            case PinType::Float3Array:
+                return "Vector Array";
+            case PinType::Float4Array:
+                return "Vector4 Array";
+            case PinType::StringArray:
+                return "String Array";
+            case PinType::EntityArray:
+                return "Entity Array";
+            case PinType::WildcardArray:
+                return "Array";
         }
         return "?";
     }
@@ -133,6 +169,10 @@ namespace Una::Blueprint
         {
             return true;
         }
+        if (from == PinType::WildcardArray || to == PinType::WildcardArray)
+        {
+            return IsArrayPinType(from) && IsArrayPinType(to);
+        }
         if ((from == PinType::Int && to == PinType::Float) || (from == PinType::Float && to == PinType::Int))
         {
             return true;
@@ -146,8 +186,94 @@ namespace Una::Blueprint
             PinType::Bool,   PinType::Int,       PinType::Float,   PinType::Float2,   PinType::Float3,
             PinType::Float4, PinType::String,    PinType::Entity,  PinType::Transform, PinType::Physics,
             PinType::Light,  PinType::Material,  PinType::Camera,  PinType::Move,     PinType::AnimationModel,
+            PinType::BoolArray,   PinType::IntArray,    PinType::FloatArray,  PinType::Float2Array,
+            PinType::Float3Array, PinType::Float4Array, PinType::StringArray, PinType::EntityArray,
         };
         return types;
+    }
+
+    const std::vector<PinType>& ArrayElementTypes()
+    {
+        static const std::vector<PinType> types = {PinType::Bool,   PinType::Int,    PinType::Float,  PinType::Float2,
+                                                   PinType::Float3, PinType::Float4, PinType::String, PinType::Entity};
+        return types;
+    }
+
+    std::vector<std::string> FormatPlaceholders(const std::string& format)
+    {
+        std::vector<std::string> names;
+        for (size_t open = format.find('{'); open != std::string::npos; open = format.find('{', open + 1))
+        {
+            size_t end = open + 1;
+            while (end < format.size() && (std::isalnum(static_cast<unsigned char>(format[end])) || format[end] == '_'))
+            {
+                ++end;
+            }
+            if (end > open + 1 && end < format.size() && format[end] == '}')
+            {
+                const std::string name = format.substr(open + 1, end - open - 1);
+                if (std::find(names.begin(), names.end(), name) == names.end())
+                {
+                    names.push_back(name);
+                }
+            }
+        }
+        return names;
+    }
+
+    std::vector<TimelineKey> TimelineKeys(const Node& node)
+    {
+        std::vector<TimelineKey> keys;
+        for (const auto& text : node.Cases)
+        {
+            TimelineKey key;
+            char* end = nullptr;
+            key.Time = std::strtof(text.c_str(), &end);
+            key.Value = *end == ',' ? std::strtof(end + 1, nullptr) : 0.0f;
+            if (std::isfinite(key.Time) && std::isfinite(key.Value))
+            {
+                key.Time = (std::max)(key.Time, 0.0f);
+                keys.push_back(key);
+            }
+        }
+        std::stable_sort(keys.begin(), keys.end(),
+                         [](const TimelineKey& a, const TimelineKey& b) { return a.Time < b.Time; });
+        if (keys.empty())
+        {
+            keys = {{0.0f, 0.0f}, {1.0f, 1.0f}};
+        }
+        return keys;
+    }
+
+    void SetTimelineKeys(Node& node, const std::vector<TimelineKey>& keys)
+    {
+        node.Cases.clear();
+        for (const auto& key : keys)
+        {
+            char text[64];
+            std::snprintf(text, sizeof(text), "%.6g,%.6g", key.Time, key.Value);
+            node.Cases.push_back(text);
+        }
+    }
+
+    float EvaluateTimeline(const std::vector<TimelineKey>& keys, TimelineInterpolation interpolation, float time)
+    {
+        if (keys.empty() || time <= keys.front().Time)
+        {
+            return keys.empty() ? 0.0f : keys.front().Value;
+        }
+        for (size_t i = 1; i < keys.size(); ++i)
+        {
+            if (time < keys[i].Time)
+            {
+                float t = (time - keys[i - 1].Time) / (keys[i].Time - keys[i - 1].Time);
+                t = interpolation == TimelineInterpolation::Step     ? 0.0f
+                    : interpolation == TimelineInterpolation::Smooth ? t * t * (3.0f - 2.0f * t)
+                                                                     : t;
+                return keys[i - 1].Value + (keys[i].Value - keys[i - 1].Value) * t;
+            }
+        }
+        return keys.back().Value;
     }
 
     namespace
@@ -625,6 +751,7 @@ namespace Una::Blueprint
                 return d;
             };
             std::vector<PinType> equatable = VariableTypes();
+            std::erase_if(equatable, IsArrayPinType);
             add(compare("Math.Equal", "==", "A と B が等しければ true", "equal 等しい 同じ ==", NodeOp::Equal, equatable));
             add(compare("Math.NotEqual", "!=", "A と B が異なれば true", "not equal 異なる !=", NodeOp::NotEqual,
                         equatable));
@@ -676,7 +803,140 @@ namespace Una::Blueprint
                 add(d);
             }
 
+            // ---------------------------------------------------------------- 配列（ArrayElementTypes の型だけを要素にできる）
+            {
+                const auto wildArray = [](const char* name, const char* label = "") {
+                    return Data(name, PinType::WildcardArray, {}, label);
+                };
+                const auto item = [](const char* name, const char* label = "") {
+                    return Data(name, PinType::Wildcard, {}, label);
+                };
+                const auto array = [&](const char* key, const char* title, const char* tooltip, const char* keywords,
+                                       NodeOp nodeOp, bool impure, std::vector<PinSpec> inputs,
+                                       std::vector<PinSpec> outputs, const char* method = "") {
+                    NodeDefinition d;
+                    d.Key = std::string("Array.") + key;
+                    d.Title = title;
+                    d.Category = "Array";
+                    d.Tooltip = tooltip;
+                    d.Keywords = std::string("array 配列 ") + keywords;
+                    d.Op = nodeOp;
+                    d.Style = impure ? NodeStyle::Function : NodeStyle::PureFunction;
+                    d.Impure = impure;
+                    d.UsesWildcard = true;
+                    d.WildcardTypes = ArrayElementTypes();
+                    d.MethodName = method;
+                    if (impure)
+                    {
+                        d.Inputs.push_back(Exec("exec"));
+                        d.Outputs.push_back(Exec("then"));
+                    }
+                    d.Inputs.insert(d.Inputs.end(), inputs.begin(), inputs.end());
+                    d.Outputs.insert(d.Outputs.end(), outputs.begin(), outputs.end());
+                    return d;
+                };
+                const auto result = [](PinType type) { return Data("ReturnValue", type, {}, "Return Value"); };
+                {
+                    auto d = array("Make", "Make Array", "要素を並べて新しい配列を作ります", "make 作成 リスト", NodeOp::ArrayMake,
+                                   false, {}, {wildArray("Array")});
+                    d.DynamicPins = true;
+                    add(d);
+                }
+                add(array("Get", "Get (a copy)", "指定した位置の要素を返します。範囲外なら 0 や空の値になります", "get 取得 要素 添字",
+                          NodeOp::ArrayGet, false, {wildArray("Array"), Data("Index", PinType::Int)}, {item("Item")}));
+                add(array("Set", "Set Array Elem", "指定した位置の要素を書き換えます。Size to Fit なら足りない分だけ長くします",
+                          "set 書き換え 代入", NodeOp::ArraySet, true,
+                          {wildArray("Array"), Data("Index", PinType::Int), item("Item"),
+                           Data("SizeToFit", PinType::Bool, "false", "Size to Fit")},
+                          {}));
+                add(array("Length", "Length", "要素の数を返します", "length count 個数 長さ", NodeOp::ArrayLength, false,
+                          {wildArray("Array")}, {result(PinType::Int)}));
+                add(array("LastIndex", "Last Index", "最後の要素の位置を返します（空なら -1）", "last 最後", NodeOp::ArrayLastIndex,
+                          false, {wildArray("Array")}, {result(PinType::Int)}));
+                add(array("IsValidIndex", "Is Valid Index", "その位置に要素があるかを返します", "valid 範囲", NodeOp::ArrayIsValidIndex,
+                          false, {wildArray("Array"), Data("Index", PinType::Int)}, {result(PinType::Bool)}));
+                add(array("Random", "Random Array Item", "無作為に選んだ要素を返します。空の配列なら 0 や空の値になります", "random ランダム 乱数",
+                          NodeOp::ArrayRandom, false, {wildArray("Array")}, {item("Item")}));
+                add(array("Add", "Add", "末尾に要素を追加します", "add 追加 push", NodeOp::ArrayCall, true,
+                          {wildArray("Array"), item("Item")}, {}, "Add"));
+                add(array("Insert", "Insert", "指定した位置に要素を挿入します", "insert 挿入", NodeOp::ArrayCall, true,
+                          {wildArray("Array"), Data("Index", PinType::Int), item("Item")}, {}, "Insert"));
+                add(array("RemoveIndex", "Remove Index", "指定した位置の要素を取り除きます", "remove 削除", NodeOp::ArrayCall, true,
+                          {wildArray("Array"), Data("Index", PinType::Int)}, {}, "RemoveAt"));
+                add(array("RemoveItem", "Remove Item", "最初に見つかった要素を取り除きます。Return Value は見つかったかどうか", "remove 削除",
+                          NodeOp::ArrayCall, true, {wildArray("Array"), item("Item")}, {result(PinType::Bool)}, "Remove"));
+                add(array("Clear", "Clear", "すべての要素を取り除きます", "clear 空 全消去", NodeOp::ArrayCall, true,
+                          {wildArray("Array")}, {}, "Clear"));
+                add(array("Resize", "Resize", "要素の数を変えます。増えた分は 0 や空の値になります", "resize 長さ", NodeOp::ArrayCall, true,
+                          {wildArray("Array"), Data("Size", PinType::Int)}, {}, "Resize"));
+                add(array("Reverse", "Reverse", "並びを逆にします", "reverse 逆順", NodeOp::ArrayCall, true,
+                          {wildArray("Array")}, {}, "Reverse"));
+                {
+                    auto d = array("Sort", "Sort", "小さい順（文字列は辞書順）に並べます", "sort 並べ替え 整列", NodeOp::ArrayCall, true,
+                                   {wildArray("Array")}, {}, "Sort");
+                    d.WildcardTypes = {PinType::Int, PinType::Float, PinType::String};
+                    add(d);
+                }
+                add(array("Contains", "Contains Item", "要素が含まれるかを返します", "contains 含む", NodeOp::ArrayCall, false,
+                          {wildArray("Array"), item("Item")}, {result(PinType::Bool)}, "Contains"));
+                add(array("Find", "Find Item", "最初に見つかった位置を返します（無ければ -1）", "find index 検索", NodeOp::ArrayCall, false,
+                          {wildArray("Array"), item("Item")}, {result(PinType::Int)}, "IndexOf"));
+                add(array("Copy", "Copy Array", "中身を複製した新しい配列を返します。線をつなぐだけだと同じ配列を共有します", "copy 複製",
+                          NodeOp::ArrayCall, false, {wildArray("Array")}, {wildArray("Copy")}, "Copy"));
+                add(array("Join", "Join", "要素を文字列にして、区切り文字でつなぎます", "join 文字列 連結", NodeOp::ArrayCall, false,
+                          {wildArray("Array"), Data("Separator", PinType::String, ", ")}, {result(PinType::String)}, "Join"));
+
+                const auto forEach = [&](const char* key, const char* title, const char* tooltip, bool withBreak) {
+                    auto d = array(key, title, tooltip, "foreach for each ループ 繰り返し", withBreak ? NodeOp::ForEachLoopWithBreak
+                                                                                               : NodeOp::ForEachLoop,
+                                   false, {}, {});
+                    d.Key = std::string("Flow.") + key;
+                    d.Category = "Flow Control";
+                    d.Style = NodeStyle::FlowControl;
+                    d.Impure = true;
+                    d.Inputs = {Exec("exec"), wildArray("Array")};
+                    if (withBreak)
+                    {
+                        d.Inputs.push_back(Exec("Break", "Break"));
+                    }
+                    d.Outputs = {Exec("LoopBody", "Loop Body"), item("ArrayElement", "Array Element"),
+                                 Data("ArrayIndex", PinType::Int, {}, "Array Index"), Exec("Completed", "Completed")};
+                    return d;
+                };
+                add(forEach("ForEachLoop", "For Each Loop", "配列の要素を順に取り出して Loop Body を実行します", false));
+                add(forEach("ForEachLoopWithBreak", "For Each Loop with Break",
+                            "For Each Loop と同じですが、Break を実行すると途中で抜けます", true));
+            }
+
+            // ---------------------------------------------------------------- タイムライン
+            {
+                NodeDefinition d;
+                d.Key = "Flow.Timeline";
+                d.Title = "Timeline";
+                d.Category = "Flow Control";
+                d.Tooltip = "カーブに沿って値を変えながら、再生中は毎フレーム Update を実行します。\n"
+                            "キーと補間は詳細パネルで編集します。最後のキーの時刻が長さです";
+                d.Keywords = "timeline タイムライン カーブ アニメーション 補間 curve tween";
+                d.Op = NodeOp::Timeline;
+                d.Style = NodeStyle::Latent;
+                d.Inputs = {Exec("Play", "Play"), Exec("PlayFromStart", "Play from Start"), Exec("Stop", "Stop"),
+                            Exec("Reverse", "Reverse"), Data("Loop", PinType::Bool, "false"),
+                            Data("PlayRate", PinType::Float, "1.0", "Play Rate")};
+                d.Outputs = {Exec("Update", "Update"), Exec("Finished", "Finished"), Data("Value", PinType::Float),
+                             Data("Time", PinType::Float)};
+                d.EventGraphOnly = true;
+                d.Impure = true;
+                add(d);
+            }
+
             // ---------------------------------------------------------------- 変換・文字列・ユーティリティ
+            {
+                auto d = op("String.Format", "Format Text", "Utilities|String",
+                            "{名前} の部分を入力ピンの値に置き換えます。文章は詳細パネルで編集します", "format 書式 文字列 埋め込み",
+                            NodeOp::FormatText, {}, {Data("ReturnValue", PinType::String)}, {});
+                d.Style = NodeStyle::PureFunction;
+                add(d);
+            }
             {
                 auto d = op("Convert.ToString", "To String", "Utilities|Conversion", "値を文字列にします",
                             "to string 文字列 変換", NodeOp::ToString, {wild("In")}, {Data("ReturnValue", PinType::String)},
@@ -1047,14 +1307,15 @@ namespace Una::Blueprint
             // コンポーネントのフィールド（Transform.Position など）
             for (const auto& field : ApiCatalog::GetMemberFields())
             {
-                if (IsVectorType(field.OwnerType))
+                if (IsVectorType(field.OwnerType) || IsArrayType(field.OwnerType))
                 {
-                    continue; // ベクトルの x / y / z は Break Vector で扱う
+                    continue; // ベクトルの x / y / z は Break Vector、配列は Array のノードで扱う
                 }
                 const PinType owner = FromValueType(field.OwnerType);
                 const std::string ownerName = GetValueTypeName(field.OwnerType);
                 const PinSpec target = Data("Target", owner, {}, "Target",
-                                            owner == PinType::Entity ? "未接続なら self" : "未接続なら self の " + ownerName);
+                                            owner == PinType::String ? ""
+                                            : owner == PinType::Entity ? "未接続なら self" : "未接続なら self の " + ownerName);
                 {
                     NodeDefinition d;
                     d.Key = "Field:" + ownerName + "." + field.FieldName + ".Get";
@@ -1095,6 +1356,10 @@ namespace Una::Blueprint
             // メソッド（Transform.Translate / Entity.GetName など）
             for (const auto& method : ApiCatalog::GetMemberMethods())
             {
+                if (IsArrayType(method.OwnerType))
+                {
+                    continue; // 型ごとに分けず、Array のノードで扱う
+                }
                 const PinType owner = FromValueType(method.OwnerType);
                 const std::string ownerName = GetValueTypeName(method.OwnerType);
                 const bool vectorOwner = IsVectorType(method.OwnerType);
@@ -1124,7 +1389,7 @@ namespace Una::Blueprint
                     d.Outputs.push_back(Exec("then"));
                 }
                 d.Inputs.push_back(Data("Target", owner, {}, "Target",
-                                        vectorOwner                ? ""
+                                        vectorOwner || owner == PinType::String ? ""
                                         : owner == PinType::Entity ? "未接続なら self"
                                                                    : "未接続なら self の " + ownerName));
                 const auto names = ParseParameterNames(method.DisplaySignature);
@@ -1409,6 +1674,18 @@ namespace Una::Blueprint
                 case NodeOp::SwitchString:
                     node.Cases = {"A", "B"};
                     break;
+                case NodeOp::ArrayMake:
+                    node.Count = 3;
+                    break;
+                case NodeOp::FormatText:
+                    if (node.Name.empty())
+                    {
+                        node.Name = "{A} / {B}";
+                    }
+                    break;
+                case NodeOp::Timeline:
+                    node.Cases = {"0,0", "1,1"};
+                    break;
                 case NodeOp::InputKeyEvent:
                     if (node.Name.empty())
                     {
@@ -1481,7 +1758,12 @@ namespace Una::Blueprint
             {
                 for (auto& pin : *pins)
                 {
-                    if (pin.Type == PinType::Wildcard)
+                    if (pin.Type == PinType::WildcardArray)
+                    {
+                        const PinType array = ArrayPinTypeOf(resolved);
+                        pin.Type = array == PinType::Wildcard ? PinType::WildcardArray : array;
+                    }
+                    else if (pin.Type == PinType::Wildcard)
                     {
                         pin.Type = resolved;
                         if (pin.Default.empty())
@@ -1554,6 +1836,18 @@ namespace Una::Blueprint
                     for (int i = 0; i < (std::max)(node.Count, 1); ++i)
                     {
                         outputs.push_back(Exec("Then" + std::to_string(i), "Then " + std::to_string(i)));
+                    }
+                    break;
+                case NodeOp::ArrayMake:
+                    for (int i = 0; i < (std::max)(node.Count, 0); ++i)
+                    {
+                        inputs.push_back(Data("Item" + std::to_string(i), resolved, {}, "[" + std::to_string(i) + "]"));
+                    }
+                    break;
+                case NodeOp::FormatText:
+                    for (const auto& name : FormatPlaceholders(node.Name))
+                    {
+                        inputs.push_back(Data(name, PinType::String));
                     }
                     break;
                 case NodeOp::MultiGate:
@@ -1907,18 +2201,36 @@ namespace Una::Blueprint
         }
 
         // ノードのワイルドカードピンが、ほかのリンクで型を決められているか
+        bool IsWildcardSpec(const NodeDefinition& def, const Pin& pin)
+        {
+            for (const auto& spec : pin.IsInput ? def.Inputs : def.Outputs)
+            {
+                if (spec.Name == pin.Name)
+                {
+                    return spec.Type == PinType::Wildcard || spec.Type == PinType::WildcardArray;
+                }
+            }
+            // ピンを増やせる Make Array の要素
+            return def.Op == NodeOp::ArrayMake;
+        }
+
+        // ピンを other につないだとき、ノードの Wildcard が何になるか（決められなければ Wildcard）
+        PinType WildcardFor(const NodeDefinition& def, const Pin& pin, PinType other)
+        {
+            for (const auto& spec : pin.IsInput ? def.Inputs : def.Outputs)
+            {
+                if (spec.Name == pin.Name && spec.Type == PinType::WildcardArray)
+                {
+                    return ArrayElementPinType(other);
+                }
+            }
+            return other;
+        }
+
         bool HasOtherWildcardLinks(const Graph& graph, const Node& node, const NodeDefinition& def, uint32_t exceptPin)
         {
-            const auto isWildPin = [&def](const Pin& pin, bool input) {
-                const auto& specs = input ? def.Inputs : def.Outputs;
-                for (const auto& spec : specs)
-                {
-                    if (spec.Name == pin.Name)
-                    {
-                        return spec.Type == PinType::Wildcard;
-                    }
-                }
-                return def.Op == NodeOp::MakeVector || def.Op == NodeOp::BreakVector;
+            const auto isWildPin = [&def](const Pin& pin, bool) {
+                return IsWildcardSpec(def, pin) || def.Op == NodeOp::MakeVector || def.Op == NodeOp::BreakVector;
             };
             for (const auto& pin : node.Inputs)
             {
@@ -1960,15 +2272,7 @@ namespace Una::Blueprint
             {
                 return false;
             }
-            const auto& specs = pin.IsInput ? def->Inputs : def->Outputs;
-            for (const auto& spec : specs)
-            {
-                if (spec.Name == pin.Name)
-                {
-                    return spec.Type == PinType::Wildcard;
-                }
-            }
-            return false;
+            return IsWildcardSpec(*def, pin);
         }
     }
 
@@ -1996,19 +2300,24 @@ namespace Una::Blueprint
         PinType fromType = from->Type;
         PinType toType = to->Type;
         // ワイルドカード：まだ型が決まっていない（ほかにつながっていない）なら、相手の型に合わせられる
-        if (IsWildcardPin(*fromNode, *from) && !HasOtherWildcardLinks(graph, *fromNode, *FindDefinition(fromNode->Key), from->Id))
-        {
-            if (IsWildcardAllowed(*FindDefinition(fromNode->Key), toType == PinType::Wildcard ? fromType : toType))
+        const auto adapts = [&graph](const Node& node, const Pin& pin, PinType other) {
+            if (other == PinType::Wildcard || other == PinType::WildcardArray || !IsWildcardPin(node, pin))
             {
-                fromType = toType == PinType::Wildcard ? fromType : toType;
+                return false;
             }
+            const NodeDefinition& def = *FindDefinition(node.Key);
+            const PinType resolved = WildcardFor(def, pin, other);
+            return resolved != PinType::Wildcard && IsWildcardAllowed(def, resolved) &&
+                   !HasOtherWildcardLinks(graph, node, def, pin.Id);
+        };
+        // 両方とも合わせられるときは、線の流れに沿って出力の型を優先する
+        if (adapts(*toNode, *to, fromType))
+        {
+            toType = fromType;
         }
-        if (IsWildcardPin(*toNode, *to) && !HasOtherWildcardLinks(graph, *toNode, *FindDefinition(toNode->Key), to->Id))
+        else if (adapts(*fromNode, *from, toType))
         {
-            if (fromType != PinType::Wildcard && IsWildcardAllowed(*FindDefinition(toNode->Key), fromType))
-            {
-                toType = fromType;
-            }
+            fromType = toType;
         }
         if ((fromType == PinType::Exec) != (toType == PinType::Exec) && fromType != PinType::Wildcard &&
             toType != PinType::Wildcard)
@@ -2040,7 +2349,7 @@ namespace Una::Blueprint
             return false;
         }
         // ワイルドカードの型を決める
-        for (int pass = 0; pass < 2; ++pass)
+        for (int pass = 1; pass >= 0; --pass) // 入力側を先に。揃えば出力側はそのまま
         {
             Pin* from = nullptr;
             Pin* to = nullptr;
@@ -2055,13 +2364,18 @@ namespace Una::Blueprint
             const PinType otherType = pass == 0 ? to->Type : from->Type;
             const NodeDefinition* def = FindDefinition(wildNode->Key);
             if (!def || !IsWildcardPin(*wildNode, *wildPin) || otherType == PinType::Wildcard ||
-                wildPin->Type == otherType || HasOtherWildcardLinks(graph, *wildNode, *def, wildPin->Id) ||
-                !IsWildcardAllowed(*def, otherType))
+                otherType == PinType::WildcardArray || wildPin->Type == otherType ||
+                HasOtherWildcardLinks(graph, *wildNode, *def, wildPin->Id))
+            {
+                continue;
+            }
+            const PinType resolved = WildcardFor(*def, *wildPin, otherType);
+            if (resolved == PinType::Wildcard || !IsWildcardAllowed(*def, resolved))
             {
                 continue;
             }
             // UE と同じく、最初につないだ相手の型になる
-            wildNode->ValueType = otherType;
+            wildNode->ValueType = resolved;
             ReconstructNode(asset, graph, *wildNode);
         }
         Pin* from = nullptr;
@@ -2085,6 +2399,265 @@ namespace Una::Blueprint
                           graph.Links.end());
         graph.Links.push_back({asset.AllocateId(), outputPin, inputPin});
         return true;
+    }
+
+    std::string CollapseToFunction(Asset& asset, std::string graphName, const std::vector<uint32_t>& nodeIds,
+                                   const std::string& name, std::string& outReason)
+    {
+        const Graph* original = asset.FindGraph(graphName);
+        if (!original)
+        {
+            outReason = "グラフが見つかりません";
+            return {};
+        }
+        std::vector<Node> moved;
+        for (const auto& node : original->Nodes)
+        {
+            if (std::find(nodeIds.begin(), nodeIds.end(), node.Id) == nodeIds.end())
+            {
+                continue;
+            }
+            const NodeDefinition* def = FindDefinition(node.Key);
+            if (!def || def->EventGraphOnly || def->Style == NodeStyle::Event || def->Op == NodeOp::FunctionEntry ||
+                def->Op == NodeOp::FunctionResult)
+            {
+                outReason = "「" + NodeTitle(asset, node) + "」は関数の中へ移せません（イベントや時間を待つノードは対象外です）";
+                return {};
+            }
+            moved.push_back(node);
+        }
+        const bool hasContent = std::any_of(moved.begin(), moved.end(), [](const Node& node) {
+            return !node.Inputs.empty() || !node.Outputs.empty(); // コメントだけではない
+        });
+        if (!hasContent)
+        {
+            outReason = "関数にまとめるノードを選んでください";
+            return {};
+        }
+
+        const auto owns = [&moved](uint32_t pinId, const Pin** outPin) {
+            for (const auto& node : moved)
+            {
+                for (const auto* pins : {&node.Inputs, &node.Outputs})
+                {
+                    for (const auto& pin : *pins)
+                    {
+                        if (pin.Id == pinId)
+                        {
+                            *outPin = &pin;
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        // 境界をまたぐ線を、実行の入口と出口、引数、戻り値に分ける
+        struct Argument
+        {
+            uint32_t Source = 0; // 外側の出力ピン
+            std::string Name;
+            PinType Type = PinType::Float;
+            std::vector<uint32_t> Targets;
+        };
+        std::vector<Link> inner;
+        std::vector<uint32_t> callers;  // 外側の実行出力
+        std::vector<uint32_t> exits;    // 内側の実行出力
+        uint32_t entryPin = 0, nextPin = 0, resultPin = 0;
+        PinType resultType = PinType::Float;
+        std::vector<uint32_t> readers;  // 戻り値を使う外側の入力
+        std::vector<Argument> arguments;
+        for (const auto& link : original->Links)
+        {
+            const Pin* from = nullptr;
+            const Pin* to = nullptr;
+            const bool fromInside = owns(link.From, &from);
+            const bool toInside = owns(link.To, &to);
+            if (fromInside && toInside)
+            {
+                inner.push_back(link);
+            }
+            else if (toInside && to->Type == PinType::Exec)
+            {
+                if (entryPin != 0 && entryPin != link.To)
+                {
+                    outReason = "外から実行する入口が2つ以上あります。1つになるように選んでください";
+                    return {};
+                }
+                entryPin = link.To;
+                callers.push_back(link.From);
+            }
+            else if (fromInside && from->Type == PinType::Exec)
+            {
+                if (nextPin != 0 && nextPin != link.To)
+                {
+                    outReason = "外へ続く実行の出口が2つ以上あります。1つになるように選んでください";
+                    return {};
+                }
+                nextPin = link.To;
+                exits.push_back(link.From);
+            }
+            else if (toInside)
+            {
+                auto found = std::find_if(arguments.begin(), arguments.end(),
+                                          [&](const Argument& a) { return a.Source == link.From; });
+                if (found == arguments.end())
+                {
+                    Argument argument;
+                    argument.Source = link.From;
+                    const Pin* source = nullptr;
+                    const Node* sourceNode = original->FindPinOwner(link.From, &source);
+                    argument.Type = source ? source->Type : to->Type;
+                    argument.Name = sourceNode && sourceNode->Key == "Variable.Get" ? sourceNode->Name : to->Name;
+                    std::erase_if(argument.Name,
+                                  [](unsigned char c) { return !(c < 128 && (std::isalnum(c) || c == '_')); });
+                    if (argument.Name.empty() || std::isdigit(static_cast<unsigned char>(argument.Name[0])))
+                    {
+                        argument.Name = "Value" + argument.Name;
+                    }
+                    const std::string base = argument.Name;
+                    for (int number = 2; std::any_of(arguments.begin(), arguments.end(),
+                                                     [&](const Argument& a) { return a.Name == argument.Name; });
+                         ++number)
+                    {
+                        argument.Name = base + std::to_string(number);
+                    }
+                    arguments.push_back(std::move(argument));
+                    found = arguments.end() - 1;
+                }
+                found->Targets.push_back(link.To);
+            }
+            else if (fromInside)
+            {
+                if (resultPin != 0 && resultPin != link.From)
+                {
+                    outReason = "外で使われる値が2つ以上あります。関数が返せる値は1つなので、選び直すか変数に入れてください";
+                    return {};
+                }
+                resultPin = link.From;
+                resultType = from->Type;
+                readers.push_back(link.To);
+            }
+        }
+        const bool impure = std::any_of(moved.begin(), moved.end(), [](const Node& node) {
+            return FindDefinition(node.Key)->Op != NodeOp::Comment && !IsPureNode(node);
+        });
+        if (impure && entryPin == 0)
+        {
+            outReason = "実行ピンのあるノードが、外のどこからも実行されていません";
+            return {};
+        }
+        if (impure && resultPin != 0 && exits.empty())
+        {
+            // 値を返す場所を決めるため、つながっていない then を探す
+            for (const auto& node : moved)
+            {
+                for (const auto& pin : node.Outputs)
+                {
+                    const bool used = std::any_of(inner.begin(), inner.end(),
+                                                  [&](const Link& link) { return link.From == pin.Id; });
+                    if (pin.Type == PinType::Exec && pin.Name == "then" && !used)
+                    {
+                        exits.push_back(pin.Id);
+                    }
+                }
+            }
+        }
+
+        float minX = moved[0].X, minY = moved[0].Y, maxX = moved[0].X, centerX = 0, centerY = 0;
+        for (const auto& node : moved)
+        {
+            minX = (std::min)(minX, node.X);
+            minY = (std::min)(minY, node.Y);
+            maxX = (std::max)(maxX, node.X);
+            centerX += node.X / static_cast<float>(moved.size());
+            centerY += node.Y / static_cast<float>(moved.size());
+        }
+
+        const int index = AddFunctionGraph(asset, name); // これ以降 original は無効
+        Graph& function = asset.Graphs[static_cast<size_t>(index)];
+        const std::string functionName = function.Name;
+        function.Pure = !impure;
+        function.HasOutput = resultPin != 0;
+        function.OutputType = resultType;
+        for (const auto& argument : arguments)
+        {
+            function.Inputs.push_back({argument.Name, argument.Type});
+        }
+        const uint32_t entryId = function.Nodes[0].Id;
+        const uint32_t returnId = function.Nodes[1].Id;
+        for (auto& node : moved)
+        {
+            node.X -= minX - 320.0f;
+            node.Y -= minY;
+            function.Nodes.push_back(std::move(node));
+        }
+        function.Links = std::move(inner);
+        function.FindNode(returnId)->X = maxX - minX + 700.0f;
+        ReconstructNode(asset, function, *function.FindNode(entryId));
+        ReconstructNode(asset, function, *function.FindNode(returnId));
+        const auto pinOf = [](const Node& node, const std::string& pinName, bool input) -> uint32_t {
+            for (const auto& pin : input ? node.Inputs : node.Outputs)
+            {
+                if (pin.Name == pinName)
+                {
+                    return pin.Id;
+                }
+            }
+            return 0;
+        };
+        // 型はすでに確かめてあるので、Wildcard の解決をやり直さずに直接つなぐ
+        const auto connect = [&asset](Graph& graph, uint32_t from, uint32_t to) {
+            if (from != 0 && to != 0)
+            {
+                graph.Links.push_back({asset.AllocateId(), from, to});
+            }
+        };
+        const uint32_t entryOut = pinOf(*function.FindNode(entryId), "then", false);
+        const uint32_t returnIn = pinOf(*function.FindNode(returnId), "exec", true);
+        connect(function, entryOut, impure ? entryPin : returnIn);
+        for (const uint32_t exit : exits)
+        {
+            connect(function, exit, returnIn);
+        }
+        for (const auto& argument : arguments)
+        {
+            for (const uint32_t target : argument.Targets)
+            {
+                connect(function, pinOf(*function.FindNode(entryId), argument.Name, false), target);
+            }
+        }
+        if (resultPin != 0)
+        {
+            connect(function, resultPin, pinOf(*function.FindNode(returnId), "ReturnValue", true));
+        }
+
+        Graph& source = *asset.FindGraph(graphName);
+        for (const uint32_t id : nodeIds)
+        {
+            source.RemoveNode(id);
+        }
+        const uint32_t callId = AddNode(asset, source, "Function.Call", centerX, centerY, functionName).Id;
+        const Node& call = *source.FindNode(callId);
+        for (const uint32_t caller : callers)
+        {
+            connect(source, caller, pinOf(call, "exec", true));
+        }
+        if (nextPin != 0)
+        {
+            connect(source, pinOf(call, "then", false), nextPin);
+        }
+        for (const auto& argument : arguments)
+        {
+            connect(source, argument.Source, pinOf(call, argument.Name, true));
+        }
+        for (const uint32_t reader : readers)
+        {
+            connect(source, pinOf(call, "ReturnValue", false), reader);
+        }
+        outReason.clear();
+        return functionName;
     }
 
     // ======================================================================== JSON（保存形式）

@@ -49,6 +49,10 @@ namespace
     // ------------------------------------------------------------------ 色（UE のピンの色に合わせる）
     ImVec4 PinColorVec(BP::PinType type)
     {
+        if (BP::IsArrayPinType(type)) // 配列は要素と同じ色。形で区別する
+        {
+            type = BP::ArrayElementPinType(type);
+        }
         switch (type)
         {
             case BP::PinType::Exec:
@@ -85,8 +89,9 @@ namespace
                 return {0.58f, 0.50f, 1.0f, 1.0f};
             case BP::PinType::Wildcard:
                 return {0.62f, 0.62f, 0.64f, 1.0f};
+            default:
+                return {1, 1, 1, 1};
         }
-        return {1, 1, 1, 1};
     }
 
     ImU32 PinColor(BP::PinType type, float alpha = 1.0f)
@@ -162,8 +167,34 @@ namespace
         }
     }
 
+    // 配列ピン：3×3 の格子（未接続は中央を抜く）
+    void ArrayPinIcon(bool connected, ImU32 color)
+    {
+        const float lineHeight = ImGui::GetTextLineHeight();
+        ImGui::Dummy(ImVec2(PinIconWidth(), lineHeight));
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const float size = lineHeight * 0.66f;
+        const float cell = size / 3.0f;
+        const float x0 = min.x + 1.0f;
+        const float y0 = min.y + (lineHeight - size) * 0.5f;
+        for (int i = 0; i < 9; ++i)
+        {
+            if (i == 4 && !connected)
+            {
+                continue;
+            }
+            const ImVec2 corner(x0 + static_cast<float>(i % 3) * cell, y0 + static_cast<float>(i / 3) * cell);
+            ImGui::GetWindowDrawList()->AddRectFilled(corner, {corner.x + cell * 0.72f, corner.y + cell * 0.72f}, color);
+        }
+    }
+
     void PinIcon(const BP::Pin& pin, bool connected)
     {
+        if (BP::IsArrayPinType(pin.Type))
+        {
+            ArrayPinIcon(connected, PinColor(pin.Type));
+            return;
+        }
         if (pin.Type == BP::PinType::Exec)
         {
             ExecPinIcon(connected, PinColor(pin.Type));
@@ -271,6 +302,7 @@ namespace
         uint32_t FocusNode = 0;
         int FocusDelay = 0;
         std::vector<uint32_t> PendingSelect;
+        std::vector<uint32_t> PendingCollapse; // 関数にまとめるノード
 
         // 変数のドロップ（Get / Set を選ぶ）
         std::string DropVariable;
@@ -1439,6 +1471,236 @@ namespace
         return changed;
     }
 
+    // 配列変数の既定値。";" で区切った文字列を行ごとに編集する
+    bool ArrayDefaultEditor(BP::PinType type, std::string& value)
+    {
+        const BP::PinType element = BP::ArrayElementPinType(type);
+        std::vector<std::string> items;
+        if (!value.empty())
+        {
+            const bool commas = element == BP::PinType::Bool || element == BP::PinType::Int || element == BP::PinType::Float;
+            std::string item;
+            for (const char c : value + ";")
+            {
+                if (c == ';' || (commas && c == ','))
+                {
+                    items.push_back(std::move(item));
+                    item.clear();
+                }
+                else
+                {
+                    item.push_back(c);
+                }
+            }
+        }
+        bool changed = false;
+        int remove = -1;
+        const float buttonWidth = ImGui::GetFrameHeight();
+        for (size_t i = 0; i < items.size(); ++i)
+        {
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("[%zu]", i);
+            ImGui::SameLine(44.0f);
+            const int components = (std::max)(1, Una::GetVectorDimension(BP::ToValueType(element)));
+            const float available = ImGui::GetContentRegionAvail().x - buttonWidth - 8.0f;
+            const float width = (available - static_cast<float>(components - 1) * 4.0f) / static_cast<float>(components);
+            if (ValueEditor("item", element, items[i], (std::max)(width, 30.0f)))
+            {
+                std::erase(items[i], ';'); // 区切り文字は要素に入れられない
+                changed = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("×", {buttonWidth, 0.0f}))
+            {
+                remove = static_cast<int>(i);
+            }
+            ImGui::SetItemTooltip("この要素を取り除く");
+            ImGui::PopID();
+        }
+        if (remove >= 0)
+        {
+            items.erase(items.begin() + remove);
+            changed = true;
+        }
+        if (ImGui::Button("+ 要素を追加"))
+        {
+            items.push_back(items.empty() ? "0" : items.back());
+            if (items.size() == 1 && (element == BP::PinType::String || element == BP::PinType::Entity))
+            {
+                items[0] = element == BP::PinType::String ? "Text" : "";
+            }
+            changed = true;
+        }
+        if (items.empty())
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("空の配列");
+        }
+        if (changed)
+        {
+            value.clear();
+            for (size_t i = 0; i < items.size(); ++i)
+            {
+                value += (i ? ";" : "") + items[i];
+            }
+            if (items.size() == 1 && items[0].empty())
+            {
+                value = " "; // 空の要素1つと、空の配列を区別する
+            }
+        }
+        return changed;
+    }
+
+    // キーをドラッグで動かし、ダブルクリックで追加、右クリックで削除する
+    bool TimelineEditor(BP::Node& node)
+    {
+        auto keys = BP::TimelineKeys(node);
+        bool changed = false;
+        int mode = std::clamp(node.Count, 0, 2);
+        if (ImGui::Combo("補間", &mode, "直線\0滑らか\0階段\0"))
+        {
+            node.Count = mode;
+            changed = true;
+        }
+        const auto interpolation = static_cast<BP::TimelineInterpolation>(mode);
+
+        float low = keys[0].Value, high = keys[0].Value;
+        for (const auto& key : keys)
+        {
+            low = (std::min)(low, key.Value);
+            high = (std::max)(high, key.Value);
+        }
+        // ドラッグ中に縮尺が変わると手元がずれるので、離すまで範囲を固定する
+        static uint32_t dragNode = 0;
+        static int dragKey = -1;
+        static float viewLow = 0, viewHigh = 1, viewLength = 1;
+        if (dragNode != node.Id || dragKey < 0)
+        {
+            const float margin = (std::max)((high - low) * 0.12f, 0.05f);
+            viewLow = low - margin;
+            viewHigh = high + margin;
+            viewLength = (std::max)(keys.back().Time, 0.1f) * 1.05f;
+        }
+
+        const ImVec2 size((std::max)(ImGui::GetContentRegionAvail().x, 80.0f), 140.0f);
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##TimelineCurve", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+        const bool hovered = ImGui::IsItemHovered();
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const auto toScreen = [&](float time, float value) {
+            return ImVec2(origin.x + time / viewLength * size.x,
+                          origin.y + size.y - (value - viewLow) / (viewHigh - viewLow) * size.y);
+        };
+        draw->AddRectFilled(origin, {origin.x + size.x, origin.y + size.y}, ImGui::GetColorU32(ImGuiCol_FrameBg), 4.0f);
+        draw->PushClipRect(origin, {origin.x + size.x, origin.y + size.y}, true);
+        const ImU32 grid = ImGui::GetColorU32(ImGuiCol_Border, 0.6f);
+        for (int i = 1; i < 4; ++i)
+        {
+            const float y = origin.y + size.y * static_cast<float>(i) / 4.0f;
+            const float x = origin.x + size.x * static_cast<float>(i) / 4.0f;
+            draw->AddLine({origin.x, y}, {origin.x + size.x, y}, grid);
+            draw->AddLine({x, origin.y}, {x, origin.y + size.y}, grid);
+        }
+        const ImU32 color = PinColor(BP::PinType::Float);
+        ImVec2 previous = toScreen(0.0f, BP::EvaluateTimeline(keys, interpolation, 0.0f));
+        constexpr int samples = 96;
+        for (int i = 1; i <= samples; ++i)
+        {
+            const float time = viewLength * static_cast<float>(i) / samples;
+            const ImVec2 point = toScreen(time, BP::EvaluateTimeline(keys, interpolation, time));
+            draw->AddLine(previous, point, color, 2.0f);
+            previous = point;
+        }
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+        int hot = -1;
+        for (size_t i = 0; i < keys.size(); ++i)
+        {
+            const ImVec2 point = toScreen(keys[i].Time, keys[i].Value);
+            const float dx = mouse.x - point.x, dy = mouse.y - point.y;
+            if (hovered && dx * dx + dy * dy < 81.0f)
+            {
+                hot = static_cast<int>(i);
+            }
+            const bool active = dragNode == node.Id && dragKey == static_cast<int>(i);
+            draw->AddCircleFilled(point, hot == static_cast<int>(i) || active ? 6.0f : 4.5f, color);
+            draw->AddCircle(point, 6.5f, IM_COL32(0, 0, 0, 160));
+        }
+        draw->PopClipRect();
+
+        const float mouseTime = std::clamp((mouse.x - origin.x) / size.x * viewLength, 0.0f, viewLength);
+        const float mouseValue = viewLow + (origin.y + size.y - mouse.y) / size.y * (viewHigh - viewLow);
+        if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && hot < 0)
+        {
+            keys.push_back({mouseTime, mouseValue});
+            changed = true;
+        }
+        else if (hovered && hot >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+        {
+            dragNode = node.Id;
+            dragKey = hot;
+        }
+        else if (hovered && hot >= 0 && keys.size() > 1 && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+        {
+            keys.erase(keys.begin() + hot);
+            changed = true;
+        }
+        if (dragNode == node.Id && dragKey >= 0)
+        {
+            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) || dragKey >= static_cast<int>(keys.size()))
+            {
+                dragKey = -1;
+            }
+            else if (ImGui::GetIO().MouseDelta.x != 0.0f || ImGui::GetIO().MouseDelta.y != 0.0f)
+            {
+                // 隣のキーを追い越さない
+                const float before = dragKey > 0 ? keys[static_cast<size_t>(dragKey) - 1].Time : 0.0f;
+                const float after = dragKey + 1 < static_cast<int>(keys.size()) ? keys[static_cast<size_t>(dragKey) + 1].Time
+                                                                               : mouseTime;
+                keys[static_cast<size_t>(dragKey)] = {std::clamp(mouseTime, before, (std::max)(before, after)), mouseValue};
+                changed = true;
+            }
+        }
+        if (hovered)
+        {
+            ImGui::SetTooltip("%.3g 秒 : %.3g\nダブルクリックでキーを追加、ドラッグで移動、右クリックで削除", mouseTime,
+                              BP::EvaluateTimeline(keys, interpolation, mouseTime));
+        }
+
+        for (size_t i = 0; i < keys.size(); ++i)
+        {
+            ImGui::PushID(static_cast<int>(i));
+            float pair[2] = {keys[i].Time, keys[i].Value};
+            ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() - 6.0f);
+            ImGui::DragFloat2("##key", pair, 0.01f, 0.0f, 0.0f, "%.3g");
+            if (ImGui::IsItemEdited())
+            {
+                keys[i] = {(std::max)(pair[0], 0.0f), pair[1]};
+                changed = true;
+            }
+            ImGui::SetItemTooltip("時刻（秒）と値");
+            ImGui::SameLine();
+            ImGui::BeginDisabled(keys.size() < 2);
+            if (ImGui::Button("×"))
+            {
+                keys.erase(keys.begin() + static_cast<std::ptrdiff_t>(i));
+                changed = true;
+            }
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        if (ImGui::Button("+ キーを追加"))
+        {
+            keys.push_back({keys.back().Time + 1.0f, keys.back().Value});
+            changed = true;
+        }
+        if (changed)
+        {
+            BP::SetTimelineKeys(node, keys);
+        }
+        return changed;
+    }
+
     // ------------------------------------------------------------------ デバッグ（再生中）
     Una::ScriptRuntimeInstance* DebugRuntime()
     {
@@ -1635,12 +1897,19 @@ namespace
                 return "カスタムイベントを呼ぶ";
             case BP::NodeOp::CallFunction:
                 return "Target is self";
+            case BP::NodeOp::FormatText:
+                return node.Name.size() <= 48 ? node.Name : node.Name.substr(0, 45) + "...";
+            case BP::NodeOp::Timeline:
+            {
+                char text[48];
+                snprintf(text, sizeof(text), "%.3g 秒 / キー %zu 個", BP::TimelineKeys(node).back().Time, BP::TimelineKeys(node).size());
+                return text;
+            }
             case BP::NodeOp::CallStatic:
                 return def->Static ? def->Static->NamespaceName + "::" + def->Static->FunctionName : std::string();
             default:
                 break;
         }
-        (void)node;
         return {};
     }
 
@@ -2190,6 +2459,24 @@ namespace
     }
 
     // 線をダブルクリック：中継点を入れる
+    void CollapsePending(const std::string& graphName)
+    {
+        const auto nodes = std::move(s.PendingCollapse);
+        s.PendingCollapse.clear();
+        std::string reason;
+        const std::string function = BP::CollapseToFunction(s.Asset, graphName, nodes, "NewFunction", reason);
+        if (function.empty())
+        {
+            s.Message = reason;
+            return;
+        }
+        s.Message = "関数「" + function + "」にまとめました。名前は詳細パネルで変えられます";
+        s.Details = DetailsKind::Function;
+        s.DetailsName = function;
+        s.Selection.clear();
+        MarkChanged();
+    }
+
     void InsertReroute(BP::Graph& graph, uint32_t linkId, ImVec2 canvasPosition)
     {
         const auto link = std::find_if(graph.Links.begin(), graph.Links.end(), [&](const BP::Link& l) { return l.Id == linkId; });
@@ -2702,6 +2989,10 @@ namespace
                 if (EditorMenus::MenuItem(VectorIcons::Icon::Comment, "コメントで囲む", "C"))
                 {
                     WrapInComment(graph, targets);
+                }
+                if (EditorMenus::MenuItem(VectorIcons::Icon::Function, "関数にまとめる"))
+                {
+                    s.PendingCollapse = targets; // グラフの配列が作り直されるので、描画の後で行う
                 }
                 if (EditorMenus::Menu(VectorIcons::Icon::Arrange, "整列", targets.size() > 1))
                 {
@@ -3437,10 +3728,16 @@ namespace
             ReconstructReferences(variable.Name);
             MarkChanged();
         }
+        if (BP::IsArrayPinType(variable.Type))
+        {
+            variable.Editable = false; // UNA の @editable は配列に使えない
+        }
+        ImGui::BeginDisabled(BP::IsArrayPinType(variable.Type));
         if (ImGui::Checkbox("インスタンス編集可能", &variable.Editable))
         {
             MarkChanged();
         }
+        ImGui::EndDisabled();
         ImGui::SetItemTooltip("インスペクターでエンティティごとに値を変えられるようにします（UNA の @editable）");
         if (variable.Type == BP::PinType::Float || variable.Type == BP::PinType::Int)
         {
@@ -3477,6 +3774,13 @@ namespace
         if (BP::IsComponentPinType(variable.Type))
         {
             ImGui::TextDisabled("コンポーネントは既定値なし（null）。BeginPlay で Get Component などを入れます");
+        }
+        else if (BP::IsArrayPinType(variable.Type))
+        {
+            if (ArrayDefaultEditor(variable.Type, variable.Default))
+            {
+                MarkChanged();
+            }
         }
         else if (ValueEditor("Default", variable.Type, variable.Default, 70.0f, false, variable.IsColor))
         {
@@ -3710,14 +4014,34 @@ namespace
                     ImGui::EndCombo();
                 }
                 break;
+            case BP::NodeOp::Timeline:
+                if (TimelineEditor(node))
+                {
+                    MarkChanged();
+                }
+                break;
+            case BP::NodeOp::FormatText:
+            {
+                char text[512];
+                snprintf(text, sizeof(text), "%s", node.Name.c_str());
+                if (ImGui::InputTextMultiline("文章", text, sizeof(text), {0.0f, ImGui::GetTextLineHeight() * 4.0f}))
+                {
+                    node.Name = text;
+                    reconstruct();
+                }
+                ImGui::TextDisabled("{名前} が入力ピンになります（英数字と _）");
+                break;
+            }
+            case BP::NodeOp::ArrayMake:
             case BP::NodeOp::Sequence:
             case BP::NodeOp::MultiGate:
             case BP::NodeOp::SwitchInt:
             {
                 int count = node.Count;
-                if (ImGui::InputInt("出力の数", &count))
+                const bool items = def->Op == BP::NodeOp::ArrayMake;
+                if (ImGui::InputInt(items ? "要素の数" : "出力の数", &count))
                 {
-                    node.Count = std::clamp(count, 1, 32);
+                    node.Count = std::clamp(count, items ? 0 : 1, items ? 64 : 32);
                     reconstruct();
                 }
                 break;
@@ -3818,7 +4142,8 @@ namespace
         for (auto& pin : node.Inputs)
         {
             if (pin.Type == BP::PinType::Exec || graph.IsPinLinked(pin.Id) ||
-                (BP::IsComponentPinType(pin.Type) && pin.Name != "Target") || pin.Type == BP::PinType::Wildcard)
+                (BP::IsComponentPinType(pin.Type) && pin.Name != "Target") || pin.Type == BP::PinType::Wildcard ||
+                BP::IsArrayPinType(pin.Type))
             {
                 continue;
             }
@@ -4450,6 +4775,10 @@ void UnaBlueprintWindow::Draw(bool* open)
                 std::vector<std::string> crumbs = {PathToUtf8(s.Path.stem()), graph->Name};
                 GraphUI::Breadcrumb(crumbs);
                 DrawCanvas(*graph);
+                if (!s.PendingCollapse.empty())
+                {
+                    CollapsePending(std::string(graph->Name));
+                }
             }
             ImGui::EndChild();
             if (!s.Maximized)

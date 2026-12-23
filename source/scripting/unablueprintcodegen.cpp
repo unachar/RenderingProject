@@ -171,6 +171,29 @@ namespace Una::Blueprint
                 case PinType::Entity:
                     return value.empty() ? "null" : "World::FindEntity(" + QuoteString(value) + ")";
                 default:
+                    if (IsArrayPinType(type))
+                    {
+                        // 要素は ; で区切る。1 成分の数値は , でもよい
+                        const PinType element = ArrayElementPinType(type);
+                        const bool commas = element == PinType::Bool || element == PinType::Int || element == PinType::Float;
+                        std::string code = "[";
+                        std::string item;
+                        std::stringstream stream(value);
+                        std::string text = value;
+                        if (commas)
+                        {
+                            std::replace(text.begin(), text.end(), ',', ';');
+                        }
+                        stream.str(text);
+                        while (std::getline(stream, item, ';'))
+                        {
+                            const size_t begin = item.find_first_not_of(" \t\n");
+                            const size_t end = item.find_last_not_of(" \t\n");
+                            item = begin == std::string::npos ? "" : item.substr(begin, end - begin + 1);
+                            code += (code.size() > 1 ? ", " : "") + LiteralFor(element, item);
+                        }
+                        return code + "]";
+                    }
                     if (IsComponentPinType(type) && !value.empty())
                     {
                         return "World::FindEntity(" + QuoteString(value) + ").GetComponent<" + PinTypeCodeName(type) + ">()";
@@ -701,9 +724,146 @@ namespace Una::Blueprint
                 return Postfix(In(node, "Target", PinType::Entity)) + "." + operation + "<" + type + ">()";
             }
 
+            // 関数名に使える型名（float[] → floatArray）
+            static std::string TypeIdentifier(PinType type)
+            {
+                std::string name = PinTypeCodeName(type);
+                return IsArrayPinType(type) ? name.substr(0, name.size() - 2) + "Array" : name;
+            }
+
+            void AddHelperFunction(const std::vector<std::string>& text)
+            {
+                std::vector<Line> lines;
+                for (const auto& line : text)
+                {
+                    lines.push_back({line, {}, 0});
+                }
+                m_Functions.push_back(std::move(lines));
+            }
+
+            // 範囲外でも止まらない取り出し
+            std::string ArrayGetHelper(PinType element)
+            {
+                const std::string name = "__bpGet_" + TypeIdentifier(element);
+                if (m_SelectHelpers.insert(name).second)
+                {
+                    const std::string type = PinTypeCodeName(element);
+                    AddHelperFunction({type + " " + name + "(" + type + "[] items, int index)", "{",
+                                       "    return index >= 0 && index < items.Length ? items[index] : " +
+                                           LiteralFor(element, DefaultFor(element)) + ";",
+                                       "}"});
+                }
+                return name;
+            }
+
+            std::string ArrayRandomHelper(PinType element)
+            {
+                const std::string get = ArrayGetHelper(element);
+                const std::string name = "__bpRandom_" + TypeIdentifier(element);
+                if (m_SelectHelpers.insert(name).second)
+                {
+                    const std::string type = PinTypeCodeName(element);
+                    AddHelperFunction({type + " " + name + "(" + type + "[] items)", "{",
+                                       "    return " + get + "(items, Random::RangeInt(0, items.Length));", "}"});
+                }
+                return name;
+            }
+
+            // 書き込むノードの配列。つながっていないと変更がどこにも残らない
+            std::string ArrayTarget(const Node& node)
+            {
+                if (!IsLinked(node, "Array"))
+                {
+                    Error(node.Id, "Array に配列をつないでください");
+                }
+                return Postfix(In(node, "Array"));
+            }
+
+            std::string ArrayCallExpression(const Node& node, const NodeDefinition& def)
+            {
+                std::string arguments;
+                for (const auto& pin : node.Inputs)
+                {
+                    if (pin.Type != PinType::Exec && pin.Name != "Array")
+                    {
+                        arguments += (arguments.empty() ? "" : ", ") + In(node, pin.Name);
+                    }
+                }
+                return (def.Impure ? ArrayTarget(node) : Postfix(In(node, "Array"))) + "." + def.MethodName + "(" +
+                       arguments + ")";
+            }
+
+            std::string FormatExpression(const Node& node)
+            {
+                std::string code = "(\"\"";
+                std::string text;
+                const auto flush = [&] {
+                    if (!text.empty())
+                    {
+                        code += " + " + QuoteString(text);
+                        text.clear();
+                    }
+                };
+                for (size_t i = 0; i < node.Name.size(); ++i)
+                {
+                    const size_t close = node.Name[i] == '{' ? node.Name.find('}', i) : std::string::npos;
+                    const std::string name = close == std::string::npos ? "" : node.Name.substr(i + 1, close - i - 1);
+                    if (!name.empty() && FindInput(node, name))
+                    {
+                        flush();
+                        code += " + " + In(node, name, PinType::String);
+                        i = close;
+                    }
+                    else
+                    {
+                        text.push_back(node.Name[i]);
+                    }
+                }
+                flush();
+                return code + ")";
+            }
+
+            // 時刻 → 値の関数。EvaluateTimeline と同じ計算
+            std::string TimelineHelper(const Node& node)
+            {
+                const std::string name = "__bptl" + std::to_string(node.Id);
+                if (m_SelectHelpers.insert(name).second)
+                {
+                    const auto keys = TimelineKeys(node);
+                    std::vector<std::string> lines = {"float " + name + "(float t)", "{"};
+                    lines.push_back("    if (t <= " + FormatFloat(keys.front().Time) + ") return " +
+                                    FormatFloat(keys.front().Value) + ";");
+                    for (size_t i = 1; i < keys.size(); ++i)
+                    {
+                        const auto& a = keys[i - 1];
+                        const auto& b = keys[i];
+                        if (!(b.Time > a.Time))
+                        {
+                            continue; // 同じ時刻のキー：後のキーへ飛ぶ
+                        }
+                        std::string value = FormatFloat(a.Value);
+                        if (node.Count != static_cast<int>(TimelineInterpolation::Step))
+                        {
+                            const std::string ratio =
+                                "(t - " + FormatFloat(a.Time) + ") / " + FormatFloat(b.Time - a.Time);
+                            value = "Math::Lerp(" + FormatFloat(a.Value) + ", " + FormatFloat(b.Value) + ", " +
+                                    (node.Count == static_cast<int>(TimelineInterpolation::Smooth)
+                                         ? "Math::SmoothStep(0.0f, 1.0f, " + ratio + ")"
+                                         : ratio) +
+                                    ")";
+                        }
+                        lines.push_back("    if (t < " + FormatFloat(b.Time) + ") return " + value + ";");
+                    }
+                    lines.push_back("    return " + FormatFloat(keys.back().Value) + ";");
+                    lines.push_back("}");
+                    AddHelperFunction(lines);
+                }
+                return name;
+            }
+
             std::string SelectHelper(PinType type)
             {
-                const std::string name = std::string("__bpSelect_") + PinTypeCodeName(type);
+                const std::string name = "__bpSelect_" + TypeIdentifier(type);
                 if (m_SelectHelpers.insert(name).second)
                 {
                     const std::string typeName = PinTypeCodeName(type);
@@ -828,6 +988,34 @@ namespace Una::Blueprint
                                     ", " + In(node, "B", node.ValueType) + ")",
                                 type};
                     }
+                    case NodeOp::ArrayMake:
+                    {
+                        std::string items;
+                        for (const auto& input : node.Inputs)
+                        {
+                            items += (items.empty() ? "" : ", ") + In(node, input.Name, node.ValueType);
+                        }
+                        // 空の配列にも型が要る
+                        return {items.empty() ? std::string(PinTypeCodeName(type)) + "(0)" : "[" + items + "]", type};
+                    }
+                    case NodeOp::ArrayGet:
+                        return {ArrayGetHelper(node.ValueType) + "(" + In(node, "Array") + ", " + In(node, "Index") + ")",
+                                type};
+                    case NodeOp::ArrayRandom:
+                        return {ArrayRandomHelper(node.ValueType) + "(" + In(node, "Array") + ")", type};
+                    case NodeOp::ArrayLength:
+                        return {Postfix(In(node, "Array")) + ".Length", type};
+                    case NodeOp::ArrayLastIndex:
+                        return {"(" + Postfix(In(node, "Array")) + ".Length - 1)", type};
+                    case NodeOp::ArrayIsValidIndex:
+                    {
+                        const std::string index = Postfix(In(node, "Index"));
+                        return {"(" + index + " >= 0 && " + index + " < " + Postfix(In(node, "Array")) + ".Length)", type};
+                    }
+                    case NodeOp::ArrayCall:
+                        return {ArrayCallExpression(node, def), type};
+                    case NodeOp::FormatText:
+                        return {FormatExpression(node), type};
                     case NodeOp::SineBob:
                         return {"(" + In(node, "Base") + " + " + Postfix(In(node, "Axis")) + " * (Math::Sin(World::GetTime() * " +
                                     Postfix(In(node, "Frequency")) + " * 6.2831853f) * " + Postfix(In(node, "Amplitude")) +
@@ -1191,6 +1379,62 @@ namespace Una::Blueprint
                         Close();
                         Then(node, "Completed");
                         break;
+                    }
+                    case NodeOp::ForEachLoop:
+                    case NodeOp::ForEachLoopWithBreak:
+                    {
+                        const std::string broken = State(node, "Broken", PinType::Bool, "false");
+                        if (entryName == "Break")
+                        {
+                            Emit(broken + " = true;");
+                            break;
+                        }
+                        const std::string items = State(node, "Array", ArrayPinTypeOf(node.ValueType), {});
+                        const std::string index = Out(node, "ArrayIndex");
+                        const std::string element = Out(node, "ArrayElement");
+                        Emit(items + " = " + In(node, "Array") + ";");
+                        Emit(broken + " = false;");
+                        Emit(index + " = 0;");
+                        // 本体で要素が増減してもよいように、長さは毎回調べる
+                        Open("while (!" + broken + " && " + index + " < " + items + ".Length)");
+                        Emit(element + " = " + items + "[" + index + "];");
+                        Then(node, "LoopBody");
+                        m_CurrentNode = node.Id;
+                        Emit(index + " += 1;");
+                        Close();
+                        Then(node, "Completed");
+                        break;
+                    }
+                    case NodeOp::ArraySet:
+                    {
+                        const std::string items = ArrayTarget(node);
+                        const std::string index = State(node, "Index", PinType::Int, "0");
+                        Emit(index + " = " + In(node, "Index") + ";");
+                        Open("if (" + In(node, "SizeToFit", PinType::Bool) + " && " + index + " >= " + items + ".Length)");
+                        Emit(items + ".Resize(" + index + " + 1);");
+                        Close();
+                        Open("if (" + index + " >= 0 && " + index + " < " + items + ".Length)");
+                        Emit(items + "[" + index + "] = " + In(node, "Item", node.ValueType) + ";");
+                        Close();
+                        return true;
+                    }
+                    case NodeOp::ArrayCall:
+                    {
+                        const std::string call = ArrayCallExpression(node, *def);
+                        Emit((FindOutput(node, "ReturnValue") ? Out(node, "ReturnValue") + " = " : "") + call + ";");
+                        return true;
+                    }
+                    case NodeOp::Timeline:
+                    {
+                        const std::string direction = State(node, "Direction", PinType::Float, "0.0f");
+                        if (entryName == "PlayFromStart")
+                        {
+                            Emit(State(node, "Position", PinType::Float, "0.0f") + " = 0.0f;");
+                        }
+                        Emit(direction + (entryName == "Stop"      ? " = 0.0f;"
+                                          : entryName == "Reverse" ? " = -1.0f;"
+                                                                   : " = 1.0f;"));
+                        break; // Update と Finished は OnUpdate から実行する
                     }
                     case NodeOp::WhileLoop:
                         Open("while (" + In(node, "Condition", PinType::Bool) + ")");
@@ -1595,6 +1839,7 @@ namespace Una::Blueprint
                         case NodeOp::Delay:
                         case NodeOp::RetriggerableDelay:
                         case NodeOp::Countdown:
+                        case NodeOp::Timeline:
                             pollers.push_back(&node);
                             break;
                         case NodeOp::FunctionEntry:
@@ -1796,6 +2041,38 @@ namespace Una::Blueprint
                         Close();
                         break;
                     }
+                    case NodeOp::Timeline:
+                    {
+                        const std::string direction = State(node, "Direction", PinType::Float, "0.0f");
+                        const std::string position = State(node, "Position", PinType::Float, "0.0f");
+                        const std::string done = State(node, "Done", PinType::Bool, "false");
+                        const std::string length = FormatFloat((std::max)(TimelineKeys(node).back().Time, 0.001f));
+                        Open("if (" + direction + " != 0.0f)");
+                        Emit(position + " += __bp_dt * " + direction + " * Math::Max(" +
+                             In(node, "PlayRate", PinType::Float) + ", 0.0f);");
+                        Emit(done + " = " + direction + " > 0.0f ? " + position + " >= " + length + " : " + position +
+                             " <= 0.0f;");
+                        Open("if (" + done + ")");
+                        Open("if (" + In(node, "Loop", PinType::Bool) + ")");
+                        Emit(position + " = Math::Repeat(" + position + ", " + length + ");");
+                        Emit(done + " = false;");
+                        Close();
+                        Open("else");
+                        Emit(position + " = " + direction + " > 0.0f ? " + length + " : 0.0f;");
+                        Emit(direction + " = 0.0f;");
+                        Close();
+                        Close();
+                        Emit(Out(node, "Time") + " = " + position + ";");
+                        Emit(Out(node, "Value") + " = " + TimelineHelper(node) + "(" + position + ");");
+                        CountExecution(node);
+                        Then(node, "Update");
+                        m_CurrentNode = node.Id;
+                        Open("if (" + done + ")");
+                        Then(node, "Finished");
+                        Close();
+                        Close();
+                        break;
+                    }
                     case NodeOp::Delay:
                     case NodeOp::RetriggerableDelay:
                     case NodeOp::Countdown:
@@ -1980,6 +2257,10 @@ namespace Una::Blueprint
         const bool success = Compiler::Compile(source.Code, program, diagnostics);
         for (const auto& diagnostic : diagnostics)
         {
+            if (diagnostic.IsWarning)
+            {
+                continue; // 生成コードの書き方への警告で、グラフでは直せない
+            }
             GraphDiagnostic mapped;
             mapped.IsWarning = diagnostic.IsWarning;
             mapped.Message = "UNA: " + diagnostic.Message + "（生成コード " + std::to_string(diagnostic.Line) + " 行目）";
