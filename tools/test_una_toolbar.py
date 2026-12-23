@@ -62,6 +62,11 @@ namespace ProjectManager {
     void TogglePlay() { playing = !playing; }
 }
 namespace EditorPreferences { void DrawCodeEditorSettingsContent() {} }
+namespace Una::CodeSpace { struct TextChange { size_t Start, End; std::string Text; size_t Anchor, Cursor; }; }
+void RequestChange(Una::CodeSpace::TextChange) {}
+void ForgetDocumentPositions() {}
+void DrawEditMenu() {}
+void DrawGoMenu() {}
 void RefreshSyntaxAndCompileCache(bool) {}
 void SaveCurrentCodeToFile(bool) {}
 void OpenCurrentCodeInVisualStudio() {}
@@ -98,12 +103,12 @@ int main() {
             auto* win = ImGui::GetCurrentWindow();
             const auto start = ImGui::GetCursorScreenPos();
             const float right = start.x + ImGui::GetContentRegionAvail().x;
-            if (focus) ImGui::SetKeyboardFocusHere(9); // target, eight buttons, then API
+            if (focus) ImGui::SetKeyboardFocusHere(8); // target, seven buttons, then the sidebar
             DrawToolbar();
             assert(win->DC.CursorMaxPos.x <= right + 1);
             if (width == 4200) assert(ImGui::GetItemRectMin().y < start.y + ImGui::GetFrameHeight());
             if (!focus) {
-                assert(GImGui->NavId == ImGui::GetID("API 辞書"));
+                assert(GImGui->NavId == ImGui::GetID("サイドバー"));
                 target = ImGui::WindowRectRelToAbs(win, win->NavRectRel[0]).GetCenter();
             }
             ImGui::End();

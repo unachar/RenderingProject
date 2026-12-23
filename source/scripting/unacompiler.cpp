@@ -2104,6 +2104,7 @@ namespace Una
                 int Line = 0; // 0: compiler-generated or a parameter, never reported as unused
                 int Column = 0;
                 mutable bool IsRead = false;
+                size_t DebugIndex = 0; // in m_DebugLocals
             };
 
             struct LoopContext
@@ -2135,6 +2136,7 @@ namespace Una
             // Instructions before this index may be jump targets or already patched: never fold across it.
             size_t m_FoldBarrier = 0;
             size_t m_InitializingGlobal = SIZE_MAX;
+            std::vector<LocalVariableInfo> m_DebugLocals; // of the current function
 
           public:
             BytecodeEmitter(CompiledProgram& program, std::vector<Diagnostic>& diagnostics,
@@ -2359,6 +2361,9 @@ namespace Una
 
                     m_Program.Functions[registeredIdx].EntryIp = entryIp;
                     m_Program.Functions[registeredIdx].LocalSlotCount = m_MaxLocalSlots;
+                    std::erase_if(m_DebugLocals, [](const LocalVariableInfo& local) { return local.Name.starts_with("__"); });
+                    m_Program.Functions[registeredIdx].Locals = std::move(m_DebugLocals);
+                    m_DebugLocals.clear();
                 }
 
                 WarnAboutLifecycleNames(functions);
@@ -2644,6 +2649,7 @@ namespace Una
                 m_MaxLocalSlots = 0;
                 m_CurrentReturnType = returnType;
                 m_LoopStack.clear();
+                m_DebugLocals.clear();
                 m_FoldBarrier = m_Program.Instructions.size();
             }
 
@@ -2657,6 +2663,7 @@ namespace Una
                 while (!m_Locals.empty() && m_Locals.back().ScopeDepth >= m_ScopeDepth)
                 {
                     WarnIfUnused(m_Locals.back());
+                    m_DebugLocals[m_Locals.back().DebugIndex].EndIp = static_cast<uint32_t>(m_Program.Instructions.size());
                     m_Locals.pop_back();
                 }
                 if (m_Locals.empty())
@@ -2694,6 +2701,10 @@ namespace Una
                     m_MaxLocalSlots = m_NextLocalSlot;
                 }
                 m_Locals.push_back({name, type, slot, m_ScopeDepth, isConst});
+                m_Locals.back().DebugIndex = m_DebugLocals.size();
+                // Valid after the store that follows the initializer.
+                const auto begin = static_cast<uint32_t>(m_Program.Instructions.size());
+                m_DebugLocals.push_back({name, type, slot, begin, UINT32_MAX});
                 return slot;
             }
 

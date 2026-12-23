@@ -249,6 +249,18 @@ namespace
         }
     }
 
+    // 別の文章を開いたとき、前の文章の位置に基づく情報を捨てる
+    void ForgetDocumentPositions()
+    {
+        s_State.PendingChange.reset();
+        s_State.PendingSelection.reset();
+        s_State.BackHistory.clear();
+        s_State.ForwardHistory.clear();
+        s_State.References.clear();
+        s_State.Signature.reset();
+        s_State.CaretInfoCursor = -1;
+    }
+
     // ---- 検索と置換
     void RefreshMatches()
     {
@@ -631,6 +643,7 @@ namespace
             s_State.Buffer = script.SourceCode;
             s_State.HighlightedHash = 0;
             s_State.BufferDirty = false;
+            ForgetDocumentPositions();
             s_State.DiskSnapshot.reset();
             const auto path = GetCurrentTargetFilePath();
             std::optional<CodeSpaceDiskSnapshot> snapshot;
@@ -1542,6 +1555,7 @@ namespace
                     s_State.Buffer = std::move(loaded);
                     s_State.DiskSnapshot = std::move(snapshot);
                     s_State.BufferDirty = false;
+                    ForgetDocumentPositions();
                     s_State.HighlightedHash = 0;
                     if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
                         ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
@@ -1959,6 +1973,11 @@ namespace
         if (pressed(ImGuiMod_Shift, ImGuiKey_F12)) FindAllReferences();
         if (pressed(ImGuiMod_None, ImGuiKey_F2)) BeginRename();
         if (pressed(ImGuiMod_None, ImGuiKey_F9)) ToggleBreakpoint(s_State.CurrentLine);
+        if (auto* runtime = BoundRuntime(); runtime && runtime->DebugFrame.Function >= 0)
+        {
+            runtime->Step |= pressed(ImGuiMod_None, ImGuiKey_F10);
+            runtime->Resume |= pressed(ImGuiMod_None, ImGuiKey_F8);
+        }
         if (pressed(ImGuiMod_Ctrl, ImGuiKey_F)) OpenFind(false);
         if (pressed(ImGuiMod_Ctrl, ImGuiKey_H)) OpenFind(true);
         if (pressed(ImGuiMod_None, ImGuiKey_F3, true)) FindNext(false);
@@ -3180,6 +3199,7 @@ void UnaCodeSpaceWindow::OpenFile(const std::filesystem::path& path)
     s_State.Buffer = std::move(loaded);
     s_State.DiskSnapshot = std::move(snapshot);
     s_State.BufferDirty = false;
+    ForgetDocumentPositions();
     RememberWatchedFileTime();
     s_State.HighlightedHash = 0;
     s_State.CompletionOpen = false;
@@ -3343,18 +3363,22 @@ void UnaCodeSpaceWindow::Draw(bool* open)
                     {
                         const auto& fn = runtime.Program->Functions[frame.Function];
                         ImGui::Text("%s   行 %d", fn.Name.c_str(), runtime.Program->Instructions[frame.Ip].SourceLine);
-                        if (ImGui::Button("再開")) runtime.Resume = true;
+                        if (ImGui::Button("再開 (F8)")) runtime.Resume = true;
                         ImGui::SameLine();
-                        if (ImGui::Button("次の行")) runtime.Step = true;
+                        if (ImGui::Button("次の行 (F10)")) runtime.Step = true;
                         for (auto it = frame.Frames.rbegin(); it != frame.Frames.rend(); ++it)
                         {
                             ImGui::Text("  %s   行 %d", runtime.Program->Functions[it->FunctionIndex].Name.c_str(),
                                         runtime.Program->Instructions[it->ReturnIp - 1].SourceLine);
                         }
-                        for (size_t i = 0; i < fn.LocalSlotCount && frame.Base + i < frame.Values.size(); ++i)
+                        for (const auto& local : fn.Locals)
                         {
-                            const auto value = Una::VirtualMachine::FormatValueToString(runtime, frame.Values[frame.Base + i]);
-                            ImGui::Text("local[%zu] = %s", i, value.c_str());
+                            // いま有効な変数だけ（同じ場所を別の変数が使い回すことがある）
+                            if (frame.Ip >= local.BeginIp && frame.Ip < local.EndIp && frame.Base + local.Slot < frame.Values.size())
+                            {
+                                const auto value = Una::VirtualMachine::FormatValueToString(runtime, frame.Values[frame.Base + local.Slot]);
+                                ImGui::Text("%s %s = %s", Una::GetValueTypeName(local.Type), local.Name.c_str(), value.c_str());
+                            }
                         }
                     }
                     ImGui::Separator();

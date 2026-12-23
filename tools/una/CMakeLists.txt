@@ -92,8 +92,13 @@ if(Vulkan_FOUND AND ZLIB_FOUND)
     ${NODE_EDITOR}/crude_json.cpp)
   target_include_directories(script_ui_test BEFORE PRIVATE editor_stub ${EDITOR} ${ROOT}/source/assets)
   target_compile_definitions(script_ui_test PRIVATE GEO_TOOL_IMGUI UNA_EDITOR_STUB)
-  target_compile_options(script_ui_test PRIVATE -w)
+  target_compile_options(script_ui_test PRIVATE -w -O1 -g0) # the windows are large
   target_link_libraries(script_ui_test PRIVATE una una_preview_support)
-  add_custom_command(TARGET script_ui_test POST_BUILD
-    COMMAND python3 ${GEO}/compile_shaders.py ${CMAKE_BINARY_DIR}/spv)
+  file(GLOB PREVIEW_SHADERS ${GEO}/*.hlsl ${ROOT}/shader/hlsl/GeometryNodes*)
+  add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/spv/stamp
+    COMMAND python3 ${GEO}/compile_shaders.py ${CMAKE_BINARY_DIR}/spv
+    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/spv/stamp
+    DEPENDS ${PREVIEW_SHADERS} ${GEO}/compile_shaders.py)
+  add_custom_target(una_preview_shaders DEPENDS ${CMAKE_BINARY_DIR}/spv/stamp)
+  add_dependencies(script_ui_test una_preview_shaders)
 endif()

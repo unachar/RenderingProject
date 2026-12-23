@@ -156,6 +156,16 @@ namespace Una
         bool IsEditable = false;
     };
 
+    // For the debugger: a slot is reused by variables of later scopes, so each one is valid in an instruction range.
+    struct LocalVariableInfo
+    {
+        std::string Name;
+        ValueType Type = ValueType::Void;
+        uint16_t Slot = 0;
+        uint32_t BeginIp = 0;
+        uint32_t EndIp = 0;
+    };
+
     struct CompiledFunctionInfo
     {
         bool IsCoroutine = false;
@@ -166,6 +176,7 @@ namespace Una
         uint16_t RequiredParameterCount = 0; // The rest have default values.
         uint32_t EntryIp = 0;
         uint16_t LocalSlotCount = 0;
+        std::vector<LocalVariableInfo> Locals;
     };
 
     // 物理の接触で呼ばれるコールバック（Unity と同じ名前）

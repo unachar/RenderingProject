@@ -2595,6 +2595,13 @@ namespace
                     Nodes::SetGroupSize(Nodes::NodeId(node.Id), ImVec2(node.Width, node.Height));
                 }
                 view.Placed.insert(node.Id);
+                // キャンバスは位置を整数に丸める。それをユーザーの移動とみなして履歴や未保存の印を増やさない
+                const ImVec2 placed = Nodes::GetNodePosition(Nodes::NodeId(node.Id));
+                if (std::isfinite(placed.x) && placed.x != FLT_MAX)
+                {
+                    node.X = placed.x;
+                    node.Y = placed.y;
+                }
             }
         }
         // コメント枠を先に描く（ノードの後ろに出す）
@@ -3172,8 +3179,13 @@ namespace
         // ノードの位置をモデルへ戻す
         for (auto& node : graph.Nodes)
         {
+            // このフレームで追加したノードは、まだキャンバスに無い（位置を読むと FLT_MAX が返る）
+            if (!view.Placed.count(node.Id))
+            {
+                continue;
+            }
             const ImVec2 position = Nodes::GetNodePosition(Nodes::NodeId(node.Id));
-            if (!std::isfinite(position.x))
+            if (!std::isfinite(position.x) || position.x == FLT_MAX)
             {
                 continue;
             }
@@ -3308,6 +3320,18 @@ namespace
     {
         const ImVec2 position = ImGui::GetCursorScreenPos();
         const float height = ImGui::GetTextLineHeight();
+        if (BP::IsArrayPinType(type)) // 配列は 3 本に分けて見分けられるようにする
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                const float x = position.x + static_cast<float>(i) * 6.5f;
+                ImGui::GetWindowDrawList()->AddRectFilled({x, position.y + height * 0.25f}, {x + 5.0f, position.y + height * 0.75f},
+                                                          PinColor(type), 1.0f);
+            }
+            ImGui::Dummy(ImVec2(22.0f, height));
+            ImGui::SameLine(0.0f, 2.0f);
+            return;
+        }
         ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(position.x, position.y + height * 0.25f),
                                                   ImVec2(position.x + 18.0f, position.y + height * 0.75f),
                                                   PinColor(type), height * 0.25f);

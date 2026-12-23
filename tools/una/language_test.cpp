@@ -344,9 +344,34 @@ static void HotReload()
     Check(after.Call("Push") == "3", "variables that shared an array still share it");
 }
 
+static void DebugNames()
+{
+    Script script("void OnUpdate(float dt) {\n int a = 1;\n { int b = 2;\n Debug::Log(b); }\n { int c = 3;\n Debug::Log(c); }\n Debug::Log(a);\n}");
+    const auto names = [&](int line) {
+        script.Runtime.BreakLine = line;
+        script.Runtime.DebugFrame = {};
+        Una::VirtualMachine::InvokeOnUpdate(script.Runtime, script.Self, 0.5f);
+        std::string text;
+        const auto& frame = script.Runtime.DebugFrame;
+        if (frame.Function < 0) return std::string("not stopped");
+        for (const auto& local : script.Program->Functions[frame.Function].Locals)
+        {
+            if (frame.Ip >= local.BeginIp && frame.Ip < local.EndIp)
+            {
+                text += local.Name + "=" + Una::VirtualMachine::FormatValueToString(script.Runtime, frame.Values[frame.Base + local.Slot]) + " ";
+            }
+        }
+        return text;
+    };
+    Check(names(4) == "dt=0.5 a=1 b=2 ", "locals in the first block: " + names(4));
+    Check(names(6) == "dt=0.5 a=1 c=3 ", "the second block reuses the slot: " + names(6));
+    Check(names(7) == "dt=0.5 a=1 ", "after the blocks: " + names(7));
+}
+
 int main()
 {
     FoldingMatchesVm();
+    DebugNames();
     HotReload();
     Operators();
     Conditional();

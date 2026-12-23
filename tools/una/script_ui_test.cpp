@@ -361,6 +361,62 @@ void OnUpdate(float dt)
         };
         ui.Frame(30);
         ui.Shot("blueprint_01_open");
+
+        // Positions in the 1500 x 900 screenshot after the initial fit.
+        const ImVec2 timelineHeader(760, 347);
+        ui.Click(timelineHeader);
+        ui.Frame(4);
+        ui.Shot("blueprint_02_timeline");
+        ui.Click({130, 253}); // the array variable in "My Blueprint"
+        ui.Frame(4);
+        ui.Shot("blueprint_03_array_variable");
+
+        // Drag a wire from the array and look at what the palette offers.
+        ui.MoveMouse({367, 223});
+        ImGui::GetIO().AddMouseButtonEvent(0, true), ui.Frame(2);
+        ui.MoveMouse({420, 380});
+        ui.Frame(2);
+        ImGui::GetIO().AddMouseButtonEvent(0, false), ui.Frame(6);
+        ui.Shot("blueprint_04_palette");
+        ui.Type("contains");
+        ui.Frame(2);
+        ui.Key(ImGuiKey_Enter);
+        ui.Frame(6);
+        const auto saved = [&] {
+            ui.Key(ImGuiKey_S, ImGuiMod_Ctrl);
+            ui.Frame(3);
+            Asset loaded;
+            std::string reason;
+            Check(LoadFromFile(path, loaded, reason), reason);
+            return loaded;
+        };
+        auto after = saved();
+        const Node* contains = nullptr;
+        for (const auto& node : after.Graphs[0].Nodes) contains = node.Key == "Array.Contains" ? &node : contains;
+        Check(contains && contains->ValueType == PinType::Int && after.Graphs[0].Links.size() == asset.Graphs[0].Links.size() + 1,
+              "the palette adds a connected node with the array's element type");
+        Check(contains && std::fabs(contains->X) < 3000 && std::fabs(contains->Y) < 3000,
+              "a new node stays where it was dropped: " + (contains ? std::to_string(contains->X) : ""));
+        ui.Key(ImGuiKey_Z, ImGuiMod_Ctrl);
+        ui.Frame(4);
+        Check(saved().Graphs[0].Nodes.size() == asset.Graphs[0].Nodes.size(), "one undo removes the new node");
+
+        // Select the sum and its variable, then collapse them.
+        ui.Click({725, 268});
+        ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true), ui.Frame();
+        ui.Click({835, 240});
+        ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false), ui.Frame(2);
+        ui.Click({835, 240}, 1);
+        ui.Frame(4);
+        ui.Shot("blueprint_05_menu");
+        ui.Click({905, 463}); // "関数にまとめる"
+        ui.Frame(6);
+        ui.Shot("blueprint_06_collapsed");
+        after = saved();
+        Check(after.Graphs.size() == 2 && after.Graphs[1].Kind == GraphKind::Function && after.Graphs[1].HasOutput,
+              "the menu collapses the selection into a function");
+        auto generated = GenerateSource(after);
+        Check(CompileAndMap(generated), "the collapsed Blueprint compiles");
     }
 }
 
