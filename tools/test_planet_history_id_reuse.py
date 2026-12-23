@@ -122,6 +122,12 @@ struct ImGuiManager {
     void Undo();
     void Redo();
     void FinalizeUndoCaptureIfIdle() {}
+    unsigned releasedIds = 0;
+    void ReleaseGeneratedIds(const vector<EntitySnapshot>& snapshots) {
+        // Geometry graph output must give IDs back before the inverse is captured, but only for history that is applied.
+        assert(!Registry::terrainMarker);
+        releasedIds += static_cast<unsigned>(snapshots.size());
+    }
     EntitySnapshot CaptureEntity(EntityID e) {
         assert(e == id);
         sawPreviewInInverse |= Registry::terrainMarker;
@@ -185,11 +191,11 @@ int main() {
         // A blocked release must not consume history or capture the preview.
         for (auto& slot : g_LivePlanet.Retired) slot.Fence = 2;
         apply();
-        assert(Registry::IsCurrent(preview) && applied.size() == 1 && inverse.empty());
+        assert(Registry::IsCurrent(preview) && applied.size() == 1 && inverse.empty() && history.releasedIds == 0);
         GraphicsDevice::completed = 2;
         apply();
         assert(applied.empty() && inverse.size() == 1 && !inverse.front().front().WasAlive);
-        assert(history.m_EditRevision == 1 && !history.sawPreviewInInverse);
+        assert(history.m_EditRevision == 1 && !history.sawPreviewInInverse && history.releasedIds == 1);
         assert(!g_LivePlanet.Enabled && !g_LivePlanet.Prepared &&
                g_LivePlanet.Coordinator.cancelled == 71 && !Registry::IsCurrent(preview));
         assert(Registry::alive && !Registry::terrainMarker && ComponentManager::mesh.VertexBuffer == user);

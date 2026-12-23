@@ -40,7 +40,8 @@ class Studio
 
     Studio(VulkanDevice& device, uint32_t width, uint32_t height, int theme) : m_Device(device), m_Renderer(device), m_Width(width), m_Height(height)
     {
-        ImGui::CreateContext();
+        Context = ImGui::CreateContext();
+        ImGui::SetCurrentContext(Context);
         ImGuiIO& io = ImGui::GetIO();
         io.DisplaySize = ImVec2(float(width), float(height)), io.IniFilename = nullptr;
         io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset;
@@ -81,7 +82,12 @@ class Studio
         };
         Editor.SetHost(host);
     }
-    ~Studio() { ImGui::DestroyContext(); }
+    ~Studio()
+    {
+        if (Context)
+            ImGui::DestroyContext(Context);
+    }
+    ImGuiContext* Context = nullptr;
 
     bool AutoFrame = true;
     int Results = 0;
@@ -302,6 +308,15 @@ static int RunTest(VulkanDevice& device, const std::string& directory)
     s.Click(e.NodeScreenPosition(cube));
     s.Key(ImGuiKey_V), s.Settle();
     CHECK(e.HasViewer() && e.Result() && e.Result()->HasViewer && e.Result()->Viewer.MeshData);
+
+    // 10b. 値だけのノードを見ると、その値を使う形状の上に色で表示される
+    {
+        Studio v(device, 1200, 800, 5);
+        v.Editor.SetDocument(Load("03_rock")), v.Settle();
+        v.Editor.Select(FindNode(v.Editor.Document(), "fbm")), v.Editor.ViewSelected(), v.Settle();
+        CHECK(v.Editor.Result()->HasViewer && v.Editor.Result()->Viewer.MeshData && v.Editor.Result()->Viewer.MeshData->VertexCount() > 1000);
+    }
+    ImGui::SetCurrentContext(s.Context);
 
     // 11. 保存して読み直す
     std::string error;

@@ -455,6 +455,26 @@ void GeometryNodeEditor::Focus(bool selectedOnly)
     m_FocusRequested = true, m_FocusSelected = selectedOnly;
 }
 
+void GeometryNodeEditor::LinkViewerGeometry(int source, int viewer)
+{
+    // 値を見るには、値を置く要素が要る。この値を使っている側で、最初に頂点か点を持つ結果を選ぶ
+    const std::string graph = Graph().Id;
+    std::vector<int> queue{source};
+    std::set<int> seen{source};
+    for (size_t i = 0; i < queue.size(); ++i)
+    {
+        const NodeData* n = Graph().Find(queue[i]);
+        const NodeReport* report = n && m_Result ? m_Result->Report(Path64(), n->Id) : nullptr;
+        if (report && (report->Stats.Vertices || report->Stats.Points))
+            for (const auto& o : NodeLibrary::Get().Sockets(m_Document, Graph(), *n).Outputs)
+                if (IsGeometry(o.Type) && m_Document.AddLink(graph, n->Id, o.Id, viewer, "geometry"))
+                    return;
+        for (const auto& l : Graph().Links)
+            if (l.FromNode == queue[i] && l.ToNode != viewer && seen.insert(l.ToNode).second)
+                queue.push_back(l.ToNode);
+    }
+}
+
 void GeometryNodeEditor::ViewSelected()
 {
     const std::string graph = Graph().Id;
@@ -495,6 +515,8 @@ void GeometryNodeEditor::ViewSelected()
     {
         Graph().Find(viewer)->Properties["type"].Number = type == SocketType::Vector ? 1 : (type == SocketType::Color ? 2 : 0);
         m_Document.AddLink(graph, source, value, viewer, "value");
+        if (!Graph().InputLink(viewer, "geometry"))
+            LinkViewerGeometry(source, viewer);
     }
     m_ViewerNode = viewer, m_ViewerPath = Path64(), m_ViewerGraph = graph;
     Commit("Viewer につなぐ");

@@ -998,7 +998,8 @@ void InstancingSystem::BuildShadowBatches(DrawContext& ctx, BatchBuilder& builde
     for (const auto& set : ProceduralInstances::Sets())
     {
         if (IsProceduralSetVisible(*set) && ShouldCastShadow(set->Carrier) &&
-            MaterialSystem::CastsShadow(ComponentManager::GetComponentUnchecked<MaterialComponent>(set->Carrier)) &&
+            MaterialSystem::CastsShadow(MaterialManager::Resolve(
+                ComponentManager::GetComponentUnchecked<MaterialComponent>(set->Carrier))) &&
             LightingResources::ShouldDrawEntityInCurrentShadowSubset(set->Carrier))
         {
             builder.batches.push_back(CreateProceduralBatch(*set, shadowPso));

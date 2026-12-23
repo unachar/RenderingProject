@@ -21,7 +21,7 @@ namespace GeoNodes
 
     void RegisterUtilityNodes(std::vector<NodeDesc>& list)
     {
-        NodeBuilder(list, "group_input", "Group Input", "Input / Output", "グラフ（グループ）の外から渡される値。項目は右パネルの「入出力」で編集します", "入力 parameter").Special();
+        NodeBuilder(list, "group_input", "Group Input", "Input / Output", "グラフ（グループ）の外から渡される値。項目は右パネルの「グラフ」で編集します", "入力 parameter").Special();
         NodeBuilder(list, "group_output", "Group Output", "Input / Output", "グラフの最終結果。ここにつないだ形状がシーンに表示されます", "出力 result geometry output").Special();
         NodeBuilder(list, "group", "Node Group", "Group", "まとめたノード。ダブルクリックで中を編集します", "グループ subgraph").Special();
 

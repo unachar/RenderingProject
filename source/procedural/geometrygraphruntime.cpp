@@ -235,6 +235,8 @@ namespace
         std::shared_ptr<std::atomic<bool>> Cancel;
         std::vector<Part> Parts;
         Bounds Box;
+        GeometryPtr Input; // オブジェクト自身の元の形状（Geometry Input ノード用）
+        uint64_t InputRevision = 0;
         GeometryGraphRuntime::Status Info;
     };
     std::unordered_map<std::string, Asset> g_Assets;
@@ -415,6 +417,7 @@ namespace
                 set->BoundsCenter = {center.x, center.y, center.z}, set->BoundsExtents = {size.x * 0.5f, size.y * 0.5f, size.z * 0.5f};
                 set->Transforms.resize(p.Transforms.size());
                 memcpy(set->Transforms.data(), p.Transforms.data(), p.Transforms.size() * sizeof(Matrix));
+                set->UpdateSetBounds();
                 part.Set = std::move(set);
             }
             else
@@ -435,6 +438,11 @@ namespace
                     }
                     part.Entities.push_back(entity);
                     ApplyMaterial(entity.Id, p.Material, settings.CastShadow);
+                    // 影の範囲は AABB から決まる。無いと、大きさによらず半径 1.5 m として扱われる
+                    ComponentManager::AddComponent(entity.Id, ComponentType::AABB);
+                    auto& bounds = ComponentManager::GetComponentUnchecked<AABBComponent>(entity.Id);
+                    const Float3 middle = p.Box.Center(), size = p.Box.Size();
+                    bounds.Center = {middle.x, middle.y, middle.z}, bounds.Extents = {size.x * 0.5f, size.y * 0.5f, size.z * 0.5f};
                     if (!shared.VertexBuffer)
                     {
                         if (p.Vertices.empty() || !PrimitiveGeometry::UploadVertices(entity.Id, p.Vertices, std::move(p.Mesh)))
@@ -488,6 +496,28 @@ namespace
                         info.Error = m.Text;
     }
 
+    GeometrySet ToGeometry(const StaticMeshData& source)
+    {
+        std::vector<Float3> positions;
+        std::vector<Float4> colors;
+        positions.reserve(source.CpuVertices.size()), colors.reserve(source.CpuVertices.size());
+        for (const auto& v : source.CpuVertices)
+            positions.push_back({v.Position.x, v.Position.y, v.Position.z}), colors.push_back({v.Diffuse.x, v.Diffuse.y, v.Diffuse.z, 1});
+        Mesh mesh = Mesh::FromTriangles(std::move(positions), std::vector<int32_t>(source.CpuIndices.begin(), source.CpuIndices.end()));
+        mesh.Attributes.Set("color", Domain::Point, std::move(colors));
+        GeometrySet geometry;
+        geometry.Set(std::move(mesh));
+        return geometry;
+    }
+    // オブジェクトがメッシュを持っていれば、グラフの入力として渡す
+    uint64_t InputRevision(EntityID entity)
+    {
+        if (!ComponentManager::HasComponent<MeshComponent>(entity))
+            return 0;
+        const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+        return mesh.NaniteMesh && !mesh.NaniteMesh->CpuVertices.empty() ? (mesh.GeometryHash ? mesh.GeometryHash : reinterpret_cast<uintptr_t>(mesh.NaniteMesh.get())) : 0;
+    }
+
     void Submit(Owner& owner, const GeometryGraphComponent& component, const GeometryGraphRuntime::DocumentPtr& document,
                 GeometryGraphRuntime::ResultPtr ready, bool viewer)
     {
@@ -500,6 +530,12 @@ namespace
         job.Settings.Parameters = GeometryGraphRuntime::ReadParameters(component);
         if (!job.Ready)
             GeometryGraphRuntime::PrepareSettings(job.Settings, *document);
+        if (const uint64_t revision = InputRevision(owner.Ref.Id); revision != owner.InputRevision)
+        {
+            owner.InputRevision = revision;
+            owner.Input = revision ? std::make_shared<const GeometrySet>(ToGeometry(*ComponentManager::GetComponentUnchecked<MeshComponent>(owner.Ref.Id).NaniteMesh)) : nullptr;
+        }
+        job.Settings.InputGeometry = owner.Input, job.Settings.InputGeometryRevision = owner.InputRevision;
         for (const auto& part : owner.Parts)
             job.Resident.insert(part.Hash);
         owner.InFlight = true;
@@ -527,19 +563,8 @@ namespace
             if (it == Objects.end())
                 return false;
             transform = it->second.Transform, revision = it->second.Revision;
-            if (const auto& source = it->second.Mesh)
-            {
-                std::vector<Float3> positions;
-                std::vector<int32_t> indices;
-                std::vector<Float4> colors;
-                positions.reserve(source->CpuVertices.size());
-                for (const auto& v : source->CpuVertices)
-                    positions.push_back({v.Position.x, v.Position.y, v.Position.z}), colors.push_back({v.Diffuse.x, v.Diffuse.y, v.Diffuse.z, 1});
-                indices.assign(source->CpuIndices.begin(), source->CpuIndices.end());
-                Mesh mesh = Mesh::FromTriangles(std::move(positions), std::move(indices));
-                mesh.Attributes.Set("color", Domain::Point, std::move(colors));
-                geometry.Set(std::move(mesh));
-            }
+            if (it->second.Mesh)
+                geometry = ToGeometry(*it->second.Mesh);
             return true;
         }
         std::vector<std::string> CollectionMembers(const std::string& collection) override
@@ -649,7 +674,7 @@ void GeometryGraphRuntime::Update(float deltaTime)
             owner.Info.Error = asset.Error;
             continue;
         }
-        const uint64_t signature = Signature(component, asset.Revision);
+        const uint64_t signature = Hasher{}.Add(Signature(component, asset.Revision)).Add(InputRevision(entity)).Value;
         // 計算中は取り消さずに待つ。取り消し続けると、値をドラッグしている間に一度も結果が出ない
         const bool changed = signature != owner.Signature && !owner.InFlight;
         if (changed)
@@ -767,14 +792,18 @@ void GeometryGraphRuntime::PublishLive(const std::string& path, const Parameters
     const Asset& asset = FindAsset(path);
     if (!asset.Live)
         return;
+    const bool usesInput = std::ranges::any_of(asset.Live->Graphs, [](const Graph& g) {
+        return std::ranges::any_of(g.Nodes, [](const NodeData& n) { return n.Type == "geometry_input"; });
+    });
     for (const EntityID entity : Users(path))
     {
         const auto& component = ComponentManager::GetComponentUnchecked<GeometryGraphComponent>(entity);
-        if (!component.Enabled || ReadParameters(component) != parameters)
-            continue; // 値が違うオブジェクトは、次の Update で個別に評価する
+        // 値か元の形状が違うオブジェクトは、次の Update で個別に評価する
+        if (!component.Enabled || ReadParameters(component) != parameters || (usesInput && InputRevision(entity)))
+            continue;
         Owner& owner = g_Owners[entity];
         owner.Ref = Registry::GetEntityRef(entity);
-        owner.Signature = Signature(component, asset.Revision), owner.TimeDependent = DependsOnTime(*asset.Live);
+        owner.Signature = Hasher{}.Add(Signature(component, asset.Revision)).Add(InputRevision(entity)).Value, owner.TimeDependent = DependsOnTime(*asset.Live);
         Submit(owner, component, asset.Live, result, true);
     }
 }

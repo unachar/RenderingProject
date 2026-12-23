@@ -20,6 +20,8 @@ target_precompile_headers(geometrynodes PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${ROOT
 
 add_executable(geometry_nodes_test geometry_nodes_test.cpp)
 target_link_libraries(geometry_nodes_test geometrynodes)
+add_executable(geometry_nodes_bench geometry_nodes_bench.cpp)
+target_link_libraries(geometry_nodes_bench geometrynodes)
 add_executable(noise_batch_test noise_batch_test.cpp)
 
 # Vulkan があれば GPU 版の検証とプレビューも作る

@@ -90,6 +90,7 @@ struct MeshData {
     unsigned GetLodIndexCount(unsigned i)const{return LodIndexCounts[i-1];}
 };
 using StaticMeshData=MeshData;
+struct ProceduralInstanceSet { vector<int> Transforms; }; // batches without entities are outside this test
 struct AnimationModelResource { vector<MeshData> Meshes;
     unsigned GetMeshCount() const{return unsigned(Meshes.size());}
     const MeshData& GetMeshData(unsigned i)const{return Meshes.at(i);}

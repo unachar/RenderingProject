@@ -23,6 +23,8 @@
 #include "advancedeffects.h"
 #include "daynightcycle.h"
 #include "vertexdeformation.h"
+#include "proceduralinstances.h"
+#include "editorvisibility.h"
 #include "raytracing.h"
 #include "renderersettings.h"
 #include "localheightfog.h"
@@ -634,6 +636,23 @@ namespace
                 caster.Moving = movingCaster;
                 casterKeys.push_back(caster);
             }
+            // ジオメトリグラフの大量インスタンス。1 組を 1 つの影の持ち主として扱う（中身が変わったときだけ描き直す）
+            for (const auto& set : ProceduralInstances::Sets())
+            {
+                XMFLOAT3 center{};
+                float radius = 0.0f;
+                if (!Registry::IsAlive(set->Carrier) || !ComponentManager::HasComponent<MaterialComponent>(set->Carrier) ||
+                    !MaterialSystem::CastsShadow(MaterialManager::Resolve(
+                        ComponentManager::GetComponentUnchecked<MaterialComponent>(set->Carrier))) ||
+                    EditorVisibility::IsHidden(
+                        ComponentManager::GetComponentUnchecked<TransformComponent>(set->Carrier).Parent) ||
+                    !set->GetWorldSphere(center, radius))
+                {
+                    continue;
+                }
+                const bool moving = IsMovingShadowCaster(set->Carrier);
+                casterKeys.push_back({center, radius, set->ShadowKey(moving), moving});
+            }
         }
 
         for (UINT layer = 0;
@@ -1086,6 +1105,16 @@ namespace
             {
                 const float radius = max(max(absScale.x, absScale.y), max(absScale.z, 1.0f)) * 1.5f;
                 IncludeBoundsSphere(position, radius, boundsMin, boundsMax, hasBounds);
+            }
+        }
+
+        for (const auto& set : ProceduralInstances::Sets())
+        {
+            XMFLOAT3 center{};
+            float radius = 0.0f;
+            if (set->GetWorldSphere(center, radius))
+            {
+                IncludeBoundsSphere(XMLoadFloat3(&center), radius, boundsMin, boundsMax, hasBounds);
             }
         }
 

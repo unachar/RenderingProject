@@ -27,7 +27,15 @@ struct ProceduralInstanceSet
     XMFLOAT3 RayCenter{};
     size_t RayBudget = 0;
 
+    // 組全体の範囲と内容の値（運び手から見た位置）。影の更新範囲の判断に使う
+    XMFLOAT3 SetCenter{};
+    float SetRadius = 0.0f;
+    uint64_t ContentHash = 0;
+
     UINT64 GpuBytes() const;
+    void UpdateSetBounds(); // Transforms と形を決めた後に 1 回呼ぶ
+    bool GetWorldSphere(XMFLOAT3& center, float& radius) const;
+    uint64_t ShadowKey(bool moving) const;
 };
 
 namespace ProceduralInstances

@@ -143,6 +143,7 @@ class GeometryNodeEditor
     int AddNode(const std::string& type, ImVec2 canvas);
     void ConnectNew(int node);      // 線を空白に落として追加したとき、その線をつなぐ
     void InsertOnLink(int node, int link);
+    void LinkViewerGeometry(int source, int viewer);
     void PushRecent(const std::string& type);
     void Submit();
     ImVec2 ToScreen(GeoNodes::Float2 p) const { return ImVec2(m_Origin.x + (p.x + m_Pan.x) * m_Zoom, m_Origin.y + (p.y + m_Pan.y) * m_Zoom); }

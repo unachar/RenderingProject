@@ -66,7 +66,20 @@ namespace Registry { bool IsAlive(EntityID id) { return id < g_kMAX_ENTITIES; } 
 namespace ImGui {
     struct IO { bool KeyCtrl; } io{};
     IO& GetIO() { return io; }
+    // Enough of ImGui to run the off-screen shortcut: every row sits at the same height, on or off screen.
+    struct Vec2 { float x, y; };
+    float rowY = 0;
+    size_t dummies = 0;
+    int depth = 0;
+    Vec2 GetCursorScreenPos() { return {0, rowY}; }
+    const void* GetDragDropPayload() { return nullptr; }
+    void PushID(int) { ++depth; }
+    void PopID() { --depth; }
+    unsigned GetID(const char*) { return 1; }
+    bool TreeNodeGetOpen(unsigned) { return true; }
+    void Dummy(Vec2) { ++dummies; }
 }
+using ImVec2 = ImGui::Vec2;
 bool IsEditableEntity(EntityID id) { return Registry::IsAlive(id) && !excluded.test(id); }
 void FinalizeUndoCaptureIfIdle(bool force) { assert(force); ++finalized; }
 """ + helper + r"""
@@ -80,6 +93,9 @@ struct ImGuiManager {
 
     const IDs& draw(bool filter = false) {
         int totalCount = 0;
+        const bool anyFilterActive = filter;
+        const EntityID m_RenamingEntity = g_kINVALID_ENTITY;
+        const float listTop = 0, listBottom = 100, offscreenMargin = 10, textLineHeight = 10;
         highlights.clear();
 """ + section("    static vector<EntityID> visible;", "    // 種類アイコン") + r"""
         assert(totalCount == int(all.size()));
@@ -115,6 +131,19 @@ int main() {
     const auto& rows = ui.draw();
     assert((rows == IDs{0, 10, 16383, 8, 7, 9}));
     assert((ui.highlights == IDs{10, 8, 7}));
+    {
+        // Rows outside the list only reserve space, but selection ranges still see every row in the same order.
+        const IDs onscreen = rows;
+        assert(ImGui::dummies == 0);
+        ImGui::rowY = 5000;
+        assert(ui.draw() == onscreen && ImGui::dummies == 4 && ImGui::depth == 0); // 0 and 8 have open children
+        assert((ui.highlights == IDs{8}));
+        const size_t before = ImGui::dummies;
+        ui.draw(true); // a filter always evaluates every row
+        assert(ImGui::dummies == before);
+        ImGui::rowY = 0;
+        ui.draw();
+    }
     ui.SelectEntityRange(10, rows);
     assert((ui.m_SelectedEntities == IDs{10, 16383, 8}));
     assert(ui.m_SelectedEntity == 10 && ui.m_EntitySelectionAnchor == 8 && finalized == 1);
