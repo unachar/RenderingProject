@@ -713,7 +713,8 @@ namespace MaterialGraphEval
                             v = (std::min)((std::max)(a, b), z);
                             break;
                         default: {
-                            const float t = GraphMath::Saturate(SafeDivide(z - a, b - a));
+                            // 幅が 0 のときは段差になる（HLSL の smoothstep と同じ）
+                            const float t = a == b ? (z > a ? 1.0f : 0.0f) : GraphMath::Saturate(SafeDivide(z - a, b - a));
                             v = t * t * (3.0f - 2.0f * t);
                             break;
                         }
@@ -1664,7 +1665,7 @@ namespace MaterialGraphEval
                 const float density = Input(node, 3, depth).V[0];
                 const float dx = uv.V[0] - center.V[0], dy = uv.V[1] - center.V[1];
                 const float t = GraphMath::Saturate(1.0f - sqrtf(dx * dx + dy * dy) / radius);
-                result.V[0] = powf(t, (std::max)(density, 0.0f));
+                result.V[0] = powf(t, (std::max)(density, 1e-4f)); // 0 乗でも円の外は 0 のまま
                 return result;
             }
             // ---------------------------------------------------------------- プロシージャルスタジオのノイズ

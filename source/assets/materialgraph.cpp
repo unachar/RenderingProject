@@ -2859,6 +2859,68 @@ std::vector<MaterialGraphDiagnostic> MaterialGraph::Diagnose() const
     return result;
 }
 
+std::vector<uint64_t> MaterialGraph::UnusedNodes() const
+{
+    std::unordered_map<uint64_t, uint64_t> pinOwner;
+    std::unordered_map<uint64_t, uint64_t> inputSource;
+    std::unordered_set<uint64_t> used;
+    std::vector<const MaterialGraphNode*> pending;
+    for (const auto& node : Nodes)
+    {
+        pinOwner[node.OutputPin] = node.Id;
+        for (const auto pin : node.SplitPins)
+        {
+            pinOwner[pin] = node.Id;
+        }
+        // 関数の入力は呼び出し側のピンになるので、使っていなくても残す
+        if (node.Kind == Kind::Output || node.Kind == Kind::FunctionOutput || node.Kind == Kind::FunctionInput)
+        {
+            pending.push_back(&node);
+        }
+    }
+    for (const auto& link : Links)
+    {
+        inputSource[link.TargetPin] = link.SourcePin;
+    }
+    const auto visit = [&](uint64_t id) {
+        if (const auto* node = FindNode(id))
+        {
+            pending.push_back(node);
+        }
+    };
+    while (!pending.empty())
+    {
+        const auto* node = pending.back();
+        pending.pop_back();
+        if (!used.insert(node->Id).second)
+        {
+            continue;
+        }
+        for (const auto pin : node->InputPins)
+        {
+            const auto source = inputSource.find(pin);
+            const auto owner = source == inputSource.end() ? pinOwner.end() : pinOwner.find(source->second);
+            if (owner != pinOwner.end())
+            {
+                visit(owner->second);
+            }
+        }
+        if (node->Kind == Kind::NamedRerouteUsage)
+        {
+            visit(node->Reference);
+        }
+    }
+    std::vector<uint64_t> result;
+    for (const auto& node : Nodes)
+    {
+        if (node.Kind != Kind::Group && !used.contains(node.Id))
+        {
+            result.push_back(node.Id);
+        }
+    }
+    return result;
+}
+
 MaterialNodeCost MaterialGraph::EstimateCost(const MaterialGraphNode& node)
 {
     if (node.Bypassed && BypassableNode(node))

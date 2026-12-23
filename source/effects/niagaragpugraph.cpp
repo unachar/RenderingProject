@@ -483,8 +483,9 @@ namespace Niagara
                     }
                     if (kind == Kind::Power)
                     {
-                        return "(" + y + "==0?1:(" + x + "<0?(trunc(" + y + ")==" + y + "?pow(abs(" + x + ")," + y +
-                               ")*(fmod(abs(" + y + "),2)==0?1:-1):asfloat(0x7fc00000u)):pow(" + x + "," + y + ")))";
+                        // Matches MaterialGraphMath::Binary: undefined powers are zero.
+                        return "(" + y + "==0?1:(" + x + "==0?0:(" + x + "<0?(trunc(" + y + ")==" + y + "?pow(abs(" + x +
+                               ")," + y + ")*(fmod(abs(" + y + "),2)==0?1:-1):0):pow(" + x + "," + y + "))))";
                     }
                     if (kind == Kind::Arctangent2)
                     {

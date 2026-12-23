@@ -201,6 +201,36 @@ void MaterialGraphSetObject(inout MaterialGraphVmInput input, float4x4 world, fl
 }
 
 // ---------------------------------------------------------------------------- ヘルパー（グラフのノードと同じ式）
+// 0 での割り算や負の数の累乗を有限の値にする。NaN は黒点やブルームの破綻になる。
+// CPU（MaterialGraphMath::Binary）と生成 HLSL（MG_Safe*）と同じ結果。ベクトルの条件演算子は HLSL 2021 で使えない
+float4 MGVM_SafeDivide(float4 a, float4 b)
+{
+    const float4 valid = step(1e-8f, abs(b));
+    return valid * a / (b + (1.0f - valid));
+}
+
+float4 MGVM_SafeFmod(float4 a, float4 b)
+{
+    const float4 valid = abs(sign(b));
+    return valid * fmod(a, b + (1.0f - valid));
+}
+
+float4 MGVM_SafeAtan2(float4 y, float4 x)
+{
+    const float4 valid = max(abs(sign(y)), abs(sign(x)));
+    return atan2(y, x + (1.0f - valid));
+}
+
+float4 MGVM_SafePow(float4 x, float4 y)
+{
+    const float4 whole = round(y);
+    const float4 isWhole = 1.0f - abs(sign(y - whole));
+    const float4 odd = 2.0f * frac(abs(whole) * 0.5f);
+    const float4 nonzero = abs(sign(x));
+    const float4 magnitude = nonzero * pow(abs(x) + (1.0f - nonzero), y) + (1.0f - nonzero) * (1.0f - abs(sign(y)));
+    return magnitude * lerp(1.0f, isWhole * (1.0f - 2.0f * odd), saturate(-sign(x)));
+}
+
 float MGVM_Hash(float3 p)
 {
     p = frac(p * 0.3183099f + 0.1f) * 17.0f;

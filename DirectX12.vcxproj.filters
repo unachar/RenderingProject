@@ -1513,6 +1513,9 @@
     <ClInclude Include="source\scripting\unavalues.h">
       <Filter>scripting</Filter>
     </ClInclude>
+    <ClInclude Include="source\editor\niagaragraphediting.h">
+      <Filter>editor</Filter>
+    </ClInclude>
     <ClCompile Include="source\procedural\proceduralscene.cpp">
       <Filter>procedural</Filter>
     </ClCompile>

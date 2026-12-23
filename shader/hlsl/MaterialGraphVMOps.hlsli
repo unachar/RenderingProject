@@ -99,15 +99,15 @@ MGVM_CASE(MG_OP_UNARY)
         else if (kind == 6u) result = sign(a);
         else if (kind == 7u) result = 1 - a;
         else if (kind == 8u) result = saturate(a);
-        else if (kind == 9u) result = sqrt(a);
+        else if (kind == 9u) result = sqrt(max(a, 0.0f));
         else if (kind == 10u) result = sin(a);
         else if (kind == 11u) result = cos(a);
         else if (kind == 12u) result = tan(a);
-        else if (kind == 13u) result = asin(a);
-        else if (kind == 14u) result = acos(a);
+        else if (kind == 13u) result = asin(clamp(a, -1.0f, 1.0f));
+        else if (kind == 14u) result = acos(clamp(a, -1.0f, 1.0f));
         else if (kind == 15u) result = atan(a);
         else if (kind == 16u) result = exp(a);
-        else result = log2(a);
+        else result = log2(max(a, 1e-8f));
         break;
     }
 MGVM_END_CASE
@@ -116,12 +116,12 @@ MGVM_END_CASE
 MGVM_CASE(MG_OP_BINARY)
     {
         uint kind = (uint)imm.x; // MaterialNodeKind::Power からの番号
-        if (kind == 0u) result = pow(a, b);
+        if (kind == 0u) result = MGVM_SafePow(a, b);
         else if (kind == 1u) result = min(a, b);
         else if (kind == 2u) result = max(a, b);
-        else if (kind == 3u) result = fmod(a, b);
+        else if (kind == 3u) result = MGVM_SafeFmod(a, b);
         else if (kind == 4u) result = step(a, b);
-        else result = atan2(a, b);
+        else result = MGVM_SafeAtan2(a, b);
         break;
     }
 MGVM_END_CASE
@@ -138,6 +138,7 @@ MGVM_CASE(MG_OP_ARITH)
         else if (kind == 5u) result = clamp(a, b, c);
         else if (kind == 6u) result = smoothstep(a, b, c);
         else if (kind == 7u) result = (a + b) * c;
+        else if (kind == 9u) result = MGVM_SafeDivide(a, b); // Divide ノード
         else
         {
             // TextureNoise::Smooth と同じ（スタジオのソリッドテクスチャ）
@@ -291,7 +292,7 @@ MGVM_CASE(MG_OP_REMAP)
     {
         uint4 i1 = MGVM_ARGS1;
         float4 outHigh = R[i1.x];
-        result = d.x + (outHigh.x - d.x) * ((a - b.x) / (c.x - b.x));
+        result = d.x + (outHigh.x - d.x) * MGVM_SafeDivide(a - b.x, (c.x - b.x).xxxx);
         break;
     }
 MGVM_END_CASE
@@ -319,7 +320,7 @@ MGVM_END_CASE
 #endif
 #if MGVM_WANT(MG_OP_RADIALGRADIENT)
 MGVM_CASE(MG_OP_RADIALGRADIENT)
-        result = pow(saturate(1 - distance(a.xy, b.xy) / max(c.x, 1e-5f)), max(d.x, 0)).xxxx;
+        result = pow(saturate(1 - distance(a.xy, b.xy) / max(c.x, 1e-5f)), max(d.x, 1e-4f)).xxxx;
         break;
 MGVM_END_CASE
 #endif
@@ -775,7 +776,7 @@ MGVM_END_CASE
 #endif
 #if MGVM_WANT(MG_OP_FRESNEL)
 MGVM_CASE(MG_OP_FRESNEL)
-        result = pow(1 - saturate(dot(normal, viewDirection)), a.x).xxxx;
+        result = pow(1 - saturate(dot(normal, viewDirection)), max(a.x, 0.0f)).xxxx;
         break;
 MGVM_END_CASE
 #endif

@@ -761,7 +761,7 @@ namespace
                     code = "(" + a.Code + "*" + b.Code + ")";
                     break;
                 case Kind::Divide:
-                    code = "(" + a.Code + "/" + b.Code + ")";
+                    code = "MG_SafeDivide(" + a.Code + "," + b.Code + ")";
                     break;
                 case Kind::Lerp:
                     code = "lerp(" + a.Code + "," + b.Code + "," + inputs[2].Code + ")";
@@ -795,11 +795,7 @@ namespace
                             folded[i] = x * y;
                             break;
                         case Kind::Divide:
-                            if (y == 0)
-                            {
-                                return {code, type, {}};
-                            }
-                            folded[i] = x / y;
+                            folded[i] = std::abs(y) < 1e-8f ? 0.0f : x / y;
                             break;
                         case Kind::Lerp:
                             folded[i] = x + (y - x) * z;
@@ -861,7 +857,8 @@ namespace
             }
             else
             {
-                code = MaterialGraphMath::BinaryHlsl(node.Kind, inputs[0].Code, inputs[1].Code);
+                // 指数だけがスカラーのままだと、オーバーロードを決められない
+                code = MaterialGraphMath::BinaryHlsl(node.Kind, inputs[0].Code, Promote(inputs[1], type).Code);
             }
             if (constant)
             {
@@ -1550,8 +1547,13 @@ namespace
                 const auto inHigh = Promote(Input(node, 2), Type::Scalar);
                 const auto outLow = Promote(Input(node, 3), Type::Scalar);
                 const auto outHigh = Promote(Input(node, 4), Type::Scalar);
-                expression = {"(" + outLow.Code + "+(" + outHigh.Code + "-" + outLow.Code + ")*((" + input.Code + "-" +
-                                  inLow.Code + ")/(" + inHigh.Code + "-" + inLow.Code + ")))",
+                // 範囲はスカラー。割り算の両辺の成分数をそろえる
+                const std::string width = input.ValueType == Type::Vector2   ? ".xx"
+                                          : input.ValueType == Type::Vector3 ? ".xxx"
+                                          : input.ValueType == Type::Vector4 ? ".xxxx"
+                                                                             : "";
+                expression = {"(" + outLow.Code + "+(" + outHigh.Code + "-" + outLow.Code + ")*MG_SafeDivide(" + input.Code + "-" +
+                                  inLow.Code + ",(" + inHigh.Code + "-" + inLow.Code + ")" + width + "))",
                               input.ValueType == Type::Numeric ? Type::Scalar : input.ValueType,
                               {}};
             }
@@ -1592,7 +1594,7 @@ namespace
                 const auto radius = Promote(Input(node, 2), Type::Scalar);
                 const auto density = Promote(Input(node, 3), Type::Scalar);
                 expression = {"pow(saturate(1-distance(" + uv.Code + "," + center.Code + ")/max(" + radius.Code +
-                                  ",1e-5)),max(" + density.Code + ",0))",
+                                  ",1e-5)),max(" + density.Code + ",1e-4))",
                               Type::Scalar,
                               {}};
             }
@@ -2250,8 +2252,8 @@ namespace
             else if (node.Kind == Kind::Fresnel)
             {
                 const auto power = Input(node, 0);
-                expression = {"pow(1-saturate(dot(normalize(context.WorldNormal),normalize(context.CameraVector)))," +
-                                  power.Code + ")",
+                expression = {"pow(1-saturate(dot(normalize(context.WorldNormal),normalize(context.CameraVector))),max(" +
+                                  power.Code + ",0))",
                               Type::Scalar,
                               {}};
             }
@@ -2495,6 +2497,7 @@ namespace MaterialGraphVm
             ArSmoothstep = 6,
             ArBiasScale = 7, // (a + b) * c
             ArSmooth = 8,    // TextureNoise::Smooth(a, b, c)（スタジオと同じ）
+            ArSafeDiv = 9,   // Divide ノード：分母が 0 なら 0
         };
 
         struct Expr
@@ -3329,7 +3332,7 @@ namespace MaterialGraphVm
                         {
                             args[i] = Promote(inputs[i], type).Reg;
                         }
-                        static const int codes[] = {ArAdd, ArSub, ArMul, ArDiv, ArLerp, ArClamp, ArSmoothstep};
+                        static const int codes[] = {ArAdd, ArSub, ArMul, ArSafeDiv, ArLerp, ArClamp, ArSmoothstep};
                         return Arith(codes[static_cast<int>(node.Kind) - static_cast<int>(Kind::Add)], type,
                                      args.first(count));
                     }

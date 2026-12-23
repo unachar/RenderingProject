@@ -4242,6 +4242,8 @@ namespace
         Straighten,
         AutoLayout,
         CommentSelection,
+        SelectUnused,
+        RemoveUnused,
     };
 
     struct NodeRect
@@ -4409,9 +4411,25 @@ namespace
         {
             return;
         }
+        if (op == ArrangeOp::SelectUnused)
+        {
+            Nodes::ClearSelection();
+            for (const auto id : document.Graph.UnusedNodes())
+            {
+                Nodes::SelectNode(Nodes::NodeId(id), true);
+            }
+            return;
+        }
         const auto before = document.Graph;
         bool applied = false;
-        if (op == ArrangeOp::AutoLayout)
+        if (op == ArrangeOp::RemoveUnused)
+        {
+            for (const auto id : document.Graph.UnusedNodes())
+            {
+                applied |= document.Graph.RemoveNode(id);
+            }
+        }
+        else if (op == ArrangeOp::AutoLayout)
         {
             AutoLayout(document);
             applied = true;
@@ -4596,6 +4614,9 @@ namespace
             {"接続を真っすぐにする", "Q", ArrangeOp::Straighten},
             {"選択をコメントで囲む", "C", ArrangeOp::CommentSelection},
             {"グラフ全体を自動整列", "Ctrl+Shift+L", ArrangeOp::AutoLayout},
+            {nullptr, nullptr, ArrangeOp::None},
+            {"出力につながっていないノードを選択", "", ArrangeOp::SelectUnused},
+            {"出力につながっていないノードを削除", "", ArrangeOp::RemoveUnused},
         };
         for (const auto& item : items)
         {

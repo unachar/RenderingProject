@@ -53,6 +53,24 @@ add_executable(niagara_test niagara_test.cpp vulkanbackend.cpp)
 target_link_libraries(niagara_test PRIVATE effects effects_support)
 add_test(NAME niagara_test COMMAND niagara_test ${CMAKE_BINARY_DIR}/shaders)
 
+# Every material graph node on the CPU, in the runtime program interpreter and as generated HLSL.
+add_library(effects_procedural STATIC ${ROOT}/source/procedural/proceduralstudio.cpp)
+target_link_libraries(effects_procedural PUBLIC effects)
+target_compile_options(effects_procedural PRIVATE -w)
+add_executable(material_test material_test.cpp)
+target_compile_definitions(material_test PRIVATE EFFECTS_ROOT="${ROOT}" EFFECTS_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(material_test PRIVATE effects effects_procedural effects effects_support)
+add_test(NAME material_test COMMAND material_test ${CMAKE_BINARY_DIR}/shaders)
+
+# Older standalone tests of the same sources. They were written for MSVC, so warnings are off.
+foreach(test material_graph_lowering_test material_layer_test material_vm_register_test material_graph_pin_index_test
+             material_graph_priority_test material_evaluator_return_test niagara_matter_test)
+  add_executable(${test} ../${test}.cpp)
+  target_link_libraries(${test} PRIVATE effects effects_procedural effects effects_support)
+  target_compile_options(${test} PRIVATE -w)
+  add_test(NAME ${test} COMMAND ${test} WORKING_DIRECTORY ${ROOT})
+endforeach()
+
 # The Niagara module graph editor, drawn offscreen and driven by synthetic input.
 set(EDITOR ${ROOT}/source/editor)
 set(IMGUI ${ROOT}/External/ImGUI)

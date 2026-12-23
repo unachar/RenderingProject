@@ -690,6 +690,9 @@ class MaterialGraph
     bool SetBypassed(uint64_t node, bool bypassed);
     // ---- 診断と負荷
     std::vector<MaterialGraphDiagnostic> Diagnose() const;
+    // 結果に影響しないノード（Material Output / Function Output へつながっていない。コメントは含まない）。
+    // マテリアルモードで使えないピンへの線も「つながっている」と数える（モードを戻すと使われるため）
+    std::vector<uint64_t> UnusedNodes() const;
     static MaterialNodeCost EstimateCost(const MaterialGraphNode& node);
     // ---- マテリアルインスタンス
     // パラメーター（上書きできるノード）の名前一覧（Scalar / Vector / Color / Vector2 Parameter、Static Switch、

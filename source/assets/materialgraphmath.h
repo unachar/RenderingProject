@@ -418,8 +418,9 @@ namespace MaterialGraphMath
                 return 1.0f - x;
             case Kind::Saturate:
                 return std::clamp(x, 0.0f, 1.0f);
+            // 定義域の外の入力でも有限の値にする。NaN は描画では黒点やブルームの破綻になる（HLSL 側も同じ）
             case Kind::SquareRoot:
-                return sqrtf(x);
+                return sqrtf((std::max)(x, 0.0f));
             case Kind::Sine:
                 return sinf(x);
             case Kind::Cosine:
@@ -427,15 +428,15 @@ namespace MaterialGraphMath
             case Kind::Tangent:
                 return tanf(x);
             case Kind::Arcsine:
-                return asinf(x);
+                return asinf(std::clamp(x, -1.0f, 1.0f));
             case Kind::Arccosine:
-                return acosf(x);
+                return acosf(std::clamp(x, -1.0f, 1.0f));
             case Kind::Arctangent:
                 return atanf(x);
             case Kind::Exponential:
                 return expf(x);
             case Kind::Logarithm2:
-                return log2f(x);
+                return log2f((std::max)(x, 1e-8f));
             case Kind::Logarithm10:
                 return log10f((std::max)(x, 1e-8f));
             case Kind::Exponential2:
@@ -449,8 +450,10 @@ namespace MaterialGraphMath
     {
         switch (kind)
         {
-            case Kind::Power:
-                return powf(a, b);
+            case Kind::Power: { // 負の底は整数の指数だけ定義される。それ以外は 0（MG_SafePow と同じ）
+                const float value = powf(a, b);
+                return std::isnan(value) || (a == 0.0f && b < 0.0f) ? 0.0f : value;
+            }
             case Kind::Min:
                 return (std::min)(a, b);
             case Kind::Max:
@@ -459,8 +462,8 @@ namespace MaterialGraphMath
                 return b == 0.0f ? 0.0f : fmodf(a, b);
             case Kind::Step: // UE の Step(Y, X) = X >= Y ? 1 : 0（HLSL の step(y, x) と同じ）
                 return b >= a ? 1.0f : 0.0f;
-            case Kind::Arctangent2:
-                return atan2f(a, b);
+            case Kind::Arctangent2: // 原点の角度は 0 とする
+                return a == 0.0f && b == 0.0f ? 0.0f : atan2f(a, b);
             default:
                 return 0.0f;
         }
@@ -497,7 +500,7 @@ namespace MaterialGraphMath
             case Kind::Saturate:
                 return "saturate(" + x + ")";
             case Kind::SquareRoot:
-                return "sqrt(" + x + ")";
+                return "sqrt(max(" + x + ",0))";
             case Kind::Sine:
                 return "sin(" + x + ")";
             case Kind::Cosine:
@@ -505,15 +508,15 @@ namespace MaterialGraphMath
             case Kind::Tangent:
                 return "tan(" + x + ")";
             case Kind::Arcsine:
-                return "asin(" + x + ")";
+                return "asin(clamp(" + x + ",-1,1))";
             case Kind::Arccosine:
-                return "acos(" + x + ")";
+                return "acos(clamp(" + x + ",-1,1))";
             case Kind::Arctangent:
                 return "atan(" + x + ")";
             case Kind::Exponential:
                 return "exp(" + x + ")";
             case Kind::Logarithm2:
-                return "log2(" + x + ")";
+                return "log2(max(" + x + ",1e-8))";
             case Kind::DDX:
                 return "ddx(" + x + ")";
             case Kind::DDY:
@@ -528,17 +531,17 @@ namespace MaterialGraphMath
         switch (kind)
         {
             case Kind::Power:
-                return "pow(" + a + "," + b + ")";
+                return "MG_SafePow(" + a + "," + b + ")";
             case Kind::Min:
                 return "min(" + a + "," + b + ")";
             case Kind::Max:
                 return "max(" + a + "," + b + ")";
             case Kind::Fmod:
-                return "fmod(" + a + "," + b + ")";
+                return "MG_SafeFmod(" + a + "," + b + ")";
             case Kind::Step:
                 return "step(" + a + "," + b + ")";
             case Kind::Arctangent2:
-                return "atan2(" + a + "," + b + ")";
+                return "MG_SafeAtan2(" + a + "," + b + ")";
             default:
                 return a;
         }
@@ -749,7 +752,16 @@ namespace MaterialGraphMath
 
     inline const char* HlslHelpers()
     {
-        return "float2 MG_ParallaxUV(Texture2D<float4> tex,SamplerState samplerState,float2 uv,float3 view,float depth,float count) { "
+        // 0 での割り算や負の数の累乗を、CPU（Binary / SafeDivide）と同じ有限の値にする。
+        // ベクトルの条件演算子は HLSL 2021 で使えないので、step / sign で選ぶ。MGVM_Safe* と同じ式
+        return "#define MG_SAFE_MATH(T) \\\n"
+               "T MG_SafeDivide(T a,T b){T m=step(1e-8,abs(b));return m*a/(b+(1-m));} \\\n"
+               "T MG_SafeFmod(T a,T b){T m=abs(sign(b));return m*fmod(a,b+(1-m));} \\\n"
+               "T MG_SafeAtan2(T y,T x){T m=max(abs(sign(y)),abs(sign(x)));return atan2(y,x+(1-m));} \\\n"
+               "T MG_SafePow(T x,T y){T w=round(y);T n=1-abs(sign(y-w));T odd=2*frac(abs(w)*0.5);T nz=abs(sign(x)); \\\n"
+               "  T r=nz*pow(abs(x)+(1-nz),y)+(1-nz)*(1-abs(sign(y)));return r*lerp(1,n*(1-2*odd),saturate(-sign(x)));}\n"
+               "MG_SAFE_MATH(float) MG_SAFE_MATH(float2) MG_SAFE_MATH(float3) MG_SAFE_MATH(float4)\n"
+               "float2 MG_ParallaxUV(Texture2D<float4> tex,SamplerState samplerState,float2 uv,float3 view,float depth,float count) { "
                "if(view.z<=0||depth<=0) return uv; int steps=(int)clamp(count,8,64); "
                "float2 delta=view.xy*clamp(depth,0,0.2)/max(view.z,0.1)/steps; "
                "float previous=0; for(int i=0;i<=steps;++i) { float2 sampleUV=uv-delta*i; "
