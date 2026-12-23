@@ -21,16 +21,17 @@ namespace Una::Blueprint
         {
             return PinType::Wildcard;
         }
-        return static_cast<PinType>(static_cast<uint8_t>(type));
+        // 配列は Wildcard の次から ValueType と同じ並び
+        return static_cast<PinType>(static_cast<uint8_t>(type) + (IsArrayType(type) ? 1 : 0));
     }
 
     ValueType ToValueType(PinType type)
     {
-        if (type == PinType::Exec || type == PinType::Wildcard)
+        if (type == PinType::Exec || type == PinType::Wildcard || type == PinType::WildcardArray)
         {
             return ValueType::Void;
         }
-        return static_cast<ValueType>(static_cast<uint8_t>(type));
+        return static_cast<ValueType>(static_cast<uint8_t>(type) - (type > PinType::Wildcard ? 1 : 0));
     }
 
     const char* PinTypeCodeName(PinType type)

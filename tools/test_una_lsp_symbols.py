@@ -211,7 +211,9 @@ void OnCollisionEnter(Entity other) {
         assert "error" not in message, message
         if message.get("method") == "textDocument/publishDiagnostics":
             notifications += 1
-            assert message["params"] == {"uri": URI, "diagnostics": []}, message
+            assert message["params"]["uri"] == URI, message
+            # The fixture leaves `step` unused, which is only a warning.
+            assert all(item["severity"] == 2 for item in message["params"]["diagnostics"]), message
         else:
             results[message["id"]] = message["result"]
     assert notifications == 11, notifications

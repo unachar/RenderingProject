@@ -45,6 +45,13 @@ namespace Una
         std::vector<CallFrame> Frames;
     };
 
+    // Arrays are shared by reference. Values refer to them by position + 1.
+    struct ScriptArray
+    {
+        ValueType Type = ValueType::FloatArray;
+        std::vector<Value> Items;
+    };
+
     struct ScriptRuntimeInstance
     {
         std::shared_ptr<CompiledProgram> Program;
@@ -55,6 +62,9 @@ namespace Una
 
         std::vector<Value> Globals;
         std::vector<std::string> StringPool;
+        std::vector<ScriptArray> Arrays;
+        size_t ArrayElements = 0;
+        size_t ArrayCollectThreshold = 64;
         std::vector<Value> Stack;
         std::vector<CallFrame> CallFrames;
         std::deque<SuspendedExecution> Tasks;

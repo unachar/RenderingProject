@@ -114,13 +114,17 @@ void Example() {
     transform.Position = float3(1.0f, 2, 3);
     ReceiveAmount(1);
 }
-)", program, actual) && actual.empty(), "valid conversions");
+)", program, actual) && actual.size() == 1 && actual[0].IsWarning && actual[0].Line == 4,
+          "valid conversions, with one unused variable");
     const auto countOp = [&](OpCode op) {
         return std::count_if(program.Instructions.begin(), program.Instructions.end(),
                              [op](const Instruction& inst) { return inst.Op == op; });
     };
-    Check(countOp(OpCode::IntToFloat) == 4 && countOp(OpCode::GetComponentEntity) == 1,
-          "implicit conversions must still emit bytecode");
+    // The four int literals become float constants at compile time; a component needs the entity at run time.
+    Check(countOp(OpCode::IntToFloat) == 0 && countOp(OpCode::GetComponentEntity) == 1 &&
+              std::none_of(program.Constants.begin(), program.Constants.end(),
+                           [](const Value& value) { return value.Type == ValueType::Int; }),
+          "implicit conversions of literals are folded");
 
     const std::string invalid = R"(float invalidGlobal = "bad";
 void ReceiveAmount(float amount) {}

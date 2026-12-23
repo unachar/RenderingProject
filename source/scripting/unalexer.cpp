@@ -25,7 +25,7 @@ namespace Una
     bool Lexer::IsKeyword(const std::string& identifier)
     {
         static const char* const keywords[] = {
-            "coroutine", "wait",
+            "coroutine", "wait", "do", "foreach", "enum", "new",
             "if",   "else",  "for",  "while",   "switch", "case",  "default", "break",   "continue", "return",
             "true", "false", "null", "nullptr", "auto",   "const", "public",  "private", "class",    "struct",
         };
@@ -235,6 +235,103 @@ namespace Una
                 continue;
             }
 
+            // Interpolated string $"..." (the parser splits it into text and expressions)
+            if (current == '$' && peekChar(1) == '"')
+            {
+                Token token{};
+                token.Kind = TokenKind::InterpolatedString;
+                token.Line = line;
+                token.Column = column;
+                token.StartOffset = cursor;
+                advanceChar();
+                advanceChar();
+                const size_t textStart = cursor;
+                size_t textEnd = cursor;
+                int braceDepth = 0;
+                bool inInnerString = false;
+                bool closed = false;
+                while (cursor < totalLength && peekChar(0) != '\n' && peekChar(0) != '\r')
+                {
+                    const char ch = peekChar(0);
+                    if (ch == '\\' && cursor + 1 < totalLength)
+                    {
+                        advanceChar();
+                        advanceChar();
+                        continue;
+                    }
+                    if (braceDepth == 0 && (ch == '{' || ch == '}') && peekChar(1) == ch)
+                    {
+                        advanceChar(); // {{ and }} are literal braces
+                    }
+                    else if (inInnerString)
+                    {
+                        inInnerString = ch != '"';
+                    }
+                    else if (ch == '"')
+                    {
+                        if (braceDepth == 0)
+                        {
+                            textEnd = cursor;
+                            advanceChar();
+                            closed = true;
+                            break;
+                        }
+                        inInnerString = true;
+                    }
+                    else if (ch == '{')
+                    {
+                        ++braceDepth;
+                    }
+                    else if (ch == '}' && braceDepth > 0)
+                    {
+                        --braceDepth;
+                    }
+                    advanceChar();
+                }
+                if (!closed)
+                {
+                    textEnd = cursor;
+                    outDiagnostics.push_back(
+                        {token.Line, token.Column, false, "文字列リテラル '$\"' が閉じられていません"});
+                }
+                token.Length = cursor - token.StartOffset;
+                token.Text = source.substr(textStart, textEnd - textStart);
+                outTokens.push_back(std::move(token));
+                continue;
+            }
+
+            // Hexadecimal and binary integers
+            if (current == '0' && (peekChar(1) == 'x' || peekChar(1) == 'X' || peekChar(1) == 'b' || peekChar(1) == 'B'))
+            {
+                Token token{};
+                token.Kind = TokenKind::IntLiteral;
+                token.Line = line;
+                token.Column = column;
+                token.StartOffset = cursor;
+                const int base = (peekChar(1) == 'x' || peekChar(1) == 'X') ? 16 : 2;
+                advanceChar();
+                advanceChar();
+                const size_t digits = cursor;
+                while (IsIdentifierContinue(static_cast<unsigned char>(peekChar(0))))
+                {
+                    advanceChar();
+                }
+                token.Length = cursor - token.StartOffset;
+                token.Text = source.substr(token.StartOffset, token.Length);
+                // The bit pattern matters here: 0xFFFFFFFF is -1.
+                uint32_t bits = 0;
+                const char* end = source.data() + cursor;
+                const auto parsed = std::from_chars(source.data() + digits, end, bits, base);
+                if (parsed.ec != std::errc{} || parsed.ptr != end)
+                {
+                    outDiagnostics.push_back(
+                        {token.Line, token.Column, false, "整数リテラル '" + token.Text + "' が正しくありません（32ビットまで）"});
+                }
+                token.IntValue = static_cast<int32_t>(bits);
+                outTokens.push_back(std::move(token));
+                continue;
+            }
+
             // Number literal (integer or float)
             if (std::isdigit(current) != 0 ||
                 (current == '.' && std::isdigit(static_cast<unsigned char>(peekChar(1))) != 0))
@@ -300,7 +397,16 @@ namespace Una
                 else
                 {
                     numberToken.Kind = TokenKind::IntLiteral;
-                    numberToken.IntValue = static_cast<int32_t>(std::strtol(numberToken.Text.c_str(), nullptr, 10));
+                    // 2147483648 is only valid after a minus sign; the parser checks that.
+                    uint32_t magnitude = 0;
+                    const char* end = source.data() + cursor;
+                    const auto parsed = std::from_chars(source.data() + startOffset, end, magnitude);
+                    if (parsed.ec != std::errc{} || magnitude > 2147483648u)
+                    {
+                        outDiagnostics.push_back({startLine, startColumn, false,
+                                                  "整数リテラル '" + numberToken.Text + "' が int の範囲外です"});
+                    }
+                    numberToken.IntValue = static_cast<int32_t>(magnitude);
                 }
                 outTokens.push_back(std::move(numberToken));
                 continue;
@@ -327,8 +433,29 @@ namespace Una
                 continue;
             }
 
-            // Two-character operators
+            // Three-character operators
             const char next = peekChar(1);
+            if ((current == '<' || current == '>') && next == static_cast<char>(current) && peekChar(2) == '=')
+            {
+                emitSimple(current == '<' ? TokenKind::LessLessEqual : TokenKind::GreaterGreaterEqual, 3);
+                continue;
+            }
+
+            // Two-character operators
+            if ((current == '<' || current == '>') && next == static_cast<char>(current))
+            {
+                emitSimple(current == '<' ? TokenKind::LessLess : TokenKind::GreaterGreater, 2);
+                continue;
+            }
+            if (next == '=' && (current == '%' || current == '&' || current == '|' || current == '^'))
+            {
+                emitSimple(current == '%'   ? TokenKind::PercentEqual
+                           : current == '&' ? TokenKind::AmpEqual
+                           : current == '|' ? TokenKind::PipeEqual
+                                            : TokenKind::CaretEqual,
+                           2);
+                continue;
+            }
             if (current == ':' && next == ':')
             {
                 emitSimple(TokenKind::ColonColon, 2);
@@ -478,6 +605,26 @@ namespace Una
                     emitSimple(TokenKind::Greater, 1);
                     break;
 
+                case '?':
+                    emitSimple(TokenKind::Question, 1);
+                    break;
+
+                case '&':
+                    emitSimple(TokenKind::Amp, 1);
+                    break;
+
+                case '|':
+                    emitSimple(TokenKind::Pipe, 1);
+                    break;
+
+                case '^':
+                    emitSimple(TokenKind::Caret, 1);
+                    break;
+
+                case '~':
+                    emitSimple(TokenKind::Tilde, 1);
+                    break;
+
                 default: {
                     const int errLine = line;
                     const int errColumn = column;
@@ -517,7 +664,7 @@ namespace Una
         if (unchangedBytes >= 2 && unchangedBytes <= source.size() && !tokens.empty() &&
             tokens.back().Kind == TokenKind::EndOfFile && unchangedBytes <= tokens.back().StartOffset)
         {
-            // A token can inspect two bytes beyond its end (e.g. "1.." vs "1.2").
+            // A token can inspect two bytes beyond its end (e.g. "1.." vs "1.2", ">>=").
             // Restart at least two bytes back so all earlier lookahead remains valid.
             // Use a token boundary, not the line: comments and escaped strings can span lines.
             auto restart = std::upper_bound(tokens.begin(), tokens.end(), unchangedBytes - 2,

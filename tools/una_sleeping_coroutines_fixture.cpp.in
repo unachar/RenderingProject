@@ -1,6 +1,7 @@
 // The real UNA compiler supplies bytecode. Both schedulers call the same production VM
 // for Wait, Schedule, calls, jumps, debugging, faults and resume. No Windows services used.
 #include "countedvm.h"
+#include "unavalues.h"
 #include <algorithm>
 #include <array>
 #include <bit>

@@ -36,6 +36,10 @@ namespace Una
             IncDec,
             Binary,
             Assign,
+            Conditional,
+            Index,
+            ArrayLiteral,
+            SizedArray,
         };
 
         enum class ComponentQueryOp : uint8_t
@@ -58,7 +62,10 @@ namespace Una
             std::string TextA;
             std::string TextB;
 
+            // Constructed or cast type, component type, or the array type of a literal ([] takes it from its context).
             ValueType TargetType = ValueType::Void;
+            mutable ValueType InferredType = ValueType::Void;
+            mutable bool HasInferredType = false;
             TokenKind Operator = TokenKind::Plus;
             bool IsPrefix = true;
             ComponentQueryOp QueryOp = ComponentQueryOp::Get;
@@ -85,7 +92,9 @@ namespace Una
             VarDecl,
             If,
             While,
+            DoWhile,
             For,
+            ForEach,
             Switch,
             Break,
             Continue,
@@ -140,6 +149,7 @@ namespace Una
             float MinValue = 0.0f;
             float MaxValue = 1.0f;
             bool IsColor = false;
+            std::string EnumName;
             std::unique_ptr<ExprNode> Initializer;
         };
 
@@ -152,7 +162,140 @@ namespace Una
             ValueType ReturnType = ValueType::Void;
             std::vector<ValueType> ParamTypes;
             std::vector<std::string> ParamNames;
+            std::vector<std::unique_ptr<ExprNode>> ParamDefaults; // Same length; null without a default value.
             std::unique_ptr<StmtNode> Body;
+        };
+
+        struct ParsedEnumDecl
+        {
+            std::string Name;
+            std::vector<std::pair<std::string, int32_t>> Members;
+        };
+
+        // C precedence of a binary operator, or 0. && and || are included.
+        int BinaryPrecedence(TokenKind kind)
+        {
+            switch (kind)
+            {
+                case TokenKind::PipePipe:
+                    return 1;
+                case TokenKind::AmpAmp:
+                    return 2;
+                case TokenKind::Pipe:
+                    return 3;
+                case TokenKind::Caret:
+                    return 4;
+                case TokenKind::Amp:
+                    return 5;
+                case TokenKind::EqualEqual:
+                case TokenKind::BangEqual:
+                    return 6;
+                case TokenKind::Less:
+                case TokenKind::LessEqual:
+                case TokenKind::Greater:
+                case TokenKind::GreaterEqual:
+                    return 7;
+                case TokenKind::LessLess:
+                case TokenKind::GreaterGreater:
+                    return 8;
+                case TokenKind::Plus:
+                case TokenKind::Minus:
+                    return 9;
+                case TokenKind::Star:
+                case TokenKind::Slash:
+                case TokenKind::Percent:
+                    return 10;
+                default:
+                    return 0;
+            }
+        }
+
+        bool IsAssignmentOperator(TokenKind kind)
+        {
+            switch (kind)
+            {
+                case TokenKind::Equal:
+                case TokenKind::PlusEqual:
+                case TokenKind::MinusEqual:
+                case TokenKind::StarEqual:
+                case TokenKind::SlashEqual:
+                case TokenKind::PercentEqual:
+                case TokenKind::AmpEqual:
+                case TokenKind::PipeEqual:
+                case TokenKind::CaretEqual:
+                case TokenKind::LessLessEqual:
+                case TokenKind::GreaterGreaterEqual:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        // Insertions, deletions, replacements and swaps of neighbours needed to turn one name into another,
+        // ignoring case. Used for "did you mean".
+        size_t NameDistance(std::string_view a, std::string_view b)
+        {
+            const auto lower = [](char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c); };
+            const size_t width = b.size() + 1;
+            std::vector<size_t> cost((a.size() + 1) * width);
+            for (size_t i = 0; i <= a.size(); ++i)
+            {
+                for (size_t j = 0; j <= b.size(); ++j)
+                {
+                    size_t& cell = cost[i * width + j];
+                    if (i == 0 || j == 0)
+                    {
+                        cell = i + j;
+                        continue;
+                    }
+                    const bool same = lower(a[i - 1]) == lower(b[j - 1]);
+                    cell = (std::min)({cost[(i - 1) * width + j] + 1, cost[i * width + j - 1] + 1,
+                                       cost[(i - 1) * width + j - 1] + (same ? 0u : 1u)});
+                    if (i > 1 && j > 1 && lower(a[i - 1]) == lower(b[j - 2]) && lower(a[i - 2]) == lower(b[j - 1]))
+                    {
+                        cell = (std::min)(cell, cost[(i - 2) * width + j - 2] + 1);
+                    }
+                }
+            }
+            return cost.back();
+        }
+
+        // Collects candidates and returns " もしかして 'X' ですか？" for a close one.
+        class NameSuggestion
+        {
+          public:
+            explicit NameSuggestion(std::string_view wanted) : m_Wanted(wanted), m_Best(wanted.size() / 3 + 1)
+            {
+            }
+
+            void Consider(std::string_view candidate)
+            {
+                if (candidate.empty() || candidate.starts_with("__") || candidate.size() > m_Wanted.size() + m_Best ||
+                    m_Wanted.size() > candidate.size() + m_Best)
+                {
+                    return;
+                }
+                const size_t distance = NameDistance(m_Wanted, candidate);
+                if (distance < m_Best || (distance == m_Best && m_Name.empty()))
+                {
+                    // Replacing most of a very short name is not a typing mistake.
+                    if (distance * 2 <= m_Wanted.size())
+                    {
+                        m_Best = distance;
+                        m_Name = candidate;
+                    }
+                }
+            }
+
+            std::string Text() const
+            {
+                return m_Name.empty() ? std::string() : " もしかして '" + m_Name + "' ですか？";
+            }
+
+          private:
+            std::string_view m_Wanted;
+            size_t m_Best;
+            std::string m_Name;
         };
 
         int GetVectorElementIndex(const std::string& fieldName)
@@ -256,20 +399,38 @@ namespace Una
             const std::vector<Token>& m_Tokens;
             std::vector<Diagnostic>& m_Diagnostics;
             size_t m_Current = 0;
+            // Enum types are ints. Their names are known before parsing so that order does not matter.
+            std::vector<std::string> m_EnumNames;
 
           public:
             Parser(const std::vector<Token>& tokens, std::vector<Diagnostic>& diagnostics)
                 : m_Tokens(tokens), m_Diagnostics(diagnostics)
             {
+                for (size_t i = 0; i + 1 < tokens.size(); ++i)
+                {
+                    if (tokens[i].Kind == TokenKind::Identifier && tokens[i].Text == "enum" &&
+                        tokens[i + 1].Kind == TokenKind::Identifier)
+                    {
+                        m_EnumNames.push_back(tokens[i + 1].Text);
+                    }
+                }
             }
 
-            bool ParseProgram(std::vector<ParsedGlobalDecl>& outGlobals, std::vector<ParsedFunctionDecl>& outFunctions)
+            bool ParseProgram(std::vector<ParsedGlobalDecl>& outGlobals, std::vector<ParsedFunctionDecl>& outFunctions,
+                              std::vector<ParsedEnumDecl>& outEnums)
             {
+                m_Enums = &outEnums;
                 bool defaultPublicInClass = false;
                 while (!IsAtEnd())
                 {
                     if (Match(TokenKind::Semicolon))
                     {
+                        continue;
+                    }
+
+                    if (Peek().Kind == TokenKind::Identifier && Peek().Text == "enum")
+                    {
+                        ParseEnum();
                         continue;
                     }
 
@@ -310,6 +471,11 @@ namespace Una
                                 Advance();
                                 continue;
                             }
+                            if (Peek().Kind == TokenKind::Identifier && Peek().Text == "enum")
+                            {
+                                ParseEnum();
+                                continue;
+                            }
                             ParseTopLevelMember(outGlobals, outFunctions, defaultPublicInClass);
                         }
                         Consume(TokenKind::RBrace, "クラス定義を閉じる '}' が必要です");
@@ -323,6 +489,188 @@ namespace Una
             }
 
           private:
+            std::vector<ParsedEnumDecl>* m_Enums = nullptr;
+
+            bool IsEnumName(const std::string& name) const
+            {
+                return std::find(m_EnumNames.begin(), m_EnumNames.end(), name) != m_EnumNames.end();
+            }
+
+            // float, float[], State (an enum). Does not consume anything unless it is a type.
+            bool TryParseType(ValueType& outType, std::string* outEnumName = nullptr)
+            {
+                if (!Check(TokenKind::Identifier))
+                {
+                    return false;
+                }
+                ValueType type = ValueType::Void;
+                if (IsEnumName(Peek().Text))
+                {
+                    type = ValueType::Int;
+                    if (outEnumName)
+                    {
+                        *outEnumName = Peek().Text;
+                    }
+                }
+                else if (!TryParseValueType(Peek().Text, type))
+                {
+                    return false;
+                }
+                const Token typeToken = Advance();
+                if (Check(TokenKind::LBracket) && PeekNext().Kind == TokenKind::RBracket)
+                {
+                    Advance();
+                    Advance();
+                    const ValueType arrayType = ArrayTypeOf(type);
+                    if (arrayType == ValueType::Void)
+                    {
+                        ReportError(typeToken, "型 '" + typeToken.Text +
+                                                   "' は配列にできません（コンポーネントは Entity[] に入れて GetComponent で取り出してください）");
+                    }
+                    else
+                    {
+                        type = arrayType;
+                    }
+                    if (Check(TokenKind::LBracket) && PeekNext().Kind == TokenKind::RBracket)
+                    {
+                        ReportError(Peek(), "配列の配列は使えません");
+                        Advance();
+                        Advance();
+                    }
+                }
+                outType = type;
+                return true;
+            }
+
+            // Does a type followed by a name start here? Returns the index of the name, or 0.
+            size_t FindDeclaredName(size_t look) const
+            {
+                if (look >= m_Tokens.size() || m_Tokens[look].Kind != TokenKind::Identifier)
+                {
+                    return 0;
+                }
+                const std::string& type = m_Tokens[look].Text;
+                if (type != "auto" && !IsEnumName(type) && !Lexer::IsTypeKeyword(type))
+                {
+                    return 0;
+                }
+                ++look;
+                while (look + 1 < m_Tokens.size() && m_Tokens[look].Kind == TokenKind::LBracket &&
+                       m_Tokens[look + 1].Kind == TokenKind::RBracket)
+                {
+                    look += 2;
+                }
+                return look < m_Tokens.size() && m_Tokens[look].Kind == TokenKind::Identifier ? look : 0;
+            }
+
+            void ParseEnum()
+            {
+                Advance(); // 'enum'
+                ParsedEnumDecl declaration;
+                if (!Consume(TokenKind::Identifier, "'enum' の後に名前が必要です"))
+                {
+                    Advance();
+                    SynchronizeTopLevel();
+                    return;
+                }
+                const Token name = Previous();
+                declaration.Name = name.Text;
+                ValueType existing = ValueType::Void;
+                if (TryParseValueType(name.Text, existing) || ApiCatalog::IsKnownNamespace(name.Text))
+                {
+                    ReportError(name, "'" + name.Text + "' は組み込みの名前なので enum に使えません");
+                }
+                for (const auto& other : *m_Enums)
+                {
+                    if (other.Name == declaration.Name)
+                    {
+                        ReportError(name, "enum '" + name.Text + "' が重複して定義されています");
+                    }
+                }
+                if (!Consume(TokenKind::LBrace, "enum '" + name.Text + "' の '{' が必要です"))
+                {
+                    SynchronizeTopLevel();
+                    return;
+                }
+                int64_t next = 0;
+                while (!IsAtEnd() && !Check(TokenKind::RBrace))
+                {
+                    if (!Consume(TokenKind::Identifier, "enum の項目名が必要です"))
+                    {
+                        Advance();
+                        continue;
+                    }
+                    const Token member = Previous();
+                    if (Match(TokenKind::Equal))
+                    {
+                        const bool negative = Match(TokenKind::Minus);
+                        if (Consume(TokenKind::IntLiteral, "enum の値には整数を指定してください"))
+                        {
+                            next = Previous().IntValue;
+                            next = negative ? -next : next;
+                        }
+                    }
+                    for (const auto& [otherName, value] : declaration.Members)
+                    {
+                        if (otherName == member.Text)
+                        {
+                            ReportError(member, "enum の項目 '" + member.Text + "' が重複しています");
+                        }
+                    }
+                    if (next > INT32_MAX)
+                    {
+                        ReportError(member, "enum の値が int の範囲を超えました");
+                        next = 0;
+                    }
+                    declaration.Members.emplace_back(member.Text, static_cast<int32_t>(next++));
+                    if (!Match(TokenKind::Comma) && !Check(TokenKind::RBrace))
+                    {
+                        ReportError(Peek(), "enum の項目は ',' で区切ってください");
+                        Advance();
+                    }
+                }
+                Consume(TokenKind::RBrace, "enum を閉じる '}' が必要です");
+                Match(TokenKind::Semicolon);
+                if (declaration.Members.empty())
+                {
+                    ReportError(name, "enum '" + name.Text + "' に項目がありません");
+                }
+                m_Enums->push_back(std::move(declaration));
+            }
+
+            // An initializer. {1, 2, 3} is accepted for arrays, as in C#.
+            std::unique_ptr<ExprNode> ParseInitializer(ValueType declaredType)
+            {
+                if (IsArrayType(declaredType) && Check(TokenKind::LBrace))
+                {
+                    const Token open = Advance();
+                    return ParseArrayElements(open, TokenKind::RBrace);
+                }
+                return ParseExpression();
+            }
+
+            std::unique_ptr<ExprNode> ParseArrayElements(const Token& open, TokenKind close)
+            {
+                auto node = std::make_unique<ExprNode>();
+                node->Kind = ExprKind::ArrayLiteral;
+                node->Line = open.Line;
+                node->Column = open.Column;
+                while (!IsAtEnd() && !Check(close))
+                {
+                    node->Arguments.push_back(ParseExpression());
+                    if (!Match(TokenKind::Comma)) // a trailing comma is fine
+                    {
+                        break;
+                    }
+                }
+                Consume(close, close == TokenKind::RBrace ? "配列を閉じる '}' が必要です" : "配列を閉じる ']' が必要です");
+                if (node->Arguments.size() > UINT16_MAX)
+                {
+                    ReportError(open, "配列リテラルの要素が多すぎます");
+                }
+                return node;
+            }
+
             bool IsAtEnd() const
             {
                 return Peek().Kind == TokenKind::EndOfFile;
@@ -430,7 +778,7 @@ namespace Una
                     if (Peek().Kind == TokenKind::Identifier)
                     {
                         const std::string& word = Peek().Text;
-                        if (word == "if" || word == "for" || word == "while" || word == "switch" || word == "return" ||
+                        if (word == "if" || word == "for" || word == "foreach" || word == "do" || word == "while" || word == "switch" || word == "return" ||
                             word == "break" || word == "continue")
                         {
                             return;
@@ -475,6 +823,7 @@ namespace Una
                 float maxVal = 1.0f;
                 bool isColor = false;
                 bool isConst = false;
+                bool requestedEditable = false;
 
                 while (Match(TokenKind::At))
                 {
@@ -485,6 +834,7 @@ namespace Una
                         return;
                     }
                     const Token attrName = Advance();
+                    requestedEditable = true; // every attribute exposes the variable
                     if (attrName.Text == "editable" || attrName.Text == "expose" || attrName.Text == "serialize")
                     {
                         isEditable = true;
@@ -559,16 +909,19 @@ namespace Una
                     return;
                 }
 
-                const Token typeToken = Advance();
+                const Token typeToken = Peek();
                 bool isAuto = false;
                 ValueType parsedType = ValueType::Void;
-                if (typeToken.Text == "auto")
+                std::string enumName;
+                if (typeToken.Text == "auto" || typeToken.Text == "coroutine")
                 {
-                    isAuto = true;
+                    isAuto = typeToken.Text == "auto";
+                    Advance();
                 }
-                else if (typeToken.Text != "coroutine" && !TryParseValueType(typeToken.Text, parsedType))
+                else if (!TryParseType(parsedType, &enumName))
                 {
-                    ReportError(typeToken, "未知の型名 '" + typeToken.Text + "' です");
+                    Advance();
+                    ReportError(typeToken, "未知の型名 '" + typeToken.Text + "' です" + SuggestType(typeToken.Text));
                     SynchronizeTopLevel();
                     return;
                 }
@@ -608,11 +961,17 @@ namespace Una
                                 ReportError(Peek(), "引数の型名が必要です");
                                 break;
                             }
-                            const Token paramTypeToken = Advance();
+                            const Token paramTypeToken = Peek();
                             ValueType paramType = ValueType::Void;
-                            if (!TryParseValueType(paramTypeToken.Text, paramType) || paramType == ValueType::Void)
+                            const bool knownType = TryParseType(paramType);
+                            if (!knownType)
                             {
-                                ReportError(paramTypeToken, "無効な引数型 '" + paramTypeToken.Text + "' です");
+                                Advance();
+                            }
+                            if (!knownType || paramType == ValueType::Void)
+                            {
+                                ReportError(paramTypeToken, "無効な引数型 '" + paramTypeToken.Text + "' です" +
+                                                                SuggestType(paramTypeToken.Text));
                                 paramType = ValueType::Float;
                             }
                             // Optional '&' reference syntax tolerance is unnecessary, check identifier
@@ -624,6 +983,16 @@ namespace Una
                             const Token paramNameToken = Advance();
                             func.ParamTypes.push_back(paramType);
                             func.ParamNames.push_back(paramNameToken.Text);
+                            std::unique_ptr<ExprNode> defaultValue;
+                            if (Match(TokenKind::Equal))
+                            {
+                                defaultValue = ParseInitializer(paramType);
+                            }
+                            else if (!func.ParamDefaults.empty() && func.ParamDefaults.back())
+                            {
+                                ReportError(paramNameToken, "既定値のある引数より後の引数にも既定値が必要です");
+                            }
+                            func.ParamDefaults.push_back(std::move(defaultValue));
                         } while (Match(TokenKind::Comma));
                     }
                     Consume(TokenKind::RParen, "引数リストの後に ')' が必要です");
@@ -650,7 +1019,12 @@ namespace Una
                 global.IsAutoType = isAuto;
                 global.DeclaredType = parsedType;
                 global.IsConst = isConst;
-                global.IsEditable = isEditable && !isConst;
+                global.IsEditable = isEditable && !isConst && !IsArrayType(parsedType);
+                if (requestedEditable && IsArrayType(parsedType))
+                {
+                    ReportError(nameToken, "配列はインスペクターに公開できません");
+                }
+                global.EnumName = std::move(enumName);
                 global.HasRange = hasRange;
                 global.MinValue = minVal;
                 global.MaxValue = maxVal;
@@ -659,7 +1033,7 @@ namespace Una
 
                 if (Match(TokenKind::Equal))
                 {
-                    global.Initializer = ParseExpression();
+                    global.Initializer = ParseInitializer(parsedType);
                 }
                 else if (isAuto)
                 {
@@ -667,6 +1041,21 @@ namespace Una
                 }
                 Consume(TokenKind::Semicolon, "変数宣言の末尾に ';' が必要です");
                 outGlobals.push_back(std::move(global));
+            }
+
+            std::string SuggestType(const std::string& name) const
+            {
+                NameSuggestion suggestion(name);
+                for (int type = static_cast<int>(ValueType::Void); type <= static_cast<int>(ValueType::AnimationModel);
+                     ++type)
+                {
+                    suggestion.Consider(GetValueTypeName(static_cast<ValueType>(type)));
+                }
+                for (const auto& enumName : m_EnumNames)
+                {
+                    suggestion.Consider(enumName);
+                }
+                return suggestion.Text();
             }
 
             bool IsLocalDeclarationStart() const
@@ -677,17 +1066,7 @@ namespace Una
                 {
                     ++look;
                 }
-                if (look + 1 >= m_Tokens.size() || m_Tokens[look].Kind != TokenKind::Identifier)
-                {
-                    return false;
-                }
-                const std::string& candidateType = m_Tokens[look].Text;
-                const bool validType = (candidateType == "auto") || Lexer::IsTypeKeyword(candidateType);
-                if (!validType)
-                {
-                    return false;
-                }
-                return m_Tokens[look + 1].Kind == TokenKind::Identifier;
+                return FindDeclaredName(look) != 0;
             }
 
             std::unique_ptr<StmtNode> ParseStatement()
@@ -718,9 +1097,13 @@ namespace Una
                     {
                         return ParseWhileStatement();
                     }
-                    if (keyword == "for")
+                    if (keyword == "for" || (keyword == "foreach" && PeekNext().Kind == TokenKind::LParen))
                     {
                         return ParseForStatement();
+                    }
+                    if (keyword == "do" && PeekNext().Kind != TokenKind::Equal && PeekNext().Kind != TokenKind::Dot)
+                    {
+                        return ParseDoWhileStatement();
                     }
                     if (keyword == "switch")
                     {
@@ -810,14 +1193,14 @@ namespace Una
                     Advance();
                 }
 
-                const Token typeToken = Advance();
-                if (typeToken.Text == "auto")
+                if (Peek().Text == "auto")
                 {
                     decl->IsAutoType = true;
+                    Advance();
                 }
                 else
                 {
-                    TryParseValueType(typeToken.Text, decl->DeclaredType);
+                    TryParseType(decl->DeclaredType);
                 }
 
                 const Token nameToken = Advance();
@@ -827,7 +1210,7 @@ namespace Una
 
                 if (Match(TokenKind::Equal))
                 {
-                    decl->InitExpr = ParseExpression();
+                    decl->InitExpr = ParseInitializer(decl->DeclaredType);
                 }
                 else if (decl->IsAutoType)
                 {
@@ -891,6 +1274,29 @@ namespace Una
                 return node;
             }
 
+            std::unique_ptr<StmtNode> ParseDoWhileStatement()
+            {
+                const Token kw = Advance(); // 'do'
+                auto node = std::make_unique<StmtNode>();
+                node->Kind = StmtKind::DoWhile;
+                node->Line = kw.Line;
+                node->Column = kw.Column;
+                node->ThenBranch = ParseStatement();
+                if (Check(TokenKind::Identifier) && Peek().Text == "while")
+                {
+                    Advance();
+                }
+                else
+                {
+                    ReportError(Peek(), "'do' ブロックの後に 'while (条件);' が必要です");
+                }
+                Consume(TokenKind::LParen, "'while' の後に '(' が必要です");
+                node->Condition = ParseExpression();
+                Consume(TokenKind::RParen, "'while' 条件の後に ')' が必要です");
+                Consume(TokenKind::Semicolon, "'do ... while (条件)' の末尾に ';' が必要です");
+                return node;
+            }
+
             std::unique_ptr<StmtNode> ParseForStatement()
             {
                 const Token kw = Advance(); // 'for'
@@ -899,7 +1305,45 @@ namespace Una
                 node->Line = kw.Line;
                 node->Column = kw.Column;
 
-                Consume(TokenKind::LParen, "'for' の後に '(' が必要です");
+                Consume(TokenKind::LParen, "'" + kw.Text + "' の後に '(' が必要です");
+
+                // for (float value : values) / foreach (float value in values)
+                if (IsLocalDeclarationStart())
+                {
+                    const size_t name = FindDeclaredName(m_Current + (Peek().Text == "const" ? 1u : 0u));
+                    const Token& after = name + 1 < m_Tokens.size() ? m_Tokens[name + 1] : m_Tokens.back();
+                    if (after.Kind == TokenKind::Colon || (after.Kind == TokenKind::Identifier && after.Text == "in"))
+                    {
+                        node->Kind = StmtKind::ForEach;
+                        if (Peek().Text == "const")
+                        {
+                            node->IsConst = true;
+                            Advance();
+                        }
+                        if (Peek().Text == "auto")
+                        {
+                            node->IsAutoType = true;
+                            Advance();
+                        }
+                        else
+                        {
+                            TryParseType(node->DeclaredType);
+                        }
+                        const Token nameToken = Advance();
+                        node->DeclaredName = nameToken.Text;
+                        node->Line = nameToken.Line;
+                        node->Column = nameToken.Column;
+                        Advance(); // ':' or 'in'
+                        node->InitExpr = ParseExpression();
+                        Consume(TokenKind::RParen, "配列の後に ')' が必要です");
+                        node->ThenBranch = ParseStatement();
+                        return node;
+                    }
+                }
+                if (kw.Text == "foreach")
+                {
+                    ReportError(Peek(), "foreach (型 名前 in 配列) の形で書いてください");
+                }
 
                 if (!Match(TokenKind::Semicolon))
                 {
@@ -999,9 +1443,8 @@ namespace Una
             std::unique_ptr<ExprNode> ParseAssignment()
             {
                 CheckDepth(m_Stack, Peek().Line, Peek().Column);
-                auto left = ParseLogicalOr();
-                if (Check(TokenKind::Equal) || Check(TokenKind::PlusEqual) || Check(TokenKind::MinusEqual) ||
-                    Check(TokenKind::StarEqual) || Check(TokenKind::SlashEqual))
+                auto left = ParseConditional();
+                if (IsAssignmentOperator(Peek().Kind))
                 {
                     const Token op = Advance();
                     auto right = ParseAssignment();
@@ -1017,109 +1460,40 @@ namespace Una
                 return left;
             }
 
-            std::unique_ptr<ExprNode> ParseLogicalOr()
+            // condition ? a : b
+            std::unique_ptr<ExprNode> ParseConditional()
             {
-                auto left = ParseLogicalAnd();
-                while (Match(TokenKind::PipePipe))
+                auto condition = ParseBinary(1);
+                if (!Match(TokenKind::Question))
                 {
-                    const Token op = Previous();
-                    auto right = ParseLogicalAnd();
-                    auto binary = std::make_unique<ExprNode>();
-                    binary->Kind = ExprKind::Binary;
-                    binary->Line = op.Line;
-                    binary->Column = op.Column;
-                    binary->Operator = op.Kind;
-                    binary->Left = std::move(left);
-                    binary->Right = std::move(right);
-                    left = std::move(binary);
+                    return condition;
                 }
-                return left;
+                const Token op = Previous();
+                CheckDepth(m_Stack, op.Line, op.Column);
+                auto node = std::make_unique<ExprNode>();
+                node->Kind = ExprKind::Conditional;
+                node->Line = op.Line;
+                node->Column = op.Column;
+                node->Left = std::move(condition);
+                node->Arguments.push_back(ParseExpression());
+                Consume(TokenKind::Colon, "'?' に対応する ':' が必要です");
+                node->Arguments.push_back(ParseConditional());
+                return node;
             }
 
-            std::unique_ptr<ExprNode> ParseLogicalAnd()
-            {
-                auto left = ParseEquality();
-                while (Match(TokenKind::AmpAmp))
-                {
-                    const Token op = Previous();
-                    auto right = ParseEquality();
-                    auto binary = std::make_unique<ExprNode>();
-                    binary->Kind = ExprKind::Binary;
-                    binary->Line = op.Line;
-                    binary->Column = op.Column;
-                    binary->Operator = op.Kind;
-                    binary->Left = std::move(left);
-                    binary->Right = std::move(right);
-                    left = std::move(binary);
-                }
-                return left;
-            }
-
-            std::unique_ptr<ExprNode> ParseEquality()
-            {
-                auto left = ParseRelational();
-                while (Match(TokenKind::EqualEqual) || Match(TokenKind::BangEqual))
-                {
-                    const Token op = Previous();
-                    auto right = ParseRelational();
-                    auto binary = std::make_unique<ExprNode>();
-                    binary->Kind = ExprKind::Binary;
-                    binary->Line = op.Line;
-                    binary->Column = op.Column;
-                    binary->Operator = op.Kind;
-                    binary->Left = std::move(left);
-                    binary->Right = std::move(right);
-                    left = std::move(binary);
-                }
-                return left;
-            }
-
-            std::unique_ptr<ExprNode> ParseRelational()
-            {
-                auto left = ParseAdditive();
-                while (Match(TokenKind::Less) || Match(TokenKind::LessEqual) || Match(TokenKind::Greater) ||
-                       Match(TokenKind::GreaterEqual))
-                {
-                    const Token op = Previous();
-                    auto right = ParseAdditive();
-                    auto binary = std::make_unique<ExprNode>();
-                    binary->Kind = ExprKind::Binary;
-                    binary->Line = op.Line;
-                    binary->Column = op.Column;
-                    binary->Operator = op.Kind;
-                    binary->Left = std::move(left);
-                    binary->Right = std::move(right);
-                    left = std::move(binary);
-                }
-                return left;
-            }
-
-            std::unique_ptr<ExprNode> ParseAdditive()
-            {
-                auto left = ParseMultiplicative();
-                while (Match(TokenKind::Plus) || Match(TokenKind::Minus))
-                {
-                    const Token op = Previous();
-                    auto right = ParseMultiplicative();
-                    auto binary = std::make_unique<ExprNode>();
-                    binary->Kind = ExprKind::Binary;
-                    binary->Line = op.Line;
-                    binary->Column = op.Column;
-                    binary->Operator = op.Kind;
-                    binary->Left = std::move(left);
-                    binary->Right = std::move(right);
-                    left = std::move(binary);
-                }
-                return left;
-            }
-
-            std::unique_ptr<ExprNode> ParseMultiplicative()
+            // Precedence climbing. Equal precedence associates to the left, without recursion.
+            std::unique_ptr<ExprNode> ParseBinary(int minimumPrecedence)
             {
                 auto left = ParseUnary();
-                while (Match(TokenKind::Star) || Match(TokenKind::Slash) || Match(TokenKind::Percent))
+                while (true)
                 {
-                    const Token op = Previous();
-                    auto right = ParseUnary();
+                    const int precedence = BinaryPrecedence(Peek().Kind);
+                    if (precedence < minimumPrecedence || precedence == 0)
+                    {
+                        return left;
+                    }
+                    const Token op = Advance();
+                    auto right = ParseBinary(precedence + 1);
                     auto binary = std::make_unique<ExprNode>();
                     binary->Kind = ExprKind::Binary;
                     binary->Line = op.Line;
@@ -1129,7 +1503,6 @@ namespace Una
                     binary->Right = std::move(right);
                     left = std::move(binary);
                 }
-                return left;
             }
 
             std::unique_ptr<ExprNode> ParseUnary()
@@ -1149,7 +1522,21 @@ namespace Una
                     return node;
                 }
 
-                if (Match(TokenKind::Minus) || Match(TokenKind::Bang) || Match(TokenKind::Plus))
+                if (Check(TokenKind::Minus) && PeekNext().Kind == TokenKind::IntLiteral &&
+                    PeekNext().Text == "2147483648")
+                {
+                    const Token op = Advance();
+                    Advance();
+                    auto node = std::make_unique<ExprNode>();
+                    node->Kind = ExprKind::IntLiteral;
+                    node->Line = op.Line;
+                    node->Column = op.Column;
+                    node->IntVal = INT32_MIN;
+                    return node;
+                }
+
+                if (Match(TokenKind::Minus) || Match(TokenKind::Bang) || Match(TokenKind::Plus) ||
+                    Match(TokenKind::Tilde))
                 {
                     const Token op = Previous();
                     CheckDepth(m_Stack, op.Line, op.Column);
@@ -1232,6 +1619,20 @@ namespace Una
                 auto expr = ParsePrimary();
                 while (true)
                 {
+                    if (Match(TokenKind::LBracket))
+                    {
+                        const Token open = Previous();
+                        auto indexNode = std::make_unique<ExprNode>();
+                        indexNode->Kind = ExprKind::Index;
+                        indexNode->Line = open.Line;
+                        indexNode->Column = open.Column;
+                        indexNode->Left = std::move(expr);
+                        indexNode->Right = ParseExpression();
+                        Consume(TokenKind::RBracket, "添字を閉じる ']' が必要です");
+                        expr = std::move(indexNode);
+                        continue;
+                    }
+
                     if (Match(TokenKind::Dot))
                     {
                         if (!Check(TokenKind::Identifier))
@@ -1297,11 +1698,226 @@ namespace Una
                 return expr;
             }
 
+            std::unique_ptr<ExprNode> MakeSizedArray(const Token& typeToken, ValueType elementType)
+            {
+                auto node = std::make_unique<ExprNode>();
+                node->Kind = ExprKind::SizedArray;
+                node->Line = typeToken.Line;
+                node->Column = typeToken.Column;
+                node->TargetType = ArrayTypeOf(elementType);
+                if (node->TargetType == ValueType::Void)
+                {
+                    ReportError(typeToken, "型 '" + typeToken.Text + "' は配列にできません");
+                    node->TargetType = ValueType::FloatArray;
+                }
+                return node;
+            }
+
+            static std::unique_ptr<ExprNode> MakeStringNode(const Token& token, std::string text)
+            {
+                auto node = std::make_unique<ExprNode>();
+                node->Kind = ExprKind::StringLiteral;
+                node->Line = token.Line;
+                node->Column = token.Column;
+                node->TextA = std::move(text);
+                return node;
+            }
+
+            static std::unique_ptr<ExprNode> MakeConcat(std::unique_ptr<ExprNode> left, std::unique_ptr<ExprNode> right)
+            {
+                auto node = std::make_unique<ExprNode>();
+                node->Kind = ExprKind::Binary;
+                node->Line = right->Line;
+                node->Column = right->Column;
+                node->Operator = TokenKind::Plus;
+                node->Left = std::move(left);
+                node->Right = std::move(right);
+                return node;
+            }
+
+            // $"HP {hp} / {max:1}" becomes "HP " + hp + " / " + String::FromFloat(max, 1).
+            std::unique_ptr<ExprNode> ParseInterpolatedString(const Token token)
+            {
+                CheckDepth(m_Stack, token.Line, token.Column);
+                const std::string& raw = token.Text;
+                std::unique_ptr<ExprNode> result;
+                std::string text;
+                const auto append = [&](std::unique_ptr<ExprNode> part) {
+                    result = result ? MakeConcat(std::move(result), std::move(part)) : std::move(part);
+                };
+                for (size_t i = 0; i < raw.size(); ++i)
+                {
+                    const char ch = raw[i];
+                    if (ch == '\\' && i + 1 < raw.size())
+                    {
+                        const char escaped = raw[++i];
+                        text.push_back(escaped == 'n' ? '\n' : escaped == 't' ? '\t' : escaped == 'r' ? '\r' : escaped);
+                        continue;
+                    }
+                    if ((ch == '{' || ch == '}') && i + 1 < raw.size() && raw[i + 1] == ch)
+                    {
+                        text.push_back(ch);
+                        ++i;
+                        continue;
+                    }
+                    if (ch == '}')
+                    {
+                        ReportError(token, "文字列中の '}' は '}}' と書いてください");
+                        continue;
+                    }
+                    if (ch != '{')
+                    {
+                        text.push_back(ch);
+                        continue;
+                    }
+
+                    // Find the matching brace and an optional ":digits" outside nested brackets and strings.
+                    const size_t start = i + 1;
+                    size_t end = start;
+                    size_t format = std::string::npos;
+                    int depth = 0;
+                    int questions = 0;
+                    bool inString = false;
+                    for (; end < raw.size(); ++end)
+                    {
+                        const char c = raw[end];
+                        if (inString)
+                        {
+                            end += c == '\\' ? 1 : 0;
+                            inString = c != '"';
+                        }
+                        else if (c == '"')
+                        {
+                            inString = true;
+                        }
+                        else if (c == '(' || c == '[' || c == '{')
+                        {
+                            ++depth;
+                        }
+                        else if (c == '}' && depth == 0)
+                        {
+                            break;
+                        }
+                        else if (c == ')' || c == ']' || c == '}')
+                        {
+                            --depth;
+                        }
+                        else if (c == '?' && depth == 0)
+                        {
+                            ++questions;
+                        }
+                        else if (c == ':' && depth == 0)
+                        {
+                            if (end + 1 < raw.size() && raw[end + 1] == ':')
+                            {
+                                ++end;
+                            }
+                            else if (questions > 0)
+                            {
+                                --questions;
+                            }
+                            else
+                            {
+                                format = end;
+                            }
+                        }
+                    }
+                    if (end >= raw.size())
+                    {
+                        ReportError(token, "文字列中の '{' が閉じられていません");
+                        break;
+                    }
+
+                    // Positions inside the quotes: $" is two bytes, and the string never spans lines.
+                    const size_t expressionEnd = format == std::string::npos ? end : format;
+                    std::vector<Token> tokens;
+                    std::vector<Diagnostic> diagnostics;
+                    Lexer::Tokenize(raw.substr(start, expressionEnd - start), tokens, diagnostics, false);
+                    const int shift = token.Column + 1 + static_cast<int>(start);
+                    for (auto& inner : tokens)
+                    {
+                        inner.Line = token.Line;
+                        inner.Column += shift;
+                    }
+                    for (auto& diagnostic : diagnostics)
+                    {
+                        diagnostic.Line = token.Line;
+                        diagnostic.Column += shift;
+                        m_Diagnostics.push_back(std::move(diagnostic));
+                    }
+                    if (tokens.size() <= 1)
+                    {
+                        ReportError(token, "文字列中の '{}' に式がありません");
+                        i = end;
+                        continue;
+                    }
+                    Parser inner(tokens, m_Diagnostics);
+                    inner.m_EnumNames = m_EnumNames;
+                    auto value = inner.ParseExpression();
+                    if (!inner.IsAtEnd())
+                    {
+                        inner.ReportError(inner.Peek(), "文字列中の式の後に余分な '" + inner.Peek().Text + "' があります");
+                    }
+                    if (format != std::string::npos)
+                    {
+                        const std::string digits = raw.substr(format + 1, end - format - 1);
+                        if (digits.size() != 1 || digits[0] < '0' || digits[0] > '9')
+                        {
+                            ReportError(token, "文字列中の ':' の後には小数の桁数（0〜9）を指定してください");
+                        }
+                        else
+                        {
+                            auto call = std::make_unique<ExprNode>();
+                            call->Kind = ExprKind::NamespaceCall;
+                            call->Line = token.Line;
+                            call->Column = shift + 1;
+                            call->TextA = "String";
+                            call->TextB = "FromFloat";
+                            call->Arguments.push_back(std::move(value));
+                            auto count = std::make_unique<ExprNode>();
+                            count->Kind = ExprKind::IntLiteral;
+                            count->Line = token.Line;
+                            count->Column = shift + 1;
+                            count->IntVal = digits[0] - '0';
+                            call->Arguments.push_back(std::move(count));
+                            value = std::move(call);
+                        }
+                    }
+                    // Starting with a string makes every following + a concatenation.
+                    if (!text.empty() || !result)
+                    {
+                        append(MakeStringNode(token, std::move(text)));
+                        text.clear();
+                    }
+                    append(std::move(value));
+                    i = end;
+                }
+                if (!text.empty() || !result)
+                {
+                    append(MakeStringNode(token, std::move(text)));
+                }
+                return result;
+            }
+
             std::unique_ptr<ExprNode> ParsePrimary()
             {
+                if (Match(TokenKind::LBracket))
+                {
+                    return ParseArrayElements(Previous(), TokenKind::RBracket);
+                }
+
+                if (Match(TokenKind::InterpolatedString))
+                {
+                    return ParseInterpolatedString(Previous());
+                }
+
                 if (Match(TokenKind::IntLiteral))
                 {
                     const Token& lit = Previous();
+                    if (lit.Text == "2147483648")
+                    {
+                        ReportError(lit, "整数リテラル '2147483648' が int の範囲外です");
+                    }
                     auto node = std::make_unique<ExprNode>();
                     node->Kind = ExprKind::IntLiteral;
                     node->Line = lit.Line;
@@ -1374,6 +1990,49 @@ namespace Una
                         node->Line = ident.Line;
                         node->Column = ident.Column;
                         return node;
+                    }
+
+                    // new float[8] and float[](8)
+                    if (ident.Text == "new" && Check(TokenKind::Identifier))
+                    {
+                        const Token typeToken = Advance();
+                        ValueType elementType = ValueType::Void;
+                        if (IsEnumName(typeToken.Text))
+                        {
+                            elementType = ValueType::Int;
+                        }
+                        else if (!TryParseValueType(typeToken.Text, elementType))
+                        {
+                            ReportError(typeToken, "未知の型名 '" + typeToken.Text + "' です" + SuggestType(typeToken.Text));
+                        }
+                        if (Consume(TokenKind::LBracket, "new は配列だけに使えます（例: new float[8]）"))
+                        {
+                            if (Match(TokenKind::RBracket)) // new float[] {1, 2}
+                            {
+                                Consume(TokenKind::LBrace, "配列の要素 '{' が必要です");
+                                auto literal = ParseArrayElements(ident, TokenKind::RBrace);
+                                literal->TargetType = ArrayTypeOf(elementType);
+                                return literal;
+                            }
+                            auto sized = MakeSizedArray(typeToken, elementType);
+                            sized->Arguments.push_back(ParseExpression());
+                            Consume(TokenKind::RBracket, "配列の長さの後に ']' が必要です");
+                            return sized;
+                        }
+                    }
+                    if (Check(TokenKind::LBracket) && PeekNext().Kind == TokenKind::RBracket)
+                    {
+                        ValueType elementType = ValueType::Void;
+                        if (IsEnumName(ident.Text) || TryParseValueType(ident.Text, elementType))
+                        {
+                            Advance();
+                            Advance();
+                            auto sized =
+                                MakeSizedArray(ident, IsEnumName(ident.Text) ? ValueType::Int : elementType);
+                            Consume(TokenKind::LParen, "配列の長さを '(長さ)' で指定してください");
+                            ParseArgumentList(sized->Arguments);
+                            return sized;
+                        }
                     }
 
                     // Component query on self: GetComponent<T>(), HasComponent<T>(), AddComponent<T>()
@@ -1487,6 +2146,9 @@ namespace Una
                 uint16_t Slot = 0;
                 int ScopeDepth = 0;
                 bool IsConst = false;
+                int Line = 0; // 0: compiler-generated or a parameter, never reported as unused
+                int Column = 0;
+                mutable bool IsRead = false;
             };
 
             struct LoopContext
@@ -1511,15 +2173,33 @@ namespace Una
             ValueType m_CurrentReturnType = ValueType::Void;
             bool m_InCoroutine = false;
             std::vector<LoopContext> m_LoopStack;
+            const std::vector<ParsedEnumDecl>& m_Enums;
+            const std::vector<ParsedFunctionDecl>* m_Functions = nullptr;
+            std::unordered_map<std::string_view, int32_t> m_ConstantInts; // const int globals usable as case labels
+            std::vector<Diagnostic> m_Warnings;
+            // Instructions before this index may be jump targets or already patched: never fold across it.
+            size_t m_FoldBarrier = 0;
+            size_t m_InitializingGlobal = SIZE_MAX;
 
           public:
-            BytecodeEmitter(CompiledProgram& program, std::vector<Diagnostic>& diagnostics)
-                : m_Program(program), m_Diagnostics(diagnostics)
+            BytecodeEmitter(CompiledProgram& program, std::vector<Diagnostic>& diagnostics,
+                            const std::vector<ParsedEnumDecl>& enums)
+                : m_Program(program), m_Diagnostics(diagnostics), m_Enums(enums)
             {
+            }
+
+            void AppendWarnings()
+            {
+                std::stable_sort(m_Warnings.begin(), m_Warnings.end(), [](const Diagnostic& a, const Diagnostic& b) {
+                    return a.Line != b.Line ? a.Line < b.Line : a.Column < b.Column;
+                });
+                m_Diagnostics.insert(m_Diagnostics.end(), m_Warnings.begin(), m_Warnings.end());
+                m_Warnings.clear();
             }
 
             bool CompileParsed(std::vector<ParsedGlobalDecl>& globals, std::vector<ParsedFunctionDecl>& functions)
             {
+                m_Functions = &functions;
                 // Blueprint graphs can generate hundreds of helpers. Keep small scripts allocation-free
                 // for lookups and discard the index when compilation ends.
                 m_Program.Functions.reserve(functions.size() + 1);
@@ -1549,6 +2229,11 @@ namespace Una
                     info.ReturnType = fn.ReturnType;
                     info.ParameterTypes = fn.ParamTypes;
                     info.ParameterNames = fn.ParamNames;
+                    while (info.RequiredParameterCount < fn.ParamDefaults.size() &&
+                           !fn.ParamDefaults[info.RequiredParameterCount])
+                    {
+                        ++info.RequiredParameterCount;
+                    }
                     m_Program.Functions.push_back(std::move(info));
                 }
 
@@ -1593,6 +2278,12 @@ namespace Una
                     m_Program.Globals.push_back(globalInfo);
                     m_GlobalLookup[g.Name] = slot;
                     g.DeclaredType = resolvedType;
+                    int32_t constantInt = 0;
+                    if (g.IsConst && resolvedType == ValueType::Int && g.Initializer &&
+                        TryEvaluateCompileTimeInt(*g.Initializer, constantInt))
+                    {
+                        m_ConstantInts.emplace(g.Name, constantInt);
+                    }
 
                     if (g.IsEditable && !IsComponentHandleType(resolvedType))
                     {
@@ -1606,6 +2297,10 @@ namespace Una
                         prop.MaxValue = g.MaxValue;
                         prop.IsColor = g.IsColor;
                         prop.Header = g.Header;
+                        if (const auto* declaration = FindEnum(g.EnumName))
+                        {
+                            prop.EnumMembers = declaration->Members;
+                        }
 
                         if (g.Initializer)
                         {
@@ -1629,19 +2324,22 @@ namespace Una
                         }
                         const uint16_t slot = found->second;
                         const ValueType targetType = m_Program.Globals[slot].Type;
+                        m_InitializingGlobal = slot;
                         if (g.Initializer)
                         {
+                            HintArrayType(*g.Initializer, targetType);
+                            WarnIntegerDivision(*g.Initializer, targetType);
                             const ValueType rhsType = EmitExpression(*g.Initializer, true);
                             EmitImplicitConversion(rhsType, targetType, g.Line, g.Column,
                                                    "グローバル変数 '", g.Name, "' の初期化");
                         }
                         else
                         {
-                            const uint32_t constIdx = AddConstant(MakeDefaultValueForType(targetType));
-                            Emit(OpCode::PushConst, constIdx, 0, 0, g.Line);
+                            EmitDefaultValue(targetType, g.Line);
                         }
                         Emit(OpCode::StoreGlobal, slot, 0, 0, g.Line);
                     }
+                    m_InitializingGlobal = SIZE_MAX;
                     Emit(OpCode::Return, 0, 0, 0, 1);
 
                     CompiledFunctionInfo initFn{};
@@ -1683,11 +2381,13 @@ namespace Una
 
                     if (parsedFn.Body)
                     {
-                        for (const auto& stmt : parsedFn.Body->Statements)
-                        {
-                            EmitStatement(*stmt);
-                        }
+                        EmitStatements(parsedFn.Body->Statements);
                     }
+                    for (const auto& local : m_Locals)
+                    {
+                        WarnIfUnused(local);
+                    }
+                    CurrentIp(); // a branch may end here
 
                     if (parsedFn.ReturnType != ValueType::Void)
                     {
@@ -1705,6 +2405,8 @@ namespace Una
                     m_Program.Functions[registeredIdx].EntryIp = entryIp;
                     m_Program.Functions[registeredIdx].LocalSlotCount = m_MaxLocalSlots;
                 }
+
+                WarnAboutLifecycleNames(functions);
 
                 // 5. Cache lifecycle entry points
                 m_Program.OnStartFunctionIndex = FindFunction("OnStart");
@@ -1849,6 +2551,136 @@ namespace Una
                 m_Diagnostics.push_back({line, column, false, message});
             }
 
+            void ReportWarning(int line, int column, const std::string& message)
+            {
+                m_Warnings.push_back({line, column, true, message});
+            }
+
+            void WarnIfUnused(const LocalVar& local)
+            {
+                if (local.Line > 0 && !local.IsRead && !local.Name.starts_with('_'))
+                {
+                    ReportWarning(local.Line, local.Column, "ローカル変数 '" + local.Name + "' の値は使われていません");
+                }
+            }
+
+            const int32_t* FindEnumMember(const std::string& enumName, const std::string& member) const
+            {
+                for (const auto& declaration : m_Enums)
+                {
+                    if (declaration.Name == enumName)
+                    {
+                        for (const auto& [name, value] : declaration.Members)
+                        {
+                            if (name == member)
+                            {
+                                return &value;
+                            }
+                        }
+                    }
+                }
+                return nullptr;
+            }
+
+            const ParsedEnumDecl* FindEnum(const std::string& name) const
+            {
+                for (const auto& declaration : m_Enums)
+                {
+                    if (declaration.Name == name)
+                    {
+                        return &declaration;
+                    }
+                }
+                return nullptr;
+            }
+
+            std::string SuggestVariable(const std::string& name) const
+            {
+                NameSuggestion suggestion(name);
+                for (const auto& local : m_Locals)
+                {
+                    suggestion.Consider(local.Name);
+                }
+                for (const auto& global : m_Program.Globals)
+                {
+                    suggestion.Consider(global.Name);
+                }
+                suggestion.Consider("transform");
+                suggestion.Consider("self");
+                suggestion.Consider("true");
+                suggestion.Consider("false");
+                return suggestion.Text();
+            }
+
+            std::string SuggestFunction(const std::string& name) const
+            {
+                NameSuggestion suggestion(name);
+                for (const auto& function : m_Program.Functions)
+                {
+                    suggestion.Consider(function.Name);
+                }
+                suggestion.Consider("wait");
+                return suggestion.Text();
+            }
+
+            static std::string SuggestStaticMember(const std::string& namespaceName, const std::string& name)
+            {
+                NameSuggestion suggestion(name);
+                for (const auto& entry : ApiCatalog::GetStaticFunctions())
+                {
+                    if (entry.NamespaceName == namespaceName)
+                    {
+                        suggestion.Consider(entry.FunctionName);
+                    }
+                }
+                for (const auto& entry : ApiCatalog::GetStaticConstants())
+                {
+                    if (entry.NamespaceName == namespaceName)
+                    {
+                        suggestion.Consider(entry.ConstantName);
+                    }
+                }
+                return suggestion.Text();
+            }
+
+            static std::string SuggestMember(ValueType owner, const std::string& name)
+            {
+                NameSuggestion suggestion(name);
+                for (const auto& entry : ApiCatalog::GetMemberFields())
+                {
+                    if (entry.OwnerType == owner)
+                    {
+                        suggestion.Consider(entry.FieldName);
+                    }
+                }
+                for (const auto& entry : ApiCatalog::GetMemberMethods())
+                {
+                    if (entry.OwnerType == owner)
+                    {
+                        suggestion.Consider(entry.MethodName);
+                    }
+                }
+                return suggestion.Text();
+            }
+
+            // Overload mismatch: show what was passed and what is accepted.
+            template <typename Signature>
+            std::string DescribeMismatch(const std::vector<const Signature*>& candidates,
+                                         const std::vector<std::unique_ptr<ExprNode>>& arguments) const
+            {
+                std::string text = "（渡した型: ";
+                for (size_t i = 0; i < arguments.size(); ++i)
+                {
+                    text += (i ? ", " : "") + std::string(GetValueTypeName(InferExprType(*arguments[i])));
+                }
+                text += arguments.empty() ? "なし、使える形: " : "、使える形: ";
+                for (size_t i = 0; i < candidates.size(); ++i)
+                {
+                    text += (i ? " / " : "") + candidates[i]->DisplaySignature;
+                }
+                return text + "）";
+            }
+
             void ResetFunctionState(ValueType returnType)
             {
                 m_Locals.clear();
@@ -1857,6 +2689,7 @@ namespace Una
                 m_MaxLocalSlots = 0;
                 m_CurrentReturnType = returnType;
                 m_LoopStack.clear();
+                m_FoldBarrier = m_Program.Instructions.size();
             }
 
             void BeginScope()
@@ -1868,6 +2701,7 @@ namespace Una
             {
                 while (!m_Locals.empty() && m_Locals.back().ScopeDepth >= m_ScopeDepth)
                 {
+                    WarnIfUnused(m_Locals.back());
                     m_Locals.pop_back();
                 }
                 if (m_Locals.empty())
@@ -1908,6 +2742,13 @@ namespace Una
                 return slot;
             }
 
+            // The variable just declared was written by the user: report it if nothing reads it.
+            void TrackUnused(const StmtNode& stmt)
+            {
+                m_Locals.back().Line = stmt.Line;
+                m_Locals.back().Column = stmt.Column;
+            }
+
             const LocalVar* FindLocal(const std::string& name) const
             {
                 for (int i = static_cast<int>(m_Locals.size()) - 1; i >= 0; --i)
@@ -1941,13 +2782,223 @@ namespace Una
                 return Emit(OpCode::JumpIfFalse, 0, 0, 0, line);
             }
 
-            uint32_t CurrentIp() const
+            // The next instruction becomes a possible jump target.
+            uint32_t CurrentIp()
             {
+                m_FoldBarrier = m_Program.Instructions.size();
                 return static_cast<uint32_t>(m_Program.Instructions.size());
+            }
+
+            static bool AcceptsDirectOperand(OpCode op)
+            {
+                switch (op)
+                {
+                    case OpCode::AddInt:
+                    case OpCode::SubInt:
+                    case OpCode::MulInt:
+                    case OpCode::DivInt:
+                    case OpCode::ModInt:
+                    case OpCode::AddFloat:
+                    case OpCode::SubFloat:
+                    case OpCode::MulFloat:
+                    case OpCode::DivFloat:
+                    case OpCode::AddVec:
+                    case OpCode::SubVec:
+                    case OpCode::MulVecScalar:
+                    case OpCode::EqInt:
+                    case OpCode::NeqInt:
+                    case OpCode::LtInt:
+                    case OpCode::LeInt:
+                    case OpCode::GtInt:
+                    case OpCode::GeInt:
+                    case OpCode::LtFloat:
+                    case OpCode::LeFloat:
+                    case OpCode::GtFloat:
+                    case OpCode::GeFloat:
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+
+            const Value* FoldableConstant(size_t fromEnd) const
+            {
+                const auto& code = m_Program.Instructions;
+                if (code.size() < fromEnd || code.size() - fromEnd < m_FoldBarrier ||
+                    code[code.size() - fromEnd].Op != OpCode::PushConst)
+                {
+                    return nullptr;
+                }
+                return &m_Program.Constants[code[code.size() - fromEnd].OperandA];
+            }
+
+            // Replace the last `count` PushConst instructions. Their constants were added in order just before.
+            void ReplaceConstants(size_t count, const Value& value, int line)
+            {
+                for (size_t i = 0; i < count; ++i)
+                {
+                    if (m_Program.Instructions.back().OperandA + 1 == m_Program.Constants.size())
+                    {
+                        m_Program.Constants.pop_back();
+                    }
+                    m_Program.Instructions.pop_back();
+                }
+                Instruction push{};
+                push.Op = OpCode::PushConst;
+                push.OperandA = AddConstant(value);
+                push.SourceLine = line;
+                m_Program.Instructions.push_back(push);
+            }
+
+            // Evaluate operations on constants with the VM's rules. Anything that would raise a runtime
+            // error (overflow, division by zero) is left for the VM to report.
+            bool TryFold(OpCode op, uint32_t operandA, uint16_t operandB, int line)
+            {
+                const Value* last = FoldableConstant(1);
+                if (!last)
+                {
+                    return false;
+                }
+                const Value b = *last;
+                switch (op)
+                {
+                    case OpCode::IntToFloat:
+                        ReplaceConstants(1, Value::MakeFloat(static_cast<float>(b.IntValue)), line);
+                        return true;
+                    case OpCode::NegateInt:
+                        if (b.IntValue == INT32_MIN)
+                        {
+                            return false;
+                        }
+                        ReplaceConstants(1, Value::MakeInt(-b.IntValue), line);
+                        return true;
+                    case OpCode::NegateFloat:
+                        ReplaceConstants(1, Value::MakeFloat(-b.VectorValue[0]), line);
+                        return true;
+                    case OpCode::BitNotInt:
+                        ReplaceConstants(1, Value::MakeInt(~b.IntValue), line);
+                        return true;
+                    case OpCode::ConstructFloat2:
+                    case OpCode::ConstructFloat3:
+                    case OpCode::ConstructFloat4: {
+                        const uint32_t dimension = 2 + static_cast<uint32_t>(op) -
+                                                   static_cast<uint32_t>(OpCode::ConstructFloat2);
+                        if (operandA != 1 && operandA != dimension)
+                        {
+                            return false; // float4(float3, float)
+                        }
+                        Value vector{};
+                        vector.Type = static_cast<ValueType>(static_cast<uint32_t>(ValueType::Float2) + dimension - 2);
+                        for (uint32_t i = 0; i < dimension; ++i)
+                        {
+                            const Value* component = FoldableConstant(operandA == 1 ? 1 : dimension - i);
+                            if (!component || component->Type != ValueType::Float)
+                            {
+                                return false;
+                            }
+                            vector.VectorValue[i] = component->VectorValue[0];
+                        }
+                        ReplaceConstants(operandA == 1 ? 1 : dimension, vector, line);
+                        return true;
+                    }
+                    default:
+                        break;
+                }
+
+                const Value* first = FoldableConstant(2);
+                if (!first)
+                {
+                    return false;
+                }
+                const Value a = *first;
+                int64_t integer = 0;
+                switch (op)
+                {
+                    case OpCode::AddInt:
+                        integer = static_cast<int64_t>(a.IntValue) + b.IntValue;
+                        break;
+                    case OpCode::SubInt:
+                        integer = static_cast<int64_t>(a.IntValue) - b.IntValue;
+                        break;
+                    case OpCode::MulInt:
+                        integer = static_cast<int64_t>(a.IntValue) * b.IntValue;
+                        break;
+                    case OpCode::DivInt:
+                    case OpCode::ModInt:
+                        if (b.IntValue == 0)
+                        {
+                            return false;
+                        }
+                        integer = op == OpCode::DivInt ? static_cast<int64_t>(a.IntValue) / b.IntValue
+                                                       : static_cast<int64_t>(a.IntValue) % b.IntValue;
+                        break;
+                    case OpCode::BitAndInt:
+                        integer = a.IntValue & b.IntValue;
+                        break;
+                    case OpCode::BitOrInt:
+                        integer = a.IntValue | b.IntValue;
+                        break;
+                    case OpCode::BitXorInt:
+                        integer = a.IntValue ^ b.IntValue;
+                        break;
+                    case OpCode::ShiftLeftInt:
+                        if (b.IntValue < 0 || b.IntValue > 31)
+                        {
+                            return false;
+                        }
+                        integer = static_cast<int32_t>(static_cast<uint32_t>(a.IntValue) << b.IntValue);
+                        break;
+                    case OpCode::AddFloat:
+                        ReplaceConstants(2, Value::MakeFloat(a.VectorValue[0] + b.VectorValue[0]), line);
+                        return true;
+                    case OpCode::SubFloat:
+                        ReplaceConstants(2, Value::MakeFloat(a.VectorValue[0] - b.VectorValue[0]), line);
+                        return true;
+                    case OpCode::MulFloat:
+                        ReplaceConstants(2, Value::MakeFloat(a.VectorValue[0] * b.VectorValue[0]), line);
+                        return true;
+                    case OpCode::DivFloat:
+                        ReplaceConstants(2,
+                                         Value::MakeFloat(std::fabs(b.VectorValue[0]) <= 1.0e-20f
+                                                              ? 0.0f
+                                                              : a.VectorValue[0] / b.VectorValue[0]),
+                                         line);
+                        return true;
+                    case OpCode::ConcatString: {
+                        const std::string joined = m_Program.StringLiterals[static_cast<size_t>(a.IntValue)] +
+                                                   m_Program.StringLiterals[static_cast<size_t>(b.IntValue)];
+                        ReplaceConstants(2, Value::MakeStringIndex(AddStringLiteral(joined)), line);
+                        return true;
+                    }
+                    default:
+                        static_cast<void>(operandB);
+                        return false;
+                }
+                if (integer < INT32_MIN || integer > INT32_MAX)
+                {
+                    return false;
+                }
+                ReplaceConstants(2, Value::MakeInt(static_cast<int32_t>(integer)), line);
+                return true;
             }
 
             uint32_t Emit(OpCode op, uint32_t operandA, uint16_t operandB, uint8_t flags, int line)
             {
+                if (TryFold(op, operandA, operandB, line))
+                {
+                    return static_cast<uint32_t>(m_Program.Instructions.size() - 1);
+                }
+                // x + 1 and x < y read their right side straight from the constant or local variable.
+                auto& code = m_Program.Instructions;
+                if (AcceptsDirectOperand(op) && code.size() > m_FoldBarrier && code.back().SourceLine == line &&
+                    (code.back().Op == OpCode::LoadLocal || code.back().Op == OpCode::PushConst) &&
+                    code.back().OperandA <= UINT16_MAX)
+                {
+                    flags = code.back().Op == OpCode::LoadLocal ? Instruction::kLocalOperand
+                                                                : Instruction::kConstantOperand;
+                    operandB = static_cast<uint16_t>(code.back().OperandA);
+                    code.pop_back();
+                }
                 Instruction inst{};
                 inst.Op = op;
                 inst.Flags = flags;
@@ -2062,14 +3113,27 @@ namespace Una
                 if (expr.Kind == ExprKind::Unary && expr.Operator == TokenKind::Minus && expr.Left)
                 {
                     int32_t inner = 0;
-                    if (TryEvaluateCompileTimeInt(*expr.Left, inner))
+                    if (TryEvaluateCompileTimeInt(*expr.Left, inner) && inner != INT32_MIN)
                     {
                         outVal = -inner;
                         return true;
                     }
                 }
+                if (expr.Kind == ExprKind::Identifier && !FindLocal(expr.TextA))
+                {
+                    if (const auto it = m_ConstantInts.find(expr.TextA); it != m_ConstantInts.end())
+                    {
+                        outVal = it->second;
+                        return true;
+                    }
+                }
                 if (expr.Kind == ExprKind::NamespaceConst)
                 {
+                    if (const int32_t* member = FindEnumMember(expr.TextA, expr.TextB))
+                    {
+                        outVal = *member;
+                        return true;
+                    }
                     if (const auto* c = ApiCatalog::FindStaticConstant(expr.TextA, expr.TextB))
                     {
                         if (c->ValueData.Type == ValueType::Int)
@@ -2148,7 +3212,35 @@ namespace Una
                 return false;
             }
 
+            // Types do not change while an expression is emitted, so each node is resolved once. Overloads look
+            // at their arguments again and again, which would otherwise grow exponentially with nesting.
             ValueType InferExprType(const ExprNode& expr) const
+            {
+                if (!expr.HasInferredType)
+                {
+                    expr.InferredType = ComputeExprType(expr);
+                    expr.HasInferredType = expr.InferredType != ValueType::Void;
+                }
+                return expr.InferredType;
+            }
+
+            static bool IsImplicitlyConvertible(ValueType from, ValueType to)
+            {
+                return from == to || (from == ValueType::Int && to == ValueType::Float) ||
+                       (from == ValueType::Entity && IsComponentHandleType(to));
+            }
+
+            // The type both branches of ?: (or all elements of [...]) convert to, or Void.
+            static ValueType CommonType(ValueType a, ValueType b)
+            {
+                if (IsImplicitlyConvertible(b, a))
+                {
+                    return a;
+                }
+                return IsImplicitlyConvertible(a, b) ? b : ValueType::Void;
+            }
+
+            ValueType ComputeExprType(const ExprNode& expr) const
             {
                 CheckDepth(m_Stack, expr.Line, expr.Column);
                 switch (expr.Kind)
@@ -2187,19 +3279,50 @@ namespace Una
                         return expr.TargetType;
 
                     case ExprKind::NamespaceConst:
+                        if (FindEnumMember(expr.TextA, expr.TextB))
+                        {
+                            return ValueType::Int;
+                        }
                         if (const auto* c = ApiCatalog::FindStaticConstant(expr.TextA, expr.TextB))
                         {
                             return c->ValueData.Type;
                         }
                         return ValueType::Void;
 
-                    case ExprKind::NamespaceCall: {
-                        const auto candidates = ApiCatalog::FindStaticFunctions(expr.TextA, expr.TextB);
-                        if (!candidates.empty())
+                    case ExprKind::Conditional:
+                        return CommonType(InferExprType(*expr.Arguments[0]), InferExprType(*expr.Arguments[1]));
+
+                    case ExprKind::Index:
+                        if (const ValueType array = InferExprType(*expr.Left); IsArrayType(array))
                         {
-                            return candidates[0]->ReturnType;
+                            return ArrayElementType(array);
                         }
                         return ValueType::Void;
+
+                    case ExprKind::SizedArray:
+                        return expr.TargetType;
+
+                    case ExprKind::ArrayLiteral: {
+                        if (expr.TargetType != ValueType::Void)
+                        {
+                            return expr.TargetType;
+                        }
+                        ValueType element = ValueType::Void;
+                        for (const auto& argument : expr.Arguments)
+                        {
+                            const ValueType type = InferExprType(*argument);
+                            element = element == ValueType::Void ? type : CommonType(element, type);
+                        }
+                        return ArrayTypeOf(element);
+                    }
+
+                    case ExprKind::NamespaceCall: {
+                        const auto candidates = ApiCatalog::FindStaticFunctions(expr.TextA, expr.TextB);
+                        if (const auto* selected = SelectStaticFunction(candidates, expr.Arguments))
+                        {
+                            return selected->ReturnType;
+                        }
+                        return candidates.empty() ? ValueType::Void : candidates[0]->ReturnType;
                     }
 
                     case ExprKind::UserCall: {
@@ -2230,6 +3353,8 @@ namespace Una
                             {
                                 return field->FieldType;
                             }
+                            uint16_t components = 0;
+                            return SwizzleType(owner, expr.TextA, components);
                         }
                         return ValueType::Void;
 
@@ -2238,6 +3363,10 @@ namespace Una
                         {
                             const ValueType owner = InferExprType(*expr.Left);
                             const auto methods = ApiCatalog::FindMemberMethods(owner, expr.TextA);
+                            if (const auto* selected = SelectOverload(methods, expr.Arguments))
+                            {
+                                return selected->ReturnType;
+                            }
                             if (!methods.empty())
                             {
                                 return methods[0]->ReturnType;
@@ -2337,8 +3466,139 @@ namespace Una
                 return false;
             }
 
+            void EmitDefaultValue(ValueType type, int line)
+            {
+                if (IsArrayType(type))
+                {
+                    Emit(OpCode::NewArray, static_cast<uint32_t>(type), 0, 0, line);
+                    return;
+                }
+                Emit(OpCode::PushConst, AddConstant(MakeDefaultValueForType(type)), 0, 0, line);
+            }
+
+            // [] and [1, 2] get their element type from the variable, parameter or return type they initialize.
+            static void HintArrayType(ExprNode& expr, ValueType target)
+            {
+                if (!IsArrayType(target))
+                {
+                    return;
+                }
+                if (expr.Kind == ExprKind::ArrayLiteral && expr.TargetType == ValueType::Void)
+                {
+                    expr.TargetType = target;
+                    expr.HasInferredType = false;
+                }
+                else if (expr.Kind == ExprKind::Conditional)
+                {
+                    for (auto& branch : expr.Arguments)
+                    {
+                        HintArrayType(*branch, target);
+                    }
+                    expr.HasInferredType = false;
+                }
+            }
+
+            void WarnIntegerDivision(const ExprNode& expr, ValueType target)
+            {
+                if (target == ValueType::Float && expr.Kind == ExprKind::Binary && expr.Operator == TokenKind::Slash &&
+                    InferExprType(*expr.Left) == ValueType::Int && InferExprType(*expr.Right) == ValueType::Int)
+                {
+                    ReportWarning(expr.Line, expr.Column,
+                                  "整数どうしの割り算なので小数は切り捨てられます。小数が必要なら 1.0f のように書いてください");
+                }
+            }
+
+            // Functions the engine never calls because the name is slightly off.
+            void WarnAboutLifecycleNames(const std::vector<ParsedFunctionDecl>& functions)
+            {
+                static constexpr const char* names[] = {"OnStart",         "OnUpdate",         "OnFixedUpdate",
+                                                        "OnDestroy",       "OnCollisionEnter", "OnCollisionStay",
+                                                        "OnCollisionExit", "OnTriggerEnter",   "OnTriggerStay",
+                                                        "OnTriggerExit"};
+                for (const auto& function : functions)
+                {
+                    const std::string_view written = function.Name;
+                    const char* intended = nullptr;
+                    for (const char* name : names)
+                    {
+                        if (written == name)
+                        {
+                            intended = nullptr;
+                            break;
+                        }
+                        // Unity style without "On", or one typing mistake.
+                        const std::string_view expected = name;
+                        if (written.size() > expected.size() + 1 || written.size() + 2 < expected.size())
+                        {
+                            continue;
+                        }
+                        if (!intended && (written == expected.substr(2) ||
+                                          (written.size() > 4 && NameDistance(written, expected) <= 1)))
+                        {
+                            intended = name;
+                        }
+                    }
+                    if (!intended)
+                    {
+                        continue;
+                    }
+                    const auto index = static_cast<uint32_t>(FindFunction(function.Name));
+                    const bool called = std::any_of(
+                        m_Program.Instructions.begin(), m_Program.Instructions.end(), [index](const Instruction& code) {
+                            return (code.Op == OpCode::CallUser || code.Op == OpCode::Schedule) &&
+                                   code.OperandA == index;
+                        });
+                    if (!called)
+                    {
+                        ReportWarning(function.Line, function.Column,
+                                      "関数 '" + function.Name + "' はエンジンから呼ばれません。'" + intended +
+                                          "' の間違いではありませんか？");
+                    }
+                }
+            }
+
+            void EmitStatements(std::vector<std::unique_ptr<StmtNode>>& statements)
+            {
+                bool leaves = false;
+                for (auto& statement : statements)
+                {
+                    const bool empty = statement->Kind == StmtKind::Block && statement->Statements.empty();
+                    if (leaves && !empty)
+                    {
+                        ReportWarning(statement->Line, statement->Column, "この文には到達しません");
+                        leaves = false; // once per block
+                    }
+                    EmitStatement(*statement);
+                    leaves |= statement->Kind == StmtKind::Return || statement->Kind == StmtKind::Break ||
+                              statement->Kind == StmtKind::Continue;
+                }
+            }
+
+            // while (true) without break, return or wait never gives control back.
+            void WarnIfEndless(const StmtNode& stmt, uint32_t begin)
+            {
+                const bool always = !stmt.Condition || (stmt.Condition->Kind == ExprKind::BoolLiteral && stmt.Condition->BoolVal);
+                if (!always || !m_LoopStack.back().BreakJumps.empty())
+                {
+                    return;
+                }
+                const auto& code = m_Program.Instructions;
+                const bool leaves = std::any_of(code.begin() + begin, code.end(), [](const Instruction& instruction) {
+                    return instruction.Op == OpCode::Return || instruction.Op == OpCode::Wait;
+                });
+                if (!leaves)
+                {
+                    ReportWarning(stmt.Line, stmt.Column,
+                                  "このループは終わりません（break か return、coroutine なら wait が必要です）");
+                }
+            }
+
             void EmitConditionAsBool(ExprNode& condExpr)
             {
+                if (condExpr.Kind == ExprKind::Assign && condExpr.Operator == TokenKind::Equal)
+                {
+                    ReportWarning(condExpr.Line, condExpr.Column, "条件の中で代入しています。比較なら '==' を使ってください");
+                }
                 const ValueType condType = EmitExpression(condExpr, true);
                 if (condType == ValueType::Bool)
                 {
@@ -2360,10 +3620,7 @@ namespace Una
                 {
                     case StmtKind::Block: {
                         BeginScope();
-                        for (auto& child : stmt.Statements)
-                        {
-                            EmitStatement(*child);
-                        }
+                        EmitStatements(stmt.Statements);
                         EndScope();
                         break;
                     }
@@ -2464,6 +3721,7 @@ namespace Una
                             EmitStatement(*stmt.ThenBranch);
                         }
                         Emit(OpCode::Jump, loopStartIp, 0, 0, stmt.Line);
+                        WarnIfEndless(stmt, loopStartIp);
 
                         const uint32_t loopEndIp = CurrentIp();
                         PatchJump(exitJump, loopEndIp);
@@ -2476,6 +3734,98 @@ namespace Una
                             PatchJump(cnt, loopStartIp);
                         }
                         m_LoopStack.pop_back();
+                        break;
+                    }
+
+                    case StmtKind::DoWhile: {
+                        const uint32_t loopStartIp = CurrentIp();
+                        m_LoopStack.push_back({{}, {}, UINT32_MAX, true});
+                        if (stmt.ThenBranch)
+                        {
+                            EmitStatement(*stmt.ThenBranch);
+                        }
+                        const uint32_t conditionIp = CurrentIp();
+                        const uint32_t exitJump = EmitFalseBranch(*stmt.Condition, stmt.Line);
+                        Emit(OpCode::Jump, loopStartIp, 0, 0, stmt.Line);
+                        WarnIfEndless(stmt, loopStartIp);
+
+                        const uint32_t loopEndIp = CurrentIp();
+                        PatchJump(exitJump, loopEndIp);
+                        for (uint32_t brk : m_LoopStack.back().BreakJumps)
+                        {
+                            PatchJump(brk, loopEndIp);
+                        }
+                        for (uint32_t cnt : m_LoopStack.back().ContinueJumps)
+                        {
+                            PatchJump(cnt, conditionIp);
+                        }
+                        m_LoopStack.pop_back();
+                        break;
+                    }
+
+                    case StmtKind::ForEach: {
+                        BeginScope();
+                        ValueType arrayType = EmitExpression(*stmt.InitExpr, true);
+                        if (!IsArrayType(arrayType))
+                        {
+                            ReportError(stmt.InitExpr->Line, stmt.InitExpr->Column,
+                                        "型 '" + std::string(GetValueTypeName(arrayType)) +
+                                            "' は順に取り出せません。配列を指定してください");
+                            arrayType = ValueType::FloatArray;
+                        }
+                        const uint16_t arraySlot =
+                            DeclareLocal("__foreach_array", arrayType, true, stmt.Line, stmt.Column);
+                        Emit(OpCode::StoreLocal, arraySlot, 0, 0, stmt.Line);
+                        const uint16_t indexSlot =
+                            DeclareLocal("__foreach_index", ValueType::Int, true, stmt.Line, stmt.Column);
+                        Emit(OpCode::PushConst, AddConstant(Value::MakeInt(0)), 0, 0, stmt.Line);
+                        Emit(OpCode::StoreLocal, indexSlot, 0, 0, stmt.Line);
+
+                        // The length is read every time: the body may add or remove elements.
+                        const uint32_t conditionIp = CurrentIp();
+                        m_LoopStack.push_back({{}, {}, UINT32_MAX, true});
+                        Emit(OpCode::LoadLocal, indexSlot, 0, 0, stmt.Line);
+                        Emit(OpCode::LoadLocal, arraySlot, 0, 0, stmt.Line);
+                        Emit(OpCode::ArrayLength, 0, 0, 0, stmt.Line);
+                        Emit(OpCode::LtInt, 0, 0, 0, stmt.Line);
+                        const uint32_t exitJump = Emit(OpCode::JumpIfFalse, 0, 0, 0, stmt.Line);
+
+                        BeginScope();
+                        const ValueType elementType = ArrayElementType(arrayType);
+                        const ValueType variableType = stmt.IsAutoType ? elementType : stmt.DeclaredType;
+                        Emit(OpCode::LoadLocal, arraySlot, 0, 0, stmt.Line);
+                        Emit(OpCode::LoadLocal, indexSlot, 0, 0, stmt.Line);
+                        Emit(OpCode::LoadElement, 0, 0, 0, stmt.Line);
+                        EmitImplicitConversion(elementType, variableType, stmt.Line, stmt.Column, "変数 '",
+                                               stmt.DeclaredName, "' への取り出し");
+                        const uint16_t valueSlot =
+                            DeclareLocal(stmt.DeclaredName, variableType, stmt.IsConst, stmt.Line, stmt.Column);
+                        Emit(OpCode::StoreLocal, valueSlot, 0, 0, stmt.Line);
+                        if (stmt.ThenBranch)
+                        {
+                            EmitStatement(*stmt.ThenBranch);
+                        }
+                        EndScope();
+
+                        const uint32_t nextIp = CurrentIp();
+                        Emit(OpCode::LoadLocal, indexSlot, 0, 0, stmt.Line);
+                        Emit(OpCode::PushConst, AddConstant(Value::MakeInt(1)), 0, 0, stmt.Line);
+                        Emit(OpCode::AddInt, 0, 0, 0, stmt.Line);
+                        Emit(OpCode::StoreLocal, indexSlot, 0, 0, stmt.Line);
+                        Emit(OpCode::Jump, conditionIp, 0, 0, stmt.Line);
+
+                        const uint32_t endIp = CurrentIp();
+                        PatchJump(exitJump, endIp);
+                        for (uint32_t brk : m_LoopStack.back().BreakJumps)
+                        {
+                            PatchJump(brk, endIp);
+                        }
+                        for (uint32_t cnt : m_LoopStack.back().ContinueJumps)
+                        {
+                            PatchJump(cnt, nextIp);
+                        }
+                        m_LoopStack.pop_back();
+                        EndScope();
                         break;
                     }
 
@@ -2506,6 +3856,7 @@ namespace Una
                             EmitExpression(*stmt.IterExpr, false);
                         }
                         Emit(OpCode::Jump, condIp, 0, 0, stmt.Line);
+                        WarnIfEndless(stmt, condIp);
 
                         const uint32_t endIp = CurrentIp();
                         if (exitJump != UINT32_MAX)
@@ -2541,6 +3892,7 @@ namespace Una
                         std::vector<uint32_t> caseBodyJumpPatches;
                         caseBodyJumpPatches.resize(stmt.Cases.size(), UINT32_MAX);
                         int defaultCaseIndex = -1;
+                        std::vector<int32_t> seenCases;
 
                         for (size_t i = 0; i < stmt.Cases.size(); ++i)
                         {
@@ -2555,6 +3907,12 @@ namespace Una
                             {
                                 ReportError(clause.Line, clause.Column, "'case' ラベルには int 定数を指定してください");
                             }
+                            if (std::find(seenCases.begin(), seenCases.end(), caseConstant) != seenCases.end())
+                            {
+                                ReportError(clause.Line, clause.Column,
+                                            "'case' の値 " + std::to_string(caseConstant) + " が重複しています");
+                            }
+                            seenCases.push_back(caseConstant);
                             Emit(OpCode::LoadLocal, tempSwitchSlot, 0, 0, clause.Line);
                             const uint32_t cIdx = AddConstant(Value::MakeInt(caseConstant));
                             Emit(OpCode::PushConst, cIdx, 0, 0, clause.Line);
@@ -2576,10 +3934,7 @@ namespace Una
                                 PatchJump(jumpToDefaultOrEnd, bodyIp);
                             }
                             BeginScope();
-                            for (auto& s : stmt.Cases[i].Statements)
-                            {
-                                EmitStatement(*s);
-                            }
+                            EmitStatements(stmt.Cases[i].Statements);
                             EndScope();
                         }
 
@@ -2651,6 +4006,8 @@ namespace Una
                             }
                             else
                             {
+                                HintArrayType(*stmt.InitExpr, m_CurrentReturnType);
+                                WarnIntegerDivision(*stmt.InitExpr, m_CurrentReturnType);
                                 const ValueType actual = EmitExpression(*stmt.InitExpr, true);
                                 EmitImplicitConversion(actual, m_CurrentReturnType, stmt.Line, stmt.Column,
                                                        "return 文");
@@ -2675,6 +4032,8 @@ namespace Una
                 ValueType varType = stmt.DeclaredType;
                 if (stmt.InitExpr)
                 {
+                    HintArrayType(*stmt.InitExpr, varType);
+                    WarnIntegerDivision(*stmt.InitExpr, varType);
                     const ValueType rhsType = EmitExpression(*stmt.InitExpr, true);
                     if (stmt.IsAutoType)
                     {
@@ -2692,8 +4051,7 @@ namespace Una
                     {
                         varType = ValueType::Float;
                     }
-                    const uint32_t defaultConst = AddConstant(MakeDefaultValueForType(varType));
-                    Emit(OpCode::PushConst, defaultConst, 0, 0, stmt.Line);
+                    EmitDefaultValue(varType, stmt.Line);
                 }
 
                 if (varType == ValueType::Void)
@@ -2704,6 +4062,10 @@ namespace Una
                 }
 
                 const uint16_t slot = DeclareLocal(stmt.DeclaredName, varType, stmt.IsConst, stmt.Line, stmt.Column);
+                if (m_Locals.back().Slot == slot) // not a duplicate declaration
+                {
+                    TrackUnused(stmt);
+                }
                 Emit(OpCode::StoreLocal, slot, 0, 0, stmt.Line);
             }
 
@@ -2715,7 +4077,8 @@ namespace Una
                 {
                     if (inOutRhsType != ValueType::Int)
                     {
-                        ReportError(line, column, "int 変数への複合代入には int 型の右辺が必要です");
+                        ReportError(line, column,
+                                    "int 変数への複合代入には int 型の右辺が必要です（小数を切り捨てるなら int(...) で変換してください）");
                     }
                     switch (assignOp)
                     {
@@ -2730,6 +4093,24 @@ namespace Una
 
                         case TokenKind::SlashEqual:
                             return OpCode::DivInt;
+
+                        case TokenKind::PercentEqual:
+                            return OpCode::ModInt;
+
+                        case TokenKind::AmpEqual:
+                            return OpCode::BitAndInt;
+
+                        case TokenKind::PipeEqual:
+                            return OpCode::BitOrInt;
+
+                        case TokenKind::CaretEqual:
+                            return OpCode::BitXorInt;
+
+                        case TokenKind::LessLessEqual:
+                            return OpCode::ShiftLeftInt;
+
+                        case TokenKind::GreaterGreaterEqual:
+                            return OpCode::ShiftRightInt;
 
                         default:
                             return OpCode::AddInt;
@@ -2760,7 +4141,11 @@ namespace Una
                         case TokenKind::SlashEqual:
                             return OpCode::DivFloat;
 
+                        case TokenKind::PercentEqual:
+                            return OpCode::ModFloat;
+
                         default:
+                            ReportError(line, column, "ビット演算は int にのみ使用できます");
                             return OpCode::AddFloat;
                     }
                 }
@@ -2776,7 +4161,9 @@ namespace Una
                 if (IsVectorType(lhsType))
                 {
                     outOperandA = static_cast<uint32_t>(GetVectorDimension(lhsType));
-                    if (inOutRhsType == lhsType)
+                    if (inOutRhsType == lhsType &&
+                        (assignOp == TokenKind::PlusEqual || assignOp == TokenKind::MinusEqual ||
+                         assignOp == TokenKind::StarEqual || assignOp == TokenKind::SlashEqual))
                     {
                         switch (assignOp)
                         {
@@ -2817,6 +4204,16 @@ namespace Una
                 return OpCode::Nop;
             }
 
+            static std::string DescribeBadComponent(ValueType vectorType, const std::string& name)
+            {
+                uint16_t components = 0;
+                if (SwizzleType(vectorType, name, components) != ValueType::Void)
+                {
+                    return "'." + name + "' は読み取り専用です。1成分ずつ代入してください";
+                }
+                return std::string(GetValueTypeName(vectorType)) + " に要素 '." + name + "' は存在しません";
+            }
+
             ValueType EmitAssignment(ExprNode& expr, bool keepValue, int savedValueSlot = -1)
             {
                 auto savePreviousValue = [&]() {
@@ -2840,6 +4237,8 @@ namespace Una
                         }
                         if (expr.Operator == TokenKind::Equal)
                         {
+                            HintArrayType(rhs, local->Type);
+                            WarnIntegerDivision(rhs, local->Type);
                             const ValueType rhsType = EmitExpression(rhs, true);
                             EmitImplicitConversion(rhsType, local->Type, expr.Line, expr.Column, "代入");
                             Emit(OpCode::StoreLocal, local->Slot, keepFlag, 0, expr.Line);
@@ -2854,6 +4253,7 @@ namespace Una
                             Emit(arithOp, opA, 0, 0, expr.Line);
                             Emit(OpCode::StoreLocal, local->Slot, keepFlag, 0, expr.Line);
                         }
+                        local->IsRead |= keepValue;
                         return keepValue ? local->Type : ValueType::Void;
                     }
 
@@ -2865,6 +4265,8 @@ namespace Una
                         }
                         if (expr.Operator == TokenKind::Equal)
                         {
+                            HintArrayType(rhs, global->Type);
+                            WarnIntegerDivision(rhs, global->Type);
                             const ValueType rhsType = EmitExpression(rhs, true);
                             EmitImplicitConversion(rhsType, global->Type, expr.Line, expr.Column, "代入");
                             Emit(OpCode::StoreGlobal, global->Slot, keepFlag, 0, expr.Line);
@@ -2882,9 +4284,78 @@ namespace Una
                         return keepValue ? global->Type : ValueType::Void;
                     }
 
-                    ReportError(lhs.Line, lhs.Column, "未定義の変数 '" + lhs.TextA + "' への代入です");
+                    ReportError(lhs.Line, lhs.Column, "未定義の変数 '" + lhs.TextA + "' への代入です" + SuggestVariable(lhs.TextA));
                     EmitExpression(rhs, false);
                     return ValueType::Void;
+                }
+
+                // Array element: `values[i] = 1` or `values[i] += 1`
+                if (lhs.Kind == ExprKind::Index)
+                {
+                    const ValueType elementType = EmitArrayAndIndex(lhs);
+                    if (expr.Operator == TokenKind::Equal)
+                    {
+                        WarnIntegerDivision(rhs, elementType);
+                        const ValueType rhsType = EmitExpression(rhs, true);
+                        EmitImplicitConversion(rhsType, elementType, expr.Line, expr.Column, "配列の要素への代入");
+                    }
+                    else
+                    {
+                        Emit(OpCode::LoadElementPeek, 0, 0, 0, expr.Line);
+                        savePreviousValue();
+                        ValueType rhsType = EmitExpression(rhs, true);
+                        uint32_t opA = 0;
+                        const OpCode arithOp = ResolveCompoundNumericOrVecOp(expr.Operator, elementType, rhsType, opA,
+                                                                             expr.Line, expr.Column);
+                        Emit(arithOp, opA, 0, 0, expr.Line);
+                    }
+                    Emit(OpCode::StoreElement, 0, keepFlag, 0, expr.Line);
+                    return keepValue ? elementType : ValueType::Void;
+                }
+
+                // Component of a vector in an array: `points[i].y += 1`
+                if (lhs.Kind == ExprKind::MemberField && lhs.Left && lhs.Left->Kind == ExprKind::Index &&
+                    IsVectorType(InferExprType(*lhs.Left)))
+                {
+                    const ValueType vectorType = EmitArrayAndIndex(*lhs.Left);
+                    const int component = GetVectorElementIndex(lhs.TextA);
+                    if (component < 0 || component >= GetVectorDimension(vectorType))
+                    {
+                        ReportError(lhs.Line, lhs.Column, DescribeBadComponent(vectorType, lhs.TextA));
+                        return ValueType::Void;
+                    }
+                    Emit(OpCode::LoadElementPeek, 0, 0, 0, expr.Line);
+                    if (expr.Operator == TokenKind::Equal)
+                    {
+                        const ValueType rhsType = EmitExpression(rhs, true);
+                        EmitImplicitConversion(rhsType, ValueType::Float, expr.Line, expr.Column, "ベクトル要素への代入");
+                    }
+                    else
+                    {
+                        Emit(OpCode::Dup, 0, 0, 0, expr.Line);
+                        Emit(OpCode::GetMemberField, static_cast<uint32_t>(ElementIndexToBuiltinField(component)), 0, 0,
+                             expr.Line);
+                        savePreviousValue();
+                        ValueType rhsType = EmitExpression(rhs, true);
+                        uint32_t opA = 0;
+                        const OpCode arithOp = ResolveCompoundNumericOrVecOp(expr.Operator, ValueType::Float, rhsType,
+                                                                             opA, expr.Line, expr.Column);
+                        Emit(arithOp, opA, 0, 0, expr.Line);
+                    }
+                    const uint16_t valueSlot = m_NextLocalSlot++;
+                    m_MaxLocalSlots = (std::max)(m_MaxLocalSlots, m_NextLocalSlot);
+                    if (keepValue)
+                    {
+                        Emit(OpCode::StoreLocal, valueSlot, 1, 0, expr.Line);
+                    }
+                    Emit(OpCode::InsertVecElem, 0, static_cast<uint16_t>(component), 0, expr.Line);
+                    Emit(OpCode::StoreElement, 0, 0, 0, expr.Line);
+                    if (keepValue)
+                    {
+                        Emit(OpCode::LoadLocal, valueSlot, 0, 0, expr.Line);
+                    }
+                    --m_NextLocalSlot;
+                    return keepValue ? ValueType::Float : ValueType::Void;
                 }
 
                 // 2. Member field assignment (vector element, component field, or component vector element!)
@@ -2907,9 +4378,7 @@ namespace Una
                             const int dim = GetVectorDimension(vecType);
                             if (elemIdx < 0 || elemIdx >= dim)
                             {
-                                ReportError(lhs.Line, lhs.Column,
-                                            std::string(GetValueTypeName(vecType)) + " に要素 '." + lhs.TextA +
-                                                "' は存在しません");
+                                ReportError(lhs.Line, lhs.Column, DescribeBadComponent(vecType, lhs.TextA));
                                 return ValueType::Void;
                             }
                             if ((localVec && localVec->IsConst) || (globalVec && globalVec->IsConst))
@@ -2973,8 +4442,7 @@ namespace Una
                                 if (elemIdx < 0 || elemIdx >= dim)
                                 {
                                     ReportError(lhs.Line, lhs.Column,
-                                                std::string(GetValueTypeName(compField->FieldType)) + " に要素 '." +
-                                                    lhs.TextA + "' は存在しません");
+                                                DescribeBadComponent(compField->FieldType, lhs.TextA));
                                     return ValueType::Void;
                                 }
 
@@ -3023,7 +4491,7 @@ namespace Una
                     {
                         ReportError(lhs.Line, lhs.Column,
                                     std::string(GetValueTypeName(ownerType)) + " にフィールド '" + lhs.TextA +
-                                        "' は存在しません");
+                                        "' は存在しません" + SuggestMember(ownerType, lhs.TextA));
                         Emit(OpCode::Pop, 0, 0, 0, expr.Line);
                         EmitExpression(rhs, false);
                         return ValueType::Void;
@@ -3131,6 +4599,7 @@ namespace Una
                         }
                         if (local)
                         {
+                            local->IsRead = true;
                             Emit(OpCode::LoadLocal, local->Slot, 0, 0, expr.Line);
                         }
                         else
@@ -3216,6 +4685,24 @@ namespace Una
                 }
 
                 ValueType rt = EmitExpression(*expr.Right, true);
+                if (expr.Operator == TokenKind::Amp || expr.Operator == TokenKind::Pipe ||
+                    expr.Operator == TokenKind::Caret || expr.Operator == TokenKind::LessLess ||
+                    expr.Operator == TokenKind::GreaterGreater)
+                {
+                    if (lt != ValueType::Int || rt != ValueType::Int)
+                    {
+                        ReportError(expr.Line, expr.Column,
+                                    "ビット演算は int どうしにのみ使用できます（条件をつなぐなら '&&' か '||' です）");
+                        return ValueType::Int;
+                    }
+                    Emit(expr.Operator == TokenKind::Amp        ? OpCode::BitAndInt
+                         : expr.Operator == TokenKind::Pipe     ? OpCode::BitOrInt
+                         : expr.Operator == TokenKind::Caret    ? OpCode::BitXorInt
+                         : expr.Operator == TokenKind::LessLess ? OpCode::ShiftLeftInt
+                                                                : OpCode::ShiftRightInt,
+                         0, 0, 0, expr.Line);
+                    return ValueType::Int;
+                }
                 if (lt == ValueType::Float && rt == ValueType::Int)
                 {
                     Emit(OpCode::IntToFloat, 0, 0, 0, expr.Line);
@@ -3436,6 +4923,62 @@ namespace Una
                 return lt;
             }
 
+            // xz, xyz, rgb, ... as a value. Two bits per component in outComponents.
+            static ValueType SwizzleType(ValueType owner, const std::string& name, uint16_t& outComponents)
+            {
+                outComponents = 0;
+                if (!IsVectorType(owner) || name.size() < 2 || name.size() > 4)
+                {
+                    return ValueType::Void;
+                }
+                const bool colors = name[0] == 'r' || name[0] == 'g' || name[0] == 'b' || name[0] == 'a';
+                for (size_t i = 0; i < name.size(); ++i)
+                {
+                    const size_t component = std::string_view(colors ? "rgba" : "xyzw").find(name[i]);
+                    if (component == std::string_view::npos ||
+                        component >= static_cast<size_t>(GetVectorDimension(owner)))
+                    {
+                        return ValueType::Void;
+                    }
+                    outComponents |= static_cast<uint16_t>(component << (2 * i));
+                }
+                return static_cast<ValueType>(static_cast<size_t>(ValueType::Float2) + name.size() - 2);
+            }
+
+            template <typename Signature>
+            const Signature* SelectOverload(const std::vector<const Signature*>& candidates,
+                                            const std::vector<std::unique_ptr<ExprNode>>& arguments) const
+            {
+                const Signature* selected = nullptr;
+                for (const auto* candidate : candidates)
+                {
+                    bool needsPromotion = false;
+                    if (MatchesParameters(candidate->ParameterTypes, arguments, needsPromotion))
+                    {
+                        if (!needsPromotion)
+                        {
+                            return candidate;
+                        }
+                        selected = selected ? selected : candidate;
+                    }
+                }
+                return selected;
+            }
+
+            const StaticFunctionSignature* SelectStaticFunction(
+                const std::vector<const StaticFunctionSignature*>& candidates,
+                const std::vector<std::unique_ptr<ExprNode>>& arguments) const
+            {
+                for (const auto* candidate : candidates)
+                {
+                    if (candidate->AcceptsAnySingleArgument && arguments.size() == 1)
+                    {
+                        return candidate;
+                    }
+                }
+                return SelectOverload(candidates, arguments);
+            }
+
             bool MatchesParameters(const std::vector<ValueType>& expected,
                                    const std::vector<std::unique_ptr<ExprNode>>& args, bool& outNeedsPromotion) const
             {
@@ -3451,7 +4994,10 @@ namespace Una
                     {
                         continue;
                     }
-                    if (actual == ValueType::Int && expected[i] == ValueType::Float)
+                    // [] has no type of its own.
+                    const bool emptyArray = args[i]->Kind == ExprKind::ArrayLiteral && args[i]->Arguments.empty() &&
+                                            IsArrayType(expected[i]);
+                    if (emptyArray || IsImplicitlyConvertible(actual, expected[i]))
                     {
                         outNeedsPromotion = true;
                         continue;
@@ -3459,6 +5005,59 @@ namespace Una
                     return false;
                 }
                 return true;
+            }
+
+            ExprNode* FindDefaultArgument(const std::string& functionName, size_t index) const
+            {
+                for (const auto& function : *m_Functions)
+                {
+                    if (function.Name == functionName)
+                    {
+                        return index < function.ParamDefaults.size() ? function.ParamDefaults[index].get() : nullptr;
+                    }
+                }
+                return nullptr;
+            }
+
+            // Default values are written next to the declaration, so the caller's local variables are not visible.
+            ValueType EmitDefaultArgument(ExprNode& value)
+            {
+                std::vector<LocalVar> hidden;
+                hidden.swap(m_Locals);
+                value.HasInferredType = false;
+                const ValueType type = EmitExpression(value, true);
+                hidden.swap(m_Locals);
+                return type;
+            }
+
+            void EmitBranchValue(ExprNode& expr, ValueType type)
+            {
+                HintArrayType(expr, type);
+                const ValueType actual = EmitExpression(expr, type != ValueType::Void);
+                if (type != ValueType::Void)
+                {
+                    EmitImplicitConversion(actual, type, expr.Line, expr.Column, "'?:' の値");
+                }
+            }
+
+            // Pushes the array and the index. Returns the element type.
+            ValueType EmitArrayAndIndex(ExprNode& expr)
+            {
+                ValueType arrayType = EmitExpression(*expr.Left, true);
+                if (!IsArrayType(arrayType))
+                {
+                    ReportError(expr.Line, expr.Column,
+                                arrayType == ValueType::String
+                                    ? "string は [ ] で取り出せません。Substring(位置, 1) を使ってください"
+                                    : "型 '" + std::string(GetValueTypeName(arrayType)) + "' は配列ではないので [ ] を使えません");
+                    arrayType = ValueType::FloatArray;
+                }
+                const ValueType indexType = EmitExpression(*expr.Right, true);
+                if (indexType != ValueType::Int)
+                {
+                    ReportError(expr.Right->Line, expr.Right->Column, "配列の添字には int を指定してください");
+                }
+                return ArrayElementType(arrayType);
             }
 
             ValueType EmitExpression(ExprNode& expr, bool keepValue)
@@ -3519,17 +5118,24 @@ namespace Una
                     case ExprKind::Identifier: {
                         if (const LocalVar* local = FindLocal(expr.TextA))
                         {
+                            local->IsRead = true;
                             Emit(OpCode::LoadLocal, local->Slot, 0, 0, expr.Line);
                             resultType = local->Type;
                         }
                         else if (const GlobalVariableInfo* global = FindGlobal(expr.TextA))
                         {
+                            if (m_InitializingGlobal != SIZE_MAX && global->Slot >= m_InitializingGlobal)
+                            {
+                                ReportWarning(expr.Line, expr.Column,
+                                              "変数 '" + expr.TextA +
+                                                  "' はまだ初期化されていないため、ここでは初期値（0）になります。宣言を前に移してください");
+                            }
                             Emit(OpCode::LoadGlobal, global->Slot, 0, 0, expr.Line);
                             resultType = global->Type;
                         }
                         else
                         {
-                            ReportError(expr.Line, expr.Column, "未定義の識別子 '" + expr.TextA + "' です");
+                            ReportError(expr.Line, expr.Column, "未定義の識別子 '" + expr.TextA + "' です" + SuggestVariable(expr.TextA));
                             const uint32_t zero = AddConstant(Value::MakeFloat(0.0f));
                             Emit(OpCode::PushConst, zero, 0, 0, expr.Line);
                             resultType = ValueType::Float;
@@ -3697,12 +5303,31 @@ namespace Una
                     }
 
                     case ExprKind::NamespaceConst: {
+                        if (const auto* declaration = FindEnum(expr.TextA))
+                        {
+                            const int32_t* member = FindEnumMember(expr.TextA, expr.TextB);
+                            if (!member)
+                            {
+                                NameSuggestion suggestion(expr.TextB);
+                                for (const auto& [name, value] : declaration->Members)
+                                {
+                                    suggestion.Consider(name);
+                                }
+                                ReportError(expr.Line, expr.Column,
+                                            "enum '" + expr.TextA + "' に項目 '" + expr.TextB + "' はありません" +
+                                                suggestion.Text());
+                            }
+                            Emit(OpCode::PushConst, AddConstant(Value::MakeInt(member ? *member : 0)), 0, 0, expr.Line);
+                            resultType = ValueType::Int;
+                            break;
+                        }
                         const StaticConstantSignature* constant =
                             ApiCatalog::FindStaticConstant(expr.TextA, expr.TextB);
                         if (!constant)
                         {
                             ReportError(expr.Line, expr.Column,
-                                        "未知の定数 '" + expr.TextA + "::" + expr.TextB + "' です");
+                                        "未知の定数 '" + expr.TextA + "::" + expr.TextB + "' です" +
+                                            SuggestStaticMember(expr.TextA, expr.TextB));
                             const uint32_t zero = AddConstant(Value::MakeInt(0));
                             Emit(OpCode::PushConst, zero, 0, 0, expr.Line);
                             resultType = ValueType::Int;
@@ -3719,35 +5344,20 @@ namespace Una
                         if (candidates.empty())
                         {
                             ReportError(expr.Line, expr.Column,
-                                        "未知の組み込み関数 '" + expr.TextA + "::" + expr.TextB + "' です");
+                                        "未知の組み込み関数 '" + expr.TextA + "::" + expr.TextB + "' です" +
+                                            SuggestStaticMember(expr.TextA, expr.TextB));
                             resultType = ValueType::Void;
                             break;
                         }
 
-                        const StaticFunctionSignature* selected = nullptr;
-                        for (const auto* candidate : candidates)
-                        {
-                            if (candidate->AcceptsAnySingleArgument && expr.Arguments.size() == 1)
-                            {
-                                selected = candidate;
-                                break;
-                            }
-                            bool needsPromo = false;
-                            if (MatchesParameters(candidate->ParameterTypes, expr.Arguments, needsPromo))
-                            {
-                                selected = candidate;
-                                if (!needsPromo)
-                                {
-                                    break;
-                                }
-                            }
-                        }
+                        const StaticFunctionSignature* selected = SelectStaticFunction(candidates, expr.Arguments);
 
                         if (!selected)
                         {
                             ReportError(expr.Line, expr.Column,
                                         "関数 '" + expr.TextA + "::" + expr.TextB +
-                                            "' の引数の型または個数が一致しません");
+                                            "' の引数の型または個数が一致しません" +
+                                            DescribeMismatch(candidates, expr.Arguments));
                             selected = candidates[0];
                         }
 
@@ -3773,6 +5383,10 @@ namespace Una
                         {
                             for (size_t i = 0; i < expr.Arguments.size(); ++i)
                             {
+                                if (i < selected->ParameterTypes.size())
+                                {
+                                    HintArrayType(*expr.Arguments[i], selected->ParameterTypes[i]);
+                                }
                                 const ValueType argType = EmitExpression(*expr.Arguments[i], true);
                                 if (i < selected->ParameterTypes.size())
                                 {
@@ -3803,7 +5417,7 @@ namespace Una
                         }
                         if (fnIdx < 0)
                         {
-                            ReportError(expr.Line, expr.Column, "未定義の関数 '" + expr.TextA + "' です");
+                            ReportError(expr.Line, expr.Column, "未定義の関数 '" + expr.TextA + "' です" + SuggestFunction(expr.TextA));
                             for (auto& arg : expr.Arguments)
                             {
                                 EmitExpression(*arg, false);
@@ -3817,11 +5431,16 @@ namespace Una
                         const auto& expectedParams = m_Program.Functions[fnIdx].ParameterTypes;
                         const auto& fnName = m_Program.Functions[fnIdx].Name;
 
-                        if (expr.Arguments.size() != expectedParams.size())
+                        const size_t requiredCount = m_Program.Functions[fnIdx].RequiredParameterCount;
+                        if (expr.Arguments.size() < requiredCount || expr.Arguments.size() > expectedParams.size())
                         {
+                            const std::string expected =
+                                requiredCount == expectedParams.size()
+                                    ? std::to_string(requiredCount)
+                                    : std::to_string(requiredCount) + "〜" + std::to_string(expectedParams.size());
                             ReportError(expr.Line, expr.Column,
                                         "関数 '" + fnName +
-                                            "' の引数数が一致しません（期待: " + std::to_string(expectedParams.size()) +
+                                            "' の引数数が一致しません（期待: " + expected +
                                             ", 実際: " + std::to_string(expr.Arguments.size()) + "）");
                         }
                         const size_t emitCount = expectedParams.size();
@@ -3829,9 +5448,17 @@ namespace Una
                         {
                             if (i < expr.Arguments.size())
                             {
+                                HintArrayType(*expr.Arguments[i], expectedParams[i]);
                                 const ValueType argType = EmitExpression(*expr.Arguments[i], true);
                                 EmitImplicitConversion(argType, expectedParams[i], expr.Line, expr.Column,
                                                        "関数 '", fnName, "' の引数");
+                            }
+                            else if (ExprNode* defaultValue = FindDefaultArgument(fnName, i))
+                            {
+                                HintArrayType(*defaultValue, expectedParams[i]);
+                                const ValueType argType = EmitDefaultArgument(*defaultValue);
+                                EmitImplicitConversion(argType, expectedParams[i], defaultValue->Line,
+                                                       defaultValue->Column, "関数 '", fnName, "' の引数の既定値");
                             }
                             else
                             {
@@ -3853,11 +5480,23 @@ namespace Una
                     case ExprKind::MemberField: {
                         const ValueType ownerType = EmitExpression(*expr.Left, true);
                         const MemberFieldSignature* fieldSig = ApiCatalog::FindMemberField(ownerType, expr.TextA);
+                        uint16_t components = 0;
+                        if (const ValueType swizzle = SwizzleType(ownerType, expr.TextA, components);
+                            !fieldSig && swizzle != ValueType::Void)
+                        {
+                            Emit(OpCode::Swizzle, static_cast<uint32_t>(GetVectorDimension(swizzle)), components, 0,
+                                 expr.Line);
+                            resultType = swizzle;
+                            break;
+                        }
                         if (!fieldSig)
                         {
+                            const bool isMethod = !ApiCatalog::FindMemberMethods(ownerType, expr.TextA).empty();
                             ReportError(expr.Line, expr.Column,
                                         "型 '" + std::string(GetValueTypeName(ownerType)) + "' にフィールド '" +
-                                            expr.TextA + "' は存在しません");
+                                            expr.TextA + "' は存在しません" +
+                                            (isMethod ? "。メソッドなので '" + expr.TextA + "()' と書いてください"
+                                                      : SuggestMember(ownerType, expr.TextA)));
                             Emit(OpCode::Pop, 0, 0, 0, expr.Line);
                             const uint32_t zero = AddConstant(Value::MakeFloat(0.0f));
                             Emit(OpCode::PushConst, zero, 0, 0, expr.Line);
@@ -3876,7 +5515,7 @@ namespace Una
                         {
                             ReportError(expr.Line, expr.Column,
                                         "型 '" + std::string(GetValueTypeName(ownerType)) + "' にメソッド '" +
-                                            expr.TextA + "' は存在しません");
+                                            expr.TextA + "' は存在しません" + SuggestMember(ownerType, expr.TextA));
                             Emit(OpCode::Pop, 0, 0, 0, expr.Line);
                             for (auto& arg : expr.Arguments)
                             {
@@ -3886,24 +5525,12 @@ namespace Una
                             break;
                         }
 
-                        const MemberMethodSignature* selected = nullptr;
-                        for (const auto* candidate : methods)
-                        {
-                            bool needsPromo = false;
-                            if (MatchesParameters(candidate->ParameterTypes, expr.Arguments, needsPromo))
-                            {
-                                selected = candidate;
-                                if (!needsPromo)
-                                {
-                                    break;
-                                }
-                            }
-                        }
+                        const MemberMethodSignature* selected = SelectOverload(methods, expr.Arguments);
                         if (!selected)
                         {
                             ReportError(expr.Line, expr.Column,
                                         "メソッド '" + std::string(GetValueTypeName(ownerType)) + "::" + expr.TextA +
-                                            "' の引数が一致しません");
+                                            "' の引数が一致しません" + DescribeMismatch(methods, expr.Arguments));
                             selected = methods[0];
                         }
 
@@ -3912,6 +5539,7 @@ namespace Una
                         {
                             if (i < expr.Arguments.size())
                             {
+                                HintArrayType(*expr.Arguments[i], selected->ParameterTypes[i]);
                                 const ValueType argType = EmitExpression(*expr.Arguments[i], true);
                                 EmitImplicitConversion(argType, selected->ParameterTypes[i], expr.Line, expr.Column,
                                                        selected->DisplaySignature);
@@ -3937,6 +5565,15 @@ namespace Una
                             Emit(OpCode::LogicalNot, 0, 0, 0, expr.Line);
                             resultType = ValueType::Bool;
                         }
+                        else if (expr.Operator == TokenKind::Tilde)
+                        {
+                            if (EmitExpression(*expr.Left, true) != ValueType::Int)
+                            {
+                                ReportError(expr.Line, expr.Column, "'~' は int にのみ使用できます");
+                            }
+                            Emit(OpCode::BitNotInt, 0, 0, 0, expr.Line);
+                            resultType = ValueType::Int;
+                        }
                         else if (expr.Operator == TokenKind::Minus)
                         {
                             const ValueType operandType = EmitExpression(*expr.Left, true);
@@ -3959,6 +5596,75 @@ namespace Una
                             }
                             resultType = operandType;
                         }
+                        break;
+                    }
+
+                    case ExprKind::Conditional: {
+                        resultType = InferExprType(expr);
+                        const ValueType first = InferExprType(*expr.Arguments[0]);
+                        const ValueType second = InferExprType(*expr.Arguments[1]);
+                        if (resultType == ValueType::Void && first != ValueType::Void && second != ValueType::Void)
+                        {
+                            ReportError(expr.Line, expr.Column,
+                                        "'?:' の2つの値の型が違います（" + std::string(GetValueTypeName(first)) + " と " +
+                                            GetValueTypeName(second) + "）");
+                            resultType = first;
+                        }
+                        const uint32_t jumpToElse = EmitFalseBranch(*expr.Left, expr.Line);
+                        EmitBranchValue(*expr.Arguments[0], resultType);
+                        const uint32_t jumpToEnd = Emit(OpCode::Jump, 0, 0, 0, expr.Line);
+                        PatchJump(jumpToElse, CurrentIp());
+                        EmitBranchValue(*expr.Arguments[1], resultType);
+                        PatchJump(jumpToEnd, CurrentIp());
+                        break;
+                    }
+
+                    case ExprKind::ArrayLiteral: {
+                        ValueType arrayType = InferExprType(expr);
+                        if (arrayType == ValueType::Void)
+                        {
+                            ReportError(expr.Line, expr.Column,
+                                        expr.Arguments.empty()
+                                            ? "空の配列 [] の型が分かりません。float[] a = []; のように型を書いてください"
+                                            : "配列の要素の型をそろえてください（使える型は数値・ベクトル・string・Entity です）");
+                            arrayType = ValueType::FloatArray;
+                            for (auto& argument : expr.Arguments)
+                            {
+                                EmitExpression(*argument, false);
+                            }
+                            expr.Arguments.clear();
+                        }
+                        for (auto& argument : expr.Arguments)
+                        {
+                            const ValueType type = EmitExpression(*argument, true);
+                            EmitImplicitConversion(type, ArrayElementType(arrayType), argument->Line, argument->Column,
+                                                   "配列の要素");
+                        }
+                        Emit(OpCode::NewArray, static_cast<uint32_t>(arrayType),
+                             static_cast<uint16_t>(expr.Arguments.size()), 0, expr.Line);
+                        resultType = arrayType;
+                        break;
+                    }
+
+                    case ExprKind::SizedArray: {
+                        if (expr.Arguments.size() != 1 || InferExprType(*expr.Arguments[0]) != ValueType::Int)
+                        {
+                            ReportError(expr.Line, expr.Column, "配列の長さには int を1つ指定してください");
+                            Emit(OpCode::PushConst, AddConstant(Value::MakeInt(0)), 0, 0, expr.Line);
+                        }
+                        else
+                        {
+                            EmitExpression(*expr.Arguments[0], true);
+                        }
+                        Emit(OpCode::NewArraySized, static_cast<uint32_t>(expr.TargetType), 0, 0, expr.Line);
+                        resultType = expr.TargetType;
+                        break;
+                    }
+
+                    case ExprKind::Index: {
+                        const ValueType elementType = EmitArrayAndIndex(expr);
+                        Emit(OpCode::LoadElement, 0, 0, 0, expr.Line);
+                        resultType = elementType;
                         break;
                     }
 
@@ -4300,15 +6006,21 @@ namespace Una
             std::vector<ParsedGlobalDecl> globals;
             std::vector<ParsedFunctionDecl> functions;
             Parser parser(tokens, outDiagnostics);
-            parser.ParseProgram(globals, functions);
+            std::vector<ParsedEnumDecl> enums;
+            parser.ParseProgram(globals, functions, enums);
 
             if (!outDiagnostics.empty())
             {
                 return false;
             }
 
-            BytecodeEmitter emitter(outProgram, outDiagnostics);
-            return emitter.CompileParsed(globals, functions);
+            BytecodeEmitter emitter(outProgram, outDiagnostics, enums);
+            const bool compiled = emitter.CompileParsed(globals, functions);
+            if (compiled) // After an error, code that was skipped would look unused.
+            {
+                emitter.AppendWarnings();
+            }
+            return compiled;
         }
         catch (const CompilationDepthError& error)
         {

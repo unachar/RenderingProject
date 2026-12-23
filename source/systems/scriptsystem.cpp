@@ -6,6 +6,7 @@
 #include "physicssystem.h"
 #include "systemmanager.h"
 #include "scripting/unablueprint.h"
+#include "scripting/unavalues.h"
 #include <atomic>
 #include <chrono>
 #include <cctype>
@@ -301,7 +302,7 @@ bool ScriptSystem::EnsureCompiledInBatch(EntityID entity, ScriptComponent& compo
 
     const auto previous = runtime.Program;
     const auto values = std::move(runtime.Globals);
-    const auto strings = std::move(runtime.StringPool);
+    Una::Values::Transfer transfer(std::move(runtime.StringPool), std::move(runtime.Arrays));
     if (!Una::VirtualMachine::InitializeInstance(runtime, compiled, entity, properties))
     {
         return false;
@@ -319,17 +320,10 @@ bool ScriptSystem::EnsureCompiledInBatch(EntityID entity, ScriptComponent& compo
                 continue;
             }
             auto value = values[src.Slot];
-            if (value.Type == Una::ValueType::String)
+            if (transfer.Move(value, runtime))
             {
-                const size_t index = static_cast<size_t>(value.IntValue);
-                if (index >= strings.size())
-                {
-                    break;
-                }
-                value.IntValue = static_cast<int32_t>(runtime.StringPool.size());
-                runtime.StringPool.push_back(strings[index]);
+                runtime.Globals[dest.Slot] = value;
             }
-            runtime.Globals[dest.Slot] = value;
             break;
         }
     }

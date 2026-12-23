@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 #include <DirectXMath.h>
 
@@ -25,7 +26,39 @@ namespace Una
         Camera,
         Move,
         AnimationModel,
+
+        // Arrays keep the order of Bool..Entity: element type = array type - BoolArray + Bool.
+        BoolArray,
+        IntArray,
+        FloatArray,
+        Float2Array,
+        Float3Array,
+        Float4Array,
+        StringArray,
+        EntityArray,
     };
+
+    inline bool IsArrayType(ValueType type)
+    {
+        return type >= ValueType::BoolArray && type <= ValueType::EntityArray;
+    }
+
+    inline ValueType ArrayElementType(ValueType arrayType)
+    {
+        return static_cast<ValueType>(static_cast<int>(arrayType) - static_cast<int>(ValueType::BoolArray) +
+                                      static_cast<int>(ValueType::Bool));
+    }
+
+    // Void if the element type cannot be stored in an array (component handles, nested arrays).
+    inline ValueType ArrayTypeOf(ValueType elementType)
+    {
+        if (elementType < ValueType::Bool || elementType > ValueType::Entity)
+        {
+            return ValueType::Void;
+        }
+        return static_cast<ValueType>(static_cast<int>(elementType) - static_cast<int>(ValueType::Bool) +
+                                      static_cast<int>(ValueType::BoolArray));
+    }
 
     struct Value
     {
@@ -104,6 +137,15 @@ namespace Una
             return result;
         }
 
+        // Arrays are references. Handles are 1-based; 0 is an array that was never created.
+        static Value MakeArray(ValueType arrayType, int32_t handle)
+        {
+            Value result{};
+            result.Type = arrayType;
+            result.IntValue = handle;
+            return result;
+        }
+
         static Value MakeEntity(uint32_t entityId)
         {
             Value result{};
@@ -153,6 +195,8 @@ namespace Una
         float MinValue = 0.0f;
         float MaxValue = 1.0f;
         bool IsColor = false;
+        // Set for a variable declared with an enum type: names and values for a drop-down list.
+        std::vector<std::pair<std::string, int32_t>> EnumMembers;
     };
 
     struct SerializedPropertyValue

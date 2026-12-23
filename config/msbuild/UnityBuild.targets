@@ -91,6 +91,7 @@
     <UnityBuildExclusion Include="source\editor\rendergraphview.cpp" />
     <UnityBuildExclusion Include="source\editor\editorprofiler.cpp" />
     <UnityBuildExclusion Include="source\rendering\rendergraphinspector.cpp" />
+    <UnityBuildExclusion Include="source\scripting\unavalues.cpp" />
   </ItemGroup>
   <Target Name="ExcludeFilesFromUnityBuild" BeforeTargets="CreateUnityFiles" Condition="'@(UnityBuildExclusion)' != ''">
     <ItemGroup>

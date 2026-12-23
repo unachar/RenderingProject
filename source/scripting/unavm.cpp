@@ -9,6 +9,7 @@
 #include "camera.h"
 #include "transformmath.h"
 #include "unagameservices.h"
+#include "unavalues.h"
 #include "unamatter.h"
 #include "science/presentation/naturalsciencecomponent.h"
 #include "imguimanager.h"
@@ -238,6 +239,13 @@ namespace Una
                     }
                 }
             };
+            for (auto& array : instance.Arrays)
+            {
+                if (array.Type == ValueType::StringArray)
+                {
+                    preserve(array.Items);
+                }
+            }
             preserve(instance.Globals);
             preserve(instance.DebugFrame.Values);
             for (auto& task : instance.Tasks)
@@ -275,6 +283,10 @@ namespace Una
         bool ReadComponentField(ScriptRuntimeInstance& instance, const Value& owner, BuiltinFieldId fieldId,
                                 Value& outResult, std::string& outError)
         {
+            if (Values::ReadLength(instance, owner, outResult))
+            {
+                return true; // The only field of string and arrays.
+            }
             if (IsVectorType(owner.Type))
             {
                 switch (fieldId)
@@ -940,7 +952,7 @@ namespace Una
                 return buffer;
 
             case ValueType::Float:
-                std::snprintf(buffer, sizeof(buffer), "%.4g", value.VectorValue[0]);
+                std::snprintf(buffer, sizeof(buffer), "%.6g", value.VectorValue[0]);
                 return buffer;
 
             case ValueType::Float2:
@@ -969,6 +981,21 @@ namespace Una
                 return buffer;
 
             default:
+                if (IsArrayType(value.Type))
+                {
+                    constexpr size_t shown = 32;
+                    const ScriptArray* array = Values::FindArray(instance, value);
+                    std::string text = "[";
+                    for (size_t i = 0; array && i < (std::min)(array->Items.size(), shown); ++i)
+                    {
+                        text += (i ? ", " : "") + FormatValueToString(instance, array->Items[i]);
+                    }
+                    if (array && array->Items.size() > shown)
+                    {
+                        text += ", ...（全 " + std::to_string(array->Items.size()) + " 個）";
+                    }
+                    return text + "]";
+                }
                 if (IsComponentHandleType(value.Type))
                 {
                     if (value.IntValue == 0 || value.EntityValue == g_kINVALID_ENTITY)
@@ -1071,6 +1098,8 @@ namespace Una
         }
 
         instance.StringPool = program->StringLiterals;
+        instance.Arrays.clear();
+        instance.ArrayElements = 0;
         instance.FloatKernels.clear();
         char enableJit[2]{};
         if (GetEnvironmentVariableA("DX12_UNA_FLOAT_JIT", enableJit, sizeof(enableJit)) == 1 && enableJit[0] == '1')
@@ -1088,7 +1117,12 @@ namespace Una
         instance.DebugFrame = {};
         instance.Step = instance.Resume = false;
         instance.LastUpdateSteps = 0;
-        instance.Globals.assign(program->Globals.size(), Value::MakeVoid());
+        // Typed from the start: an initializer may call a function that reads a later variable.
+        instance.Globals.clear();
+        for (const auto& global : program->Globals)
+        {
+            instance.Globals.push_back(Values::DefaultValue(global.Type));
+        }
         instance.CallFrames.clear();
         instance.CallFrames.reserve(kInitialCallFrames);
 
@@ -1231,6 +1265,13 @@ namespace Una
         return ExecuteFunction(instance, entity, entry.FunctionIndex, args, entry.ArgumentCount, nullptr);
     }
 
+    // Rarely needed; kept out of the instruction loop.
+    static Value* GrowStack(std::vector<Value>& stack, size_t size)
+    {
+        stack.resize(size);
+        return stack.data();
+    }
+
     bool VirtualMachine::ExecuteFunction(ScriptRuntimeInstance& instance, EntityID selfEntity, int32_t functionIndex,
                                          const Value* args, size_t argCount, Value* outReturnValue,
                                          SuspendedExecution* continuation, bool debugUpdate)
@@ -1243,6 +1284,7 @@ namespace Una
 
         if (!continuation)
         {
+            Values::CollectArrays(instance);
             CompactTransientStringsIfNeeded(instance);
         }
 
@@ -1290,14 +1332,25 @@ namespace Una
                 instance.Step = instance.Resume = false;
             }
         }
-        auto suspend = [&](SuspendedExecution& frame) {
-            frame.Function = functionIndex;
-            frame.Ip = ip;
-            frame.Base = frameBase;
-            frame.Values.assign(instance.Stack.begin(), instance.Stack.begin() + stackTop);
+        // Registers are passed by value. Capturing them would force every instruction to go through memory.
+        const auto suspend = [&instance](SuspendedExecution& frame, int32_t function, uint32_t resumeIp, uint32_t base,
+                                         uint32_t top) {
+            frame.Function = function;
+            frame.Ip = resumeIp;
+            frame.Base = base;
+            frame.Values.assign(instance.Stack.begin(), instance.Stack.begin() + top);
             frame.Frames = std::move(instance.CallFrames);
         };
+        // One limit covers OnUpdate and every coroutine resumed in the same update.
+        const bool shareSteps = debugUpdate || continuation;
+        const uint32_t stepLimit =
+            shareSteps ? kMaxInstructionsPerCall - (std::min)(instance.LastUpdateSteps, kMaxInstructionsPerCall)
+                       : kMaxInstructionsPerCall;
         uint32_t executedSteps = 0;
+        const auto finishSteps = [&instance, shareSteps](uint32_t steps) {
+            instance.LastUpdateSteps += shareSteps ? steps : 0;
+        };
+        const bool watchLines = debugUpdate && (instance.BreakLine > 0 || stepping);
 
         auto raiseRuntimeError = [&](int line, const std::string& message) -> bool {
             instance.HasRuntimeError = true;
@@ -1309,38 +1362,46 @@ namespace Una
             return false;
         };
 
+        // Kept outside the instance so that each instruction does not have to reload them.
+        Value* stack = instance.Stack.data();
+        size_t stackCapacity = instance.Stack.size();
         auto ensureStackCapacity = [&](uint32_t neededTop) {
-            if (neededTop > instance.Stack.size())
+            if (neededTop > stackCapacity)
             {
-                instance.Stack.resize(static_cast<size_t>(neededTop) + kStackSlack);
+                stack = GrowStack(instance.Stack, static_cast<size_t>(neededTop) + kStackSlack);
+                stackCapacity = static_cast<size_t>(neededTop) + kStackSlack;
             }
+        };
+        // The right operand of arithmetic and comparisons.
+        const auto rightOperand = [&](const Instruction& inst) -> const Value& {
+            if (inst.Flags == Instruction::kLocalOperand)
+            {
+                return stack[frameBase + inst.OperandB];
+            }
+            return inst.Flags == Instruction::kConstantOperand ? constants[inst.OperandB] : stack[--stackTop];
         };
 
         while (ip < instructionCount)
         {
-            if (debugUpdate && (instance.BreakLine > 0 || stepping))
+            if (watchLines)
             {
                 const int line = instructions[ip].SourceLine;
                 if (line != previousLine && (stepping || line == instance.BreakLine))
                 {
-                    suspend(instance.DebugFrame);
+                    finishSteps(executedSteps);
+                    suspend(instance.DebugFrame, functionIndex, ip, frameBase, stackTop);
                     return true;
                 }
                 previousLine = line;
             }
-            if (debugUpdate || continuation)
+            if (++executedSteps > stepLimit)
             {
-                ++instance.LastUpdateSteps;
-            }
-            if (++executedSteps > kMaxInstructionsPerCall || ((debugUpdate || continuation) &&
-                instance.LastUpdateSteps > kMaxInstructionsPerCall))
-            {
+                finishSteps(executedSteps);
                 return raiseRuntimeError(instructions[ip].SourceLine,
                                          "スクリプトの命令実行数が上限を超えました（無限ループの可能性があります）");
             }
 
             const Instruction& inst = instructions[ip++];
-            Value* stack = instance.Stack.data();
 
             switch (inst.Op)
             {
@@ -1349,7 +1410,7 @@ namespace Una
 
                 case OpCode::PushConst:
                     ensureStackCapacity(stackTop + 1);
-                    instance.Stack[stackTop++] = constants[inst.OperandA];
+                    stack[stackTop++] = constants[inst.OperandA];
                     break;
 
                 case OpCode::Pop:
@@ -1358,50 +1419,50 @@ namespace Una
 
                 case OpCode::Dup:
                     ensureStackCapacity(stackTop + 1);
-                    instance.Stack[stackTop] = instance.Stack[stackTop - 1];
+                    stack[stackTop] = stack[stackTop - 1];
                     ++stackTop;
                     break;
 
                 case OpCode::LoadLocal:
                     ensureStackCapacity(stackTop + 1);
-                    instance.Stack[stackTop++] = instance.Stack[frameBase + inst.OperandA];
+                    stack[stackTop++] = stack[frameBase + inst.OperandA];
                     break;
 
                 case OpCode::StoreLocal:
                     if (inst.OperandB != 0)
                     {
-                        instance.Stack[frameBase + inst.OperandA] = instance.Stack[stackTop - 1];
+                        stack[frameBase + inst.OperandA] = stack[stackTop - 1];
                     }
                     else
                     {
-                        instance.Stack[frameBase + inst.OperandA] = instance.Stack[--stackTop];
+                        stack[frameBase + inst.OperandA] = stack[--stackTop];
                     }
                     break;
 
                 case OpCode::LoadGlobal:
                     ensureStackCapacity(stackTop + 1);
-                    instance.Stack[stackTop++] = globals[inst.OperandA];
+                    stack[stackTop++] = globals[inst.OperandA];
                     break;
 
                 case OpCode::StoreGlobal:
                     if (inst.OperandB != 0)
                     {
-                        globals[inst.OperandA] = instance.Stack[stackTop - 1];
+                        globals[inst.OperandA] = stack[stackTop - 1];
                     }
                     else
                     {
-                        globals[inst.OperandA] = instance.Stack[--stackTop];
+                        globals[inst.OperandA] = stack[--stackTop];
                     }
                     break;
 
                 case OpCode::PushSelf:
                     ensureStackCapacity(stackTop + 1);
-                    instance.Stack[stackTop++] = Value::MakeEntity(selfEntity);
+                    stack[stackTop++] = Value::MakeEntity(selfEntity);
                     break;
 
                 case OpCode::PushSelfTransform:
                     ensureStackCapacity(stackTop + 1);
-                    instance.Stack[stackTop++] = Value::MakeComponentHandle(
+                    stack[stackTop++] = Value::MakeComponentHandle(
                         ValueType::Transform, selfEntity, EntityHasUnaComponent(selfEntity, ValueType::Transform));
                     break;
 
@@ -1409,14 +1470,14 @@ namespace Una
                     ensureStackCapacity(stackTop + 1);
                     const ValueType compType = static_cast<ValueType>(inst.OperandA);
                     const bool present = EntityHasUnaComponent(selfEntity, compType);
-                    instance.Stack[stackTop++] = Value::MakeComponentHandle(compType, selfEntity, present);
+                    stack[stackTop++] = Value::MakeComponentHandle(compType, selfEntity, present);
                     break;
                 }
 
                 case OpCode::HasComponentSelf: {
                     ensureStackCapacity(stackTop + 1);
                     const ValueType compType = static_cast<ValueType>(inst.OperandA);
-                    instance.Stack[stackTop++] = Value::MakeBool(EntityHasUnaComponent(selfEntity, compType));
+                    stack[stackTop++] = Value::MakeBool(EntityHasUnaComponent(selfEntity, compType));
                     break;
                 }
 
@@ -1424,7 +1485,7 @@ namespace Una
                     ensureStackCapacity(stackTop + 1);
                     const ValueType compType = static_cast<ValueType>(inst.OperandA);
                     const bool added = AddUnaComponentToEntity(selfEntity, compType);
-                    instance.Stack[stackTop++] = Value::MakeComponentHandle(compType, selfEntity, added);
+                    stack[stackTop++] = Value::MakeComponentHandle(compType, selfEntity, added);
                     break;
                 }
 
@@ -1515,7 +1576,7 @@ namespace Una
                     {
                         return raiseRuntimeError(inst.SourceLine, fieldErr);
                     }
-                    instance.Stack[stackTop - 1] = fieldVal;
+                    stack[stackTop - 1] = fieldVal;
                     break;
                 }
 
@@ -1530,7 +1591,7 @@ namespace Una
                     }
                     if (inst.OperandB != 0)
                     {
-                        instance.Stack[stackTop++] = rhs;
+                        stack[stackTop++] = rhs;
                     }
                     break;
                 }
@@ -1572,7 +1633,7 @@ namespace Una
                     }
                     if (inst.Flags != 0)
                     {
-                        instance.Stack[stackTop++] = Value::MakeFloat(scalar);
+                        stack[stackTop++] = Value::MakeFloat(scalar);
                     }
                     break;
                 }
@@ -1597,7 +1658,7 @@ namespace Una
                 case OpCode::ToString: {
                     const std::string formatted = FormatValueToString(instance, stack[stackTop - 1]);
                     const int32_t strIdx = AllocateTransientString(instance, formatted);
-                    instance.Stack[stackTop - 1] = Value::MakeStringIndex(strIdx);
+                    stack[stackTop - 1] = Value::MakeStringIndex(strIdx);
                     break;
                 }
 
@@ -1629,7 +1690,7 @@ namespace Una
                 case OpCode::MulInt:
                 case OpCode::DivInt:
                 case OpCode::ModInt: {
-                    const int64_t b = stack[--stackTop].IntValue;
+                    const int64_t b = rightOperand(inst).IntValue;
                     const int64_t a = stack[stackTop - 1].IntValue;
                     if (inst.Op == OpCode::DivInt || inst.Op == OpCode::ModInt)
                     {
@@ -1660,25 +1721,25 @@ namespace Una
                 }
 
                 case OpCode::AddFloat: {
-                    const float b = stack[--stackTop].VectorValue[0];
+                    const float b = rightOperand(inst).VectorValue[0];
                     stack[stackTop - 1].VectorValue[0] += b;
                     break;
                 }
 
                 case OpCode::SubFloat: {
-                    const float b = stack[--stackTop].VectorValue[0];
+                    const float b = rightOperand(inst).VectorValue[0];
                     stack[stackTop - 1].VectorValue[0] -= b;
                     break;
                 }
 
                 case OpCode::MulFloat: {
-                    const float b = stack[--stackTop].VectorValue[0];
+                    const float b = rightOperand(inst).VectorValue[0];
                     stack[stackTop - 1].VectorValue[0] *= b;
                     break;
                 }
 
                 case OpCode::DivFloat: {
-                    const float b = stack[--stackTop].VectorValue[0];
+                    const float b = rightOperand(inst).VectorValue[0];
                     if (std::fabs(b) <= 1.0e-20f)
                     {
                         stack[stackTop - 1].VectorValue[0] = 0.0f;
@@ -1704,7 +1765,7 @@ namespace Una
                 }
 
                 case OpCode::AddVec: {
-                    const Value b = stack[--stackTop];
+                    const Value& b = rightOperand(inst);
                     for (uint32_t k = 0; k < inst.OperandA; ++k)
                     {
                         stack[stackTop - 1].VectorValue[k] += b.VectorValue[k];
@@ -1713,7 +1774,7 @@ namespace Una
                 }
 
                 case OpCode::SubVec: {
-                    const Value b = stack[--stackTop];
+                    const Value& b = rightOperand(inst);
                     for (uint32_t k = 0; k < inst.OperandA; ++k)
                     {
                         stack[stackTop - 1].VectorValue[k] -= b.VectorValue[k];
@@ -1747,7 +1808,7 @@ namespace Una
                 }
 
                 case OpCode::MulVecScalar: {
-                    const float s = stack[--stackTop].VectorValue[0];
+                    const float s = rightOperand(inst).VectorValue[0];
                     for (uint32_t k = 0; k < inst.OperandA; ++k)
                     {
                         stack[stackTop - 1].VectorValue[k] *= s;
@@ -1782,42 +1843,42 @@ namespace Una
                     std::string combined =
                         GetStringFromPool(instance, leftVal.IntValue) + GetStringFromPool(instance, rightVal.IntValue);
                     const int32_t newIdx = AllocateTransientString(instance, std::move(combined));
-                    instance.Stack[stackTop - 1] = Value::MakeStringIndex(newIdx);
+                    stack[stackTop - 1] = Value::MakeStringIndex(newIdx);
                     break;
                 }
 
                 case OpCode::EqInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
+                    const int32_t b = rightOperand(inst).IntValue;
                     stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue == b);
                     break;
                 }
 
                 case OpCode::NeqInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
+                    const int32_t b = rightOperand(inst).IntValue;
                     stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue != b);
                     break;
                 }
 
                 case OpCode::LtInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
+                    const int32_t b = rightOperand(inst).IntValue;
                     stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue < b);
                     break;
                 }
 
                 case OpCode::LeInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
+                    const int32_t b = rightOperand(inst).IntValue;
                     stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue <= b);
                     break;
                 }
 
                 case OpCode::GtInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
+                    const int32_t b = rightOperand(inst).IntValue;
                     stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue > b);
                     break;
                 }
 
                 case OpCode::GeInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
+                    const int32_t b = rightOperand(inst).IntValue;
                     stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue >= b);
                     break;
                 }
@@ -1835,25 +1896,25 @@ namespace Una
                 }
 
                 case OpCode::LtFloat: {
-                    const float b = stack[--stackTop].VectorValue[0];
+                    const float b = rightOperand(inst).VectorValue[0];
                     stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].VectorValue[0] < b);
                     break;
                 }
 
                 case OpCode::LeFloat: {
-                    const float b = stack[--stackTop].VectorValue[0];
+                    const float b = rightOperand(inst).VectorValue[0];
                     stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].VectorValue[0] <= b);
                     break;
                 }
 
                 case OpCode::GtFloat: {
-                    const float b = stack[--stackTop].VectorValue[0];
+                    const float b = rightOperand(inst).VectorValue[0];
                     stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].VectorValue[0] > b);
                     break;
                 }
 
                 case OpCode::GeFloat: {
-                    const float b = stack[--stackTop].VectorValue[0];
+                    const float b = rightOperand(inst).VectorValue[0];
                     stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].VectorValue[0] >= b);
                     break;
                 }
@@ -1969,6 +2030,121 @@ namespace Una
                     }
                     break;
 
+                case OpCode::NewArray: {
+                    const auto arrayType = static_cast<ValueType>(inst.OperandA);
+                    std::string error;
+                    stackTop -= inst.OperandB;
+                    const int32_t handle =
+                        Values::NewArray(instance, arrayType, stack + stackTop, inst.OperandB, error);
+                    if (handle == 0)
+                    {
+                        return raiseRuntimeError(inst.SourceLine, error);
+                    }
+                    ensureStackCapacity(stackTop + 1);
+                    stack[stackTop++] = Value::MakeArray(arrayType, handle);
+                    break;
+                }
+
+                case OpCode::NewArraySized: {
+                    const auto arrayType = static_cast<ValueType>(inst.OperandA);
+                    std::string error;
+                    const int32_t handle =
+                        Values::NewSizedArray(instance, arrayType, stack[stackTop - 1].IntValue, error);
+                    if (handle == 0)
+                    {
+                        return raiseRuntimeError(inst.SourceLine, error);
+                    }
+                    stack[stackTop - 1] = Value::MakeArray(arrayType, handle);
+                    break;
+                }
+
+                case OpCode::LoadElement:
+                case OpCode::LoadElementPeek: {
+                    std::string error;
+                    const Value* element =
+                        Values::Element(instance, stack[stackTop - 2], stack[stackTop - 1], error);
+                    if (!element)
+                    {
+                        return raiseRuntimeError(inst.SourceLine, error);
+                    }
+                    if (inst.Op == OpCode::LoadElement)
+                    {
+                        stack[stackTop - 2] = *element;
+                        --stackTop;
+                    }
+                    else
+                    {
+                        ensureStackCapacity(stackTop + 1);
+                        stack[stackTop++] = *element;
+                    }
+                    break;
+                }
+
+                case OpCode::StoreElement: {
+                    std::string error;
+                    Value* element = Values::Element(instance, stack[stackTop - 3], stack[stackTop - 2], error);
+                    if (!element)
+                    {
+                        return raiseRuntimeError(inst.SourceLine, error);
+                    }
+                    *element = stack[stackTop - 1];
+                    stackTop -= 3;
+                    if (inst.OperandB != 0)
+                    {
+                        stack[stackTop] = stack[stackTop + 2];
+                        ++stackTop;
+                    }
+                    break;
+                }
+
+                case OpCode::ArrayLength:
+                    Values::ReadLength(instance, Value(stack[stackTop - 1]), stack[stackTop - 1]);
+                    break;
+
+                case OpCode::InsertVecElem: {
+                    const float scalar = stack[--stackTop].VectorValue[0];
+                    stack[stackTop - 1].VectorValue[inst.OperandB & 3u] = scalar;
+                    break;
+                }
+
+                case OpCode::Swizzle: {
+                    const Value source = stack[stackTop - 1];
+                    Value& target = stack[stackTop - 1];
+                    target = Values::DefaultValue(static_cast<ValueType>(static_cast<uint32_t>(ValueType::Float2) +
+                                                                         inst.OperandA - 2));
+                    for (uint32_t k = 0; k < inst.OperandA; ++k)
+                    {
+                        target.VectorValue[k] = source.VectorValue[(inst.OperandB >> (2 * k)) & 3u];
+                    }
+                    break;
+                }
+
+                case OpCode::BitAndInt:
+                case OpCode::BitOrInt:
+                case OpCode::BitXorInt:
+                case OpCode::ShiftLeftInt:
+                case OpCode::ShiftRightInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    int32_t& a = stack[stackTop - 1].IntValue;
+                    if ((inst.Op == OpCode::ShiftLeftInt || inst.Op == OpCode::ShiftRightInt) && (b < 0 || b > 31))
+                    {
+                        return raiseRuntimeError(inst.SourceLine, "シフト量には 0〜31 を指定してください");
+                    }
+                    switch (inst.Op)
+                    {
+                        case OpCode::BitAndInt: a &= b; break;
+                        case OpCode::BitOrInt: a |= b; break;
+                        case OpCode::BitXorInt: a ^= b; break;
+                        case OpCode::ShiftLeftInt: a = static_cast<int32_t>(static_cast<uint32_t>(a) << b); break;
+                        default: a >>= b; break;
+                    }
+                    break;
+                }
+
+                case OpCode::BitNotInt:
+                    stack[stackTop - 1].IntValue = ~stack[stackTop - 1].IntValue;
+                    break;
+
                 case OpCode::Schedule: {
                     if (instance.Tasks.size() >= 128)
                     {
@@ -1991,7 +2167,8 @@ namespace Una
                     }
                     auto& task = instance.Tasks.emplace_back();
                     task.Delay = seconds;
-                    suspend(task);
+                    finishSteps(executedSteps);
+                    suspend(task, functionIndex, ip, frameBase, stackTop);
                     return true;
                 }
                 case OpCode::CallUser: {
@@ -2004,17 +2181,15 @@ namespace Una
                     if (!instance.FloatKernels.empty() && !stepping && instance.BreakLine <= 0)
                     {
                         const auto& kernel = instance.FloatKernels[inst.OperandA];
-                        if (kernel.Code && executedSteps + kernel.Cost <= kMaxInstructionsPerCall &&
-                            instance.LastUpdateSteps + kernel.Cost <= kMaxInstructionsPerCall)
+                        if (kernel.Code && executedSteps + kernel.Cost <= stepLimit)
                         {
                             const uint32_t base = stackTop - inst.OperandB;
                             const auto run = reinterpret_cast<FloatKernel::Entry>(kernel.Code.get());
                             const float result = run(stack + base, constants);
                             ensureStackCapacity(base + 1);
-                            instance.Stack[base] = Value::MakeFloat(result);
+                            stack[base] = Value::MakeFloat(result);
                             stackTop = base + 1;
                             executedSteps += kernel.Cost;
-                            if (debugUpdate || continuation) instance.LastUpdateSteps += kernel.Cost;
                             break;
                         }
                     }
@@ -2036,6 +2211,7 @@ namespace Una
                     stackTop = frameBase;
                     if (instance.CallFrames.empty())
                     {
+                        finishSteps(executedSteps);
                         if (outReturnValue)
                         {
                             *outReturnValue = returnValue;
@@ -2049,7 +2225,7 @@ namespace Una
                     frameBase = caller.FrameBase;
                     if (inst.OperandA != 0)
                     {
-                        instance.Stack[stackTop++] = returnValue;
+                        stack[stackTop++] = returnValue;
                     }
                     break;
                 }
@@ -2062,6 +2238,57 @@ namespace Una
 
                     switch (fnId)
                     {
+                        case BuiltinFunctionId::String_FromFloat:
+                            ret = Value::MakeStringIndex(AllocateTransientString(
+                                instance, Values::FormatFloat(stack[argBase].VectorValue[0], stack[argBase + 1].IntValue)));
+                            break;
+
+                        case BuiltinFunctionId::Math_MinInt:
+                            ret = Value::MakeInt((std::min)(stack[argBase].IntValue, stack[argBase + 1].IntValue));
+                            break;
+
+                        case BuiltinFunctionId::Math_MaxInt:
+                            ret = Value::MakeInt((std::max)(stack[argBase].IntValue, stack[argBase + 1].IntValue));
+                            break;
+
+                        case BuiltinFunctionId::Math_ClampInt:
+                            ret = Value::MakeInt((std::max)(
+                                stack[argBase + 1].IntValue,
+                                (std::min)(stack[argBase].IntValue, stack[argBase + 2].IntValue)));
+                            break;
+
+                        case BuiltinFunctionId::Math_AbsInt:
+                            if (stack[argBase].IntValue == INT32_MIN)
+                            {
+                                return raiseRuntimeError(inst.SourceLine, "整数の絶対値でオーバーフローしました");
+                            }
+                            ret = Value::MakeInt(std::abs(stack[argBase].IntValue));
+                            break;
+
+                        case BuiltinFunctionId::Math_Damp: {
+                            const float target = stack[argBase + 1].VectorValue[0];
+                            const float exponent = -stack[argBase + 2].VectorValue[0] * stack[argBase + 3].VectorValue[0];
+                            ret = Value::MakeFloat(target + (stack[argBase].VectorValue[0] - target) *
+                                                                std::exp((std::min)(exponent, 0.0f)));
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Remap: {
+                            const float from = stack[argBase + 1].VectorValue[0];
+                            const float range = stack[argBase + 2].VectorValue[0] - from;
+                            const float t = std::fabs(range) > 1.0e-20f
+                                                ? std::clamp((stack[argBase].VectorValue[0] - from) / range, 0.0f, 1.0f)
+                                                : 0.0f;
+                            const float to = stack[argBase + 3].VectorValue[0];
+                            ret = Value::MakeFloat(to + (stack[argBase + 4].VectorValue[0] - to) * t);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_PerlinNoise:
+                            ret = Value::MakeFloat(
+                                Values::PerlinNoise(stack[argBase].VectorValue[0], stack[argBase + 1].VectorValue[0]));
+                            break;
+
                         // Input::
                         case BuiltinFunctionId::Input_IsKeyHeld_Name: {
                             const int vk = ApiCatalog::ResolveVirtualKeyFromName(
@@ -2740,7 +2967,7 @@ namespace Una
                     {
                         // A zero-argument builtin has no argument slot to reuse.
                         ensureStackCapacity(stackTop + 1);
-                        instance.Stack[stackTop++] = ret;
+                        stack[stackTop++] = ret;
                     }
                     break;
                 }
@@ -2752,6 +2979,21 @@ namespace Una
                     const Value receiver = stack[receiverSlot];
                     Value ret = Value::MakeVoid();
                     bool hasRet = false;
+
+                    if (Values::IsValueMethod(methodId))
+                    {
+                        std::string error;
+                        if (!Values::CallMethod(instance, methodId, receiver, stack + argBase, ret, hasRet, error))
+                        {
+                            return raiseRuntimeError(inst.SourceLine, error);
+                        }
+                        stackTop = receiverSlot;
+                        if (hasRet)
+                        {
+                            stack[stackTop++] = ret;
+                        }
+                        break;
+                    }
 
                     switch (methodId)
                     {
@@ -3056,7 +3298,7 @@ namespace Una
                     stackTop = receiverSlot;
                     if (hasRet)
                     {
-                        instance.Stack[stackTop++] = ret;
+                        stack[stackTop++] = ret;
                     }
                     break;
                 }

@@ -21,7 +21,7 @@ static std::shared_ptr<CompiledProgram> Compile(const std::string& code)
 {
     auto program = std::make_shared<CompiledProgram>();
     std::vector<Diagnostic> diagnostics;
-    Check(Compiler::Compile(code, *program, diagnostics) && diagnostics.empty(), "compile");
+    Check(Compiler::Compile(code, *program, diagnostics), "compile"); // warnings are fine
     return program;
 }
 

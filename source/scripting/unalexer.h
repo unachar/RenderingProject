@@ -51,6 +51,22 @@ namespace Una
         GreaterEqual, // >=
         AmpAmp,       // &&
         PipePipe,     // ||
+
+        Question,            // ?
+        PercentEqual,        // %=
+        Amp,                 // &
+        Pipe,                // |
+        Caret,               // ^
+        Tilde,               // ~
+        LessLess,            // <<
+        GreaterGreater,      // >>
+        AmpEqual,            // &=
+        PipeEqual,           // |=
+        CaretEqual,          // ^=
+        LessLessEqual,       // <<=
+        GreaterGreaterEqual, // >>=
+        // $"HP {hp}": Text holds the source between the quotes, with escapes and {expressions} untouched.
+        InterpolatedString,
     };
 
     struct Token

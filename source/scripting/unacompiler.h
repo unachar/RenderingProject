@@ -110,10 +110,36 @@ namespace Una
         Schedule,
         Wait,
         Return,
+
+        // OperandA = array type. NewArray takes OperandB elements from the stack, NewArraySized a length.
+        NewArray,
+        NewArraySized,
+        // array, index -> element. The Peek form keeps array and index for the store of a compound assignment.
+        LoadElement,
+        LoadElementPeek,
+        // array, index, value -> (value if OperandB)
+        StoreElement,
+        ArrayLength,
+        // vector, scalar -> vector with component OperandB replaced
+        InsertVecElem,
+        // OperandA = result dimension, OperandB = two bits per source component
+        Swizzle,
+
+        BitAndInt,
+        BitOrInt,
+        BitXorInt,
+        BitNotInt,
+        ShiftLeftInt,
+        ShiftRightInt,
     };
 
     struct Instruction
     {
+        // Arithmetic and comparisons can read their right operand directly: OperandB is its local slot or
+        // constant index. Without a flag it is on top of the stack.
+        static constexpr uint8_t kLocalOperand = 1;
+        static constexpr uint8_t kConstantOperand = 2;
+
         OpCode Op = OpCode::Nop;
         uint8_t Flags = 0;
         uint16_t OperandB = 0;
@@ -137,6 +163,7 @@ namespace Una
         ValueType ReturnType = ValueType::Void;
         std::vector<ValueType> ParameterTypes;
         std::vector<std::string> ParameterNames;
+        uint16_t RequiredParameterCount = 0; // The rest have default values.
         uint32_t EntryIp = 0;
         uint16_t LocalSlotCount = 0;
     };

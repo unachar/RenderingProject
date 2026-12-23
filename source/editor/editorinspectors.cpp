@@ -3328,7 +3328,27 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                     case Una::ValueType::Int:
                     {
                         int iv = val.IntValue;
-                        if (meta.HasRange)
+                        if (!meta.EnumMembers.empty()) // enum 型の変数は項目名から選ぶ
+                        {
+                            const auto current =
+                                std::find_if(meta.EnumMembers.begin(), meta.EnumMembers.end(),
+                                             [iv](const auto& member) { return member.second == iv; });
+                            const std::string shown =
+                                current != meta.EnumMembers.end() ? current->first : std::to_string(iv);
+                            if (ImGui::BeginCombo(EditorProps::RowLabel(meta.Name.c_str()).c_str(), shown.c_str()))
+                            {
+                                for (const auto& [name, value] : meta.EnumMembers)
+                                {
+                                    if (ImGui::Selectable(name.c_str(), value == iv))
+                                    {
+                                        val.IntValue = value;
+                                        propChanged = true;
+                                    }
+                                }
+                                ImGui::EndCombo();
+                            }
+                        }
+                        else if (meta.HasRange)
                         {
                             if (ImGui::SliderInt(EditorProps::RowLabel(meta.Name.c_str()).c_str(), &iv,
                                                  static_cast<int>(meta.MinValue), static_cast<int>(meta.MaxValue)))

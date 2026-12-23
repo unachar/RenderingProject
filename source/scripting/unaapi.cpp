@@ -69,6 +69,30 @@ namespace Una
             case ValueType::AnimationModel:
                 return "AnimationModel";
 
+            case ValueType::BoolArray:
+                return "bool[]";
+
+            case ValueType::IntArray:
+                return "int[]";
+
+            case ValueType::FloatArray:
+                return "float[]";
+
+            case ValueType::Float2Array:
+                return "float2[]";
+
+            case ValueType::Float3Array:
+                return "float3[]";
+
+            case ValueType::Float4Array:
+                return "float4[]";
+
+            case ValueType::StringArray:
+                return "string[]";
+
+            case ValueType::EntityArray:
+                return "Entity[]";
+
             default:
                 return "unknown";
         }
@@ -160,6 +184,17 @@ namespace Una
         {
             outType = ValueType::Entity;
             return true;
+        }
+        if (typeName.ends_with("[]")) // Saved Blueprint types. Source code has separate bracket tokens.
+        {
+            ValueType element = ValueType::Void;
+            if (TryParseValueType(typeName.substr(0, typeName.size() - 2), element) &&
+                ArrayTypeOf(element) != ValueType::Void)
+            {
+                outType = ArrayTypeOf(element);
+                return true;
+            }
+            return false;
         }
         return TryParseComponentType(typeName, outType);
     }
@@ -935,6 +970,72 @@ namespace Una
              false,
              "void Audio::StopAll()",
              "BGM と効果音をすべて停止します"},
+
+            // String:: と Math:: の追加
+            {BuiltinFunctionId::String_FromFloat,
+             "String",
+             "FromFloat",
+             ValueType::String,
+             {ValueType::Float, ValueType::Int},
+             false,
+             "string String::FromFloat(float value, int digits)",
+             "小数点以下の桁数を指定して文字列にします（$\"{value:2}\" と同じ）"},
+            {BuiltinFunctionId::Math_MinInt,
+             "Math",
+             "MinInt",
+             ValueType::Int,
+             {ValueType::Int, ValueType::Int},
+             false,
+             "int Math::MinInt(int a, int b)",
+             "小さい方の整数を返します"},
+            {BuiltinFunctionId::Math_MaxInt,
+             "Math",
+             "MaxInt",
+             ValueType::Int,
+             {ValueType::Int, ValueType::Int},
+             false,
+             "int Math::MaxInt(int a, int b)",
+             "大きい方の整数を返します"},
+            {BuiltinFunctionId::Math_ClampInt,
+             "Math",
+             "ClampInt",
+             ValueType::Int,
+             {ValueType::Int, ValueType::Int, ValueType::Int},
+             false,
+             "int Math::ClampInt(int value, int minVal, int maxVal)",
+             "整数を minVal〜maxVal に収めます"},
+            {BuiltinFunctionId::Math_AbsInt,
+             "Math",
+             "AbsInt",
+             ValueType::Int,
+             {ValueType::Int},
+             false,
+             "int Math::AbsInt(int value)",
+             "整数の絶対値を返します"},
+            {BuiltinFunctionId::Math_Damp,
+             "Math",
+             "Damp",
+             ValueType::Float,
+             {ValueType::Float, ValueType::Float, ValueType::Float, ValueType::Float},
+             false,
+             "float Math::Damp(float current, float target, float rate, float dt)",
+             "フレームレートに左右されずに目標へ滑らかに近づけます（rate が大きいほど速い）"},
+            {BuiltinFunctionId::Math_Remap,
+             "Math",
+             "Remap",
+             ValueType::Float,
+             {ValueType::Float, ValueType::Float, ValueType::Float, ValueType::Float, ValueType::Float},
+             false,
+             "float Math::Remap(float value, float fromMin, float fromMax, float toMin, float toMax)",
+             "値の範囲を別の範囲へ移します（範囲外は端の値）"},
+            {BuiltinFunctionId::Math_PerlinNoise,
+             "Math",
+             "PerlinNoise",
+             ValueType::Float,
+             {ValueType::Float, ValueType::Float},
+             false,
+             "float Math::PerlinNoise(float x, float y)",
+             "滑らかに変わる 2D ノイズ（-1〜1）を返します"},
         };
         return functions;
     }
@@ -990,7 +1091,8 @@ namespace Una
 
     const std::vector<MemberFieldSignature>& ApiCatalog::GetMemberFields()
     {
-        static const std::vector<MemberFieldSignature> fields = {
+        static const std::vector<MemberFieldSignature> fields = [] {
+        std::vector<MemberFieldSignature> list = {
             // float2
             {BuiltinFieldId::Vector_X, ValueType::Float2, "x", ValueType::Float, false, "X 成分"},
             {BuiltinFieldId::Vector_Y, ValueType::Float2, "y", ValueType::Float, false, "Y 成分"},
@@ -1098,13 +1200,22 @@ namespace Una
              "アニメーションブレンド率"},
             {BuiltinFieldId::Animation_CurrentAnimation, ValueType::AnimationModel, "CurrentAnimation",
              ValueType::String, false, "現在再生中のアニメーション名"},
+            {BuiltinFieldId::String_Length, ValueType::String, "Length", ValueType::Int, true, "文字数"},
         };
+        for (int type = static_cast<int>(ValueType::BoolArray); type <= static_cast<int>(ValueType::EntityArray); ++type)
+        {
+            list.push_back({BuiltinFieldId::Array_Length, static_cast<ValueType>(type), "Length", ValueType::Int, true,
+                            "要素の数"});
+        }
+        return list;
+        }();
         return fields;
     }
 
     const std::vector<MemberMethodSignature>& ApiCatalog::GetMemberMethods()
     {
-        static const std::vector<MemberMethodSignature> methods = {
+        static const std::vector<MemberMethodSignature> methods = [] {
+        std::vector<MemberMethodSignature> list = {
             // Vector methods
             {BuiltinMethodId::Vector_Length,
              ValueType::Float2,
@@ -1377,7 +1488,76 @@ namespace Una
              {},
              "void AnimationModel::Stop()",
              "アニメーションの再生を停止します"},
+
+            // string
+            {BuiltinMethodId::String_Contains, ValueType::String, "Contains", ValueType::Bool, {ValueType::String},
+             "bool string::Contains(string part)", "指定した文字列を含むかを返します"},
+            {BuiltinMethodId::String_StartsWith, ValueType::String, "StartsWith", ValueType::Bool, {ValueType::String},
+             "bool string::StartsWith(string part)", "指定した文字列で始まるかを返します"},
+            {BuiltinMethodId::String_EndsWith, ValueType::String, "EndsWith", ValueType::Bool, {ValueType::String},
+             "bool string::EndsWith(string part)", "指定した文字列で終わるかを返します"},
+            {BuiltinMethodId::String_IndexOf, ValueType::String, "IndexOf", ValueType::Int, {ValueType::String},
+             "int string::IndexOf(string part)", "最初に見つかった位置を返します（無ければ -1）"},
+            {BuiltinMethodId::String_Substring, ValueType::String, "Substring", ValueType::String, {ValueType::Int},
+             "string string::Substring(int start)", "指定した位置から最後までを取り出します"},
+            {BuiltinMethodId::String_SubstringLength, ValueType::String, "Substring", ValueType::String, {ValueType::Int, ValueType::Int},
+             "string string::Substring(int start, int length)", "指定した位置から length 文字を取り出します"},
+            {BuiltinMethodId::String_ToUpper, ValueType::String, "ToUpper", ValueType::String, {},
+             "string string::ToUpper()", "英字を大文字にします"},
+            {BuiltinMethodId::String_ToLower, ValueType::String, "ToLower", ValueType::String, {},
+             "string string::ToLower()", "英字を小文字にします"},
+            {BuiltinMethodId::String_Trim, ValueType::String, "Trim", ValueType::String, {},
+             "string string::Trim()", "前後の空白と改行を取り除きます"},
+            {BuiltinMethodId::String_Replace, ValueType::String, "Replace", ValueType::String, {ValueType::String, ValueType::String},
+             "string string::Replace(string from, string to)", "文字列をすべて置き換えます"},
+            {BuiltinMethodId::String_Split, ValueType::String, "Split", ValueType::StringArray, {ValueType::String},
+             "string[] string::Split(string separator)", "区切り文字で分けた配列を返します"},
+            {BuiltinMethodId::String_ToInt, ValueType::String, "ToInt", ValueType::Int, {},
+             "int string::ToInt()", "先頭の整数を読み取ります（読めなければ 0）"},
+            {BuiltinMethodId::String_ToFloat, ValueType::String, "ToFloat", ValueType::Float, {},
+             "float string::ToFloat()", "先頭の数値を読み取ります（読めなければ 0）"},
         };
+
+        // The same methods for every element type.
+        for (int type = static_cast<int>(ValueType::BoolArray); type <= static_cast<int>(ValueType::EntityArray); ++type)
+        {
+            const auto array = static_cast<ValueType>(type);
+            const ValueType element = ArrayElementType(array);
+            const std::string item = GetValueTypeName(element);
+            const std::string owner = std::string(GetValueTypeName(array)) + "::";
+            list.push_back({BuiltinMethodId::Array_Add, array, "Add", ValueType::Void, {element},
+                            "void " + owner + "Add(" + item + " item)", "末尾に要素を追加します"});
+            list.push_back({BuiltinMethodId::Array_Insert, array, "Insert", ValueType::Void, {ValueType::Int, element},
+                            "void " + owner + "Insert(int index, " + item + " item)", "指定した位置に要素を挿入します"});
+            list.push_back({BuiltinMethodId::Array_RemoveAt, array, "RemoveAt", ValueType::Void, {ValueType::Int},
+                            "void " + owner + "RemoveAt(int index)", "指定した位置の要素を取り除きます"});
+            list.push_back({BuiltinMethodId::Array_Remove, array, "Remove", ValueType::Bool, {element},
+                            "bool " + owner + "Remove(" + item + " item)", "最初に見つかった要素を取り除き、あったかを返します"});
+            list.push_back({BuiltinMethodId::Array_Pop, array, "Pop", element, {}, item + " " + owner + "Pop()",
+                            "末尾の要素を取り出します"});
+            list.push_back({BuiltinMethodId::Array_Clear, array, "Clear", ValueType::Void, {}, "void " + owner + "Clear()",
+                            "すべての要素を取り除きます"});
+            list.push_back({BuiltinMethodId::Array_Resize, array, "Resize", ValueType::Void, {ValueType::Int},
+                            "void " + owner + "Resize(int length)", "要素数を変えます（増えた分は 0 や空になります）"});
+            list.push_back({BuiltinMethodId::Array_Contains, array, "Contains", ValueType::Bool, {element},
+                            "bool " + owner + "Contains(" + item + " item)", "要素が含まれるかを返します"});
+            list.push_back({BuiltinMethodId::Array_IndexOf, array, "IndexOf", ValueType::Int, {element},
+                            "int " + owner + "IndexOf(" + item + " item)", "最初に見つかった位置を返します（無ければ -1）"});
+            list.push_back({BuiltinMethodId::Array_Reverse, array, "Reverse", ValueType::Void, {},
+                            "void " + owner + "Reverse()", "並びを逆にします"});
+            if (element == ValueType::Int || element == ValueType::Float || element == ValueType::String)
+            {
+                list.push_back({BuiltinMethodId::Array_Sort, array, "Sort", ValueType::Void, {}, "void " + owner + "Sort()",
+                                "小さい順（文字列は辞書順）に並べます"});
+            }
+            list.push_back({BuiltinMethodId::Array_Copy, array, "Copy", array, {},
+                            std::string(GetValueTypeName(array)) + " " + owner + "Copy()",
+                            "中身を複製した新しい配列を返します（代入だけでは同じ配列を共有します）"});
+            list.push_back({BuiltinMethodId::Array_Join, array, "Join", ValueType::String, {ValueType::String},
+                            "string " + owner + "Join(string separator)", "要素を文字列にしてつなぎます"});
+        }
+        return list;
+        }();
         return methods;
     }
 
@@ -1468,6 +1648,7 @@ namespace Una
              "レイキャスト・重なり判定・重力 API（Unity の Physics）"},
             {CompletionKind::Namespace, "Matter", "Matter::", "Namespace", "自然科学シミュレーションの物質状態"},
             {CompletionKind::Namespace, "Audio", "Audio::", "Namespace", "WAV の効果音・BGM 再生 API"},
+            {CompletionKind::Namespace, "String", "String::", "Namespace", "桁数を指定した数値の文字列化"},
 
             // Primitive & Vector types
             {CompletionKind::Type, "void", "void ", "Type", "戻り値なし"},
@@ -1496,7 +1677,12 @@ namespace Una
             {CompletionKind::Keyword, "if", "if (", "Keyword", "条件分岐（if (auto c = GetComponent<T>()) も可）"},
             {CompletionKind::Keyword, "else", "else", "Keyword", "条件不成立時の分岐"},
             {CompletionKind::Keyword, "for", "for (int i = 0; i < count; ++i)", "Keyword", "for ループ"},
+            {CompletionKind::Keyword, "foreach", "foreach (auto item in ", "Keyword", "配列の要素を順に取り出します"},
             {CompletionKind::Keyword, "while", "while (", "Keyword", "while ループ"},
+            {CompletionKind::Keyword, "do", "do\n{\n    \n} while ();", "Keyword", "最初に1回実行してから条件を調べるループ"},
+            {CompletionKind::Keyword, "enum", "enum ", "Keyword", "名前付きの整数をまとめます（enum State { Idle, Run }）"},
+            {CompletionKind::Keyword, "coroutine", "coroutine ", "Keyword", "wait(秒) で途中休止できる関数"},
+            {CompletionKind::Keyword, "wait", "wait(", "Keyword", "coroutine の中で指定秒数だけ待ちます"},
             {CompletionKind::Keyword, "switch", "switch (", "Keyword", "switch 分岐"},
             {CompletionKind::Keyword, "case", "case ", "Keyword", "switch のケースラベル"},
             {CompletionKind::Keyword, "default", "default:", "Keyword", "switch の既定ラベル"},
@@ -1675,7 +1861,8 @@ namespace Una
     bool ApiCatalog::IsKnownNamespace(const std::string& name)
     {
         return name == "Input" || name == "World" || name == "Math" || name == "Debug" || name == "Key" ||
-               name == "Time" || name == "Random" || name == "Physics" || name == "Matter" || name == "Audio";
+               name == "Time" || name == "Random" || name == "Physics" || name == "Matter" || name == "Audio" ||
+               name == "String";
     }
 
     int ApiCatalog::ResolveVirtualKeyFromName(const std::string& keyName)

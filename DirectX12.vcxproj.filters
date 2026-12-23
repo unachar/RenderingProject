@@ -1507,6 +1507,12 @@
     <ClInclude Include="source\procedural\terrainnoisebatch.h">
       <Filter>procedural</Filter>
     </ClInclude>
+    <ClCompile Include="source\scripting\unavalues.cpp">
+      <Filter>scripting</Filter>
+    </ClCompile>
+    <ClInclude Include="source\scripting\unavalues.h">
+      <Filter>scripting</Filter>
+    </ClInclude>
     <ClCompile Include="source\procedural\proceduralscene.cpp">
       <Filter>procedural</Filter>
     </ClCompile>

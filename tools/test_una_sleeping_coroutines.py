@@ -26,7 +26,7 @@ def update(s):
 
 # Keep the VM prologue, dispatch loop, actual script operations and return path; fail on
 # any unsupported opcode. The omitted renderer/component/builtin entry points need Windows.
-vm = current[current.index("bool VirtualMachine::ExecuteFunction"):]
+vm = current[current.index("static Value* GrowStack"):]
 vm = (vm[:vm.index("case OpCode::PushSelf:")] +
       between(vm, "case OpCode::IntToFloat:", "case OpCode::ToBool:") +
       between(vm, "case OpCode::NegateInt:", "case OpCode::NegateVector:") +
@@ -77,8 +77,14 @@ inline void GetCurrentThreadStackLimits(ULONG_PTR* low, ULONG_PTR* high) {
     keys = sorted(set(re.findall(r"\bVK_[A-Z0-9]+", (src / "unaapi.cpp").read_text())))
     (tmp / "pch.h").write_text("#include <algorithm>\n#include <limits>\n#include <cmath>\n" +
                               "\n".join(f"#define {k} {i+1}" for i,k in enumerate(keys)))
+    # Strings and arrays are portable, but must see the counting instance type.
+    for name in ("unavalues.h", "unavalues.cpp"):
+        (tmp / name).write_text((src / name).read_text().replace('"unavm.h"', '"countedvm.h"'))
+    functions += """
+std::string VirtualMachine::FormatValueToString(const ScriptRuntimeInstance&, const Value&) { std::abort(); }
+"""
     (tmp / "test.cpp").write_text(fixture.replace("@PRODUCTION@", functions))
-    files = [src / n for n in ("unacompiler.cpp", "unalexer.cpp", "unaapi.cpp")]
+    files = [src / n for n in ("unacompiler.cpp", "unalexer.cpp", "unaapi.cpp")] + [tmp / "unavalues.cpp"]
     flags = ["-std=c++20", "-I" + str(tmp), "-I" + str(src), "-O2"]
     if "--sanitize" in sys.argv:
         flags += ["-O1", "-g1", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-no-pie"]

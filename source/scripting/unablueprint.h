@@ -36,7 +36,21 @@ namespace Una::Blueprint
         Move,
         AnimationModel,
         Wildcard,
+        // 配列。並びは Bool〜Entity と同じ
+        BoolArray,
+        IntArray,
+        FloatArray,
+        Float2Array,
+        Float3Array,
+        Float4Array,
+        StringArray,
+        EntityArray,
+        WildcardArray, // ノードの型（Wildcard）を要素とする配列
     };
+
+    bool IsArrayPinType(PinType type);
+    PinType ArrayPinTypeOf(PinType elementType); // 配列にできない型なら Wildcard
+    PinType ArrayElementPinType(PinType arrayType);
 
     PinType FromValueType(ValueType type);
     ValueType ToValueType(PinType type);

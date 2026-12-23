@@ -113,6 +113,15 @@ namespace Una
         Debug_Warning,
         Debug_Error,
         Matter_Sample,
+
+        String_FromFloat,
+        Math_MinInt,
+        Math_MaxInt,
+        Math_ClampInt,
+        Math_AbsInt,
+        Math_Damp,
+        Math_Remap,
+        Math_PerlinNoise,
     };
 
     enum class BuiltinFieldId : uint16_t
@@ -181,6 +190,9 @@ namespace Una
         Animation_CurrentTime,
         Animation_BlendRate,
         Animation_CurrentAnimation,
+
+        String_Length,
+        Array_Length,
     };
 
     enum class BuiltinMethodId : uint16_t
@@ -227,6 +239,36 @@ namespace Una
         // AnimationModel methods
         Animation_Play,
         Animation_Stop,
+
+        // String methods. Positions and lengths count characters, not UTF-8 bytes.
+        String_Contains,
+        String_StartsWith,
+        String_EndsWith,
+        String_IndexOf,
+        String_Substring,
+        String_SubstringLength,
+        String_ToUpper,
+        String_ToLower,
+        String_Trim,
+        String_Replace,
+        String_Split,
+        String_ToInt,
+        String_ToFloat,
+
+        // Array methods, shared by every element type
+        Array_Add,
+        Array_Insert,
+        Array_RemoveAt,
+        Array_Remove,
+        Array_Pop,
+        Array_Clear,
+        Array_Resize,
+        Array_Contains,
+        Array_IndexOf,
+        Array_Reverse,
+        Array_Sort,
+        Array_Copy,
+        Array_Join,
     };
 
     struct StaticFunctionSignature

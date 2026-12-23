@@ -17,7 +17,8 @@ namespace Una
         std::shared_ptr<void> Code;
         uint32_t Cost = 0;
 
-        static FloatKernel Compile(const CompiledProgram& program, const CompiledFunctionInfo& fn)
+        static FloatKernel Compile([[maybe_unused]] const CompiledProgram& program,
+                                   [[maybe_unused]] const CompiledFunctionInfo& fn)
         {
 #if defined(_WIN32) && defined(_M_X64)
             if (fn.ReturnType != ValueType::Float || fn.LocalSlotCount != fn.ParameterTypes.size())
@@ -29,10 +30,13 @@ namespace Una
             for (uint32_t i = 0; i < 64 && fn.EntryIp + i < program.Instructions.size(); ++i)
             {
                 const auto& op = program.Instructions[fn.EntryIp + i];
-                if (op.Op == OpCode::LoadLocal || op.Op == OpCode::PushConst)
+                const bool arithmeticOp =
+                    op.Op == OpCode::AddFloat || op.Op == OpCode::SubFloat || op.Op == OpCode::MulFloat;
+                const bool direct = arithmeticOp && op.Flags != 0; // Load the right operand, then operate.
+                if (direct || op.Op == OpCode::LoadLocal || op.Op == OpCode::PushConst)
                 {
-                    const bool local = op.Op == OpCode::LoadLocal;
-                    const size_t slot = op.OperandA;
+                    const bool local = direct ? op.Flags == Instruction::kLocalOperand : op.Op == OpCode::LoadLocal;
+                    const size_t slot = direct ? op.OperandB : op.OperandA;
                     if (depth >= 6 || slot >= (local ? fn.ParameterTypes.size() : program.Constants.size()))
                         return {};
                     if ((local ? fn.ParameterTypes[slot] : program.Constants[slot].Type) != ValueType::Float)
@@ -46,7 +50,11 @@ namespace Una
                         bytes.push_back(static_cast<unsigned char>(offset >> shift));
                     ++depth;
                 }
-                else if (op.Op == OpCode::AddFloat || op.Op == OpCode::SubFloat || op.Op == OpCode::MulFloat)
+                if (op.Op == OpCode::LoadLocal || op.Op == OpCode::PushConst)
+                {
+                    continue;
+                }
+                if (arithmeticOp)
                 {
                     if (depth < 2) return {};
                     --depth;
