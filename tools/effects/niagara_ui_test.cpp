@@ -124,7 +124,9 @@ int main(int argc, char** argv)
         Check(values.at(swizzle).Value[0] == 3 && values.at(swizzle).Value[2] == 1 && values.at(scale).Value[0] == 6 &&
                   values.at(unused).Value[0] == 1.5f, "inspected values, including unused nodes");
 
-        auto* context = Nodes::CreateEditor();
+        Nodes::Config config;
+        config.SettingsFile = nullptr;
+        auto* context = Nodes::CreateEditor(&config);
         Nodes::SetCurrentEditor(context);
         for (const auto& node : graph.Nodes)
         {
