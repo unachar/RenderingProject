@@ -171,6 +171,35 @@ void OnCollisionEnter(Entity other) {
     checks.append((request("hover", "|Physics = AddComponent"), ("signature",), "int Physics"))
     close_source()
 
+    # Arrays, enums and foreach variables are declarations too.
+    source = """enum State { Idle, Run }
+State current = State::Idle;
+float[] samples = [1, 2, 3];
+State[] history;
+float Sum(float[] values, float start = 0) {
+    float total = start;
+    foreach (float value in values) { total += value; }
+    for (float other : values) { total += other; }
+    return total;
+}
+void OnStart() { current = State::Run; Sum(samples); history.Add(current); }
+"""
+    open_source()
+    symbols = request("documentSymbol")
+    checks += [(symbols, ("names",), ["State", "current", "samples", "history", "Sum", "OnStart"]),
+               (symbols, (0, "kind"), 10), (symbols, (3, "detail"), "State[] history")]
+    definition("|State current", "enum |State", "State")
+    definition("= |State::Run", "enum |State", "State")
+    definition("|current = State::Run", "State |current", "current")
+    definition("Sum(|samples", "float[] |samples", "samples")
+    definition("|history.Add", "State[] |history", "history")
+    definition("in |values", "float[] |values", "values")
+    definition("total += |value;", "foreach (float |value", "value")
+    definition("total += |other", "for (float |other", "other")
+    checks.append((request("signatureHelp", "Sum(|samples"), ("signatures", 0, "label"),
+                   "float Sum(float[] values, float start = 0)"))
+    close_source()
+
     # Outlines and signatures need only global declarations. The same names still
     # resolve to the local or parameter at each cursor, including after a nested block.
     names = [f"Action{i}" for i in range(128)]
@@ -216,7 +245,7 @@ void OnCollisionEnter(Entity other) {
             assert all(item["severity"] == 2 for item in message["params"]["diagnostics"]), message
         else:
             results[message["id"]] = message["result"]
-    assert notifications == 11, notifications
+    assert notifications == 13, notifications
     for index, path, expected in checks:
         actual = results[index]
         if path == ("names",):

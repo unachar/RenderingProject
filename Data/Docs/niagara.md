@@ -69,3 +69,28 @@ UE Niagaraの参考画像に合わせ、システム概要はプレビュー・�
 Release x64ビルド成功（8.258秒）。記録: `build/build-performance/Release-Build-20261106-090854.json`。新規テストコードは追加していない。
 
 実画面で最大化／元のサイズへの復元、最小化／展開、左ドラッグでの視点回転（ウィンドウ位置が変わらないこと）、既存カスタムグラフ編集時のプレビュー表示、シーン配置直後の範囲表示を確認。確認用のシーン配置はUndoで取り消し、シーンとNiagaraアセットは保存していない。DPI変更、複数モニター、カスタムグラフによる任意の範囲変化は未検証。
+
+## モジュール・グラフの拡張（2026-12-23）
+
+追加したモジュール:
+
+| モジュール | 段階 | 内容 |
+| --- | --- | --- |
+| Shape Location | Spawn | 球・半球・円柱・円錐・トーラス・円盤の中、または表面から均一に発生。外向きの初速も付けられる |
+| Sprite Rotation | Spawn | 初期の角度と回転速度の範囲（度） |
+| Wind Force | Update | 風の速度へ近づける。突風の強さと周波数を指定できる |
+| Kill Volume | Update | 箱・球の中か外、平面の裏側の粒子を消す。死亡イベントも発生する |
+| Velocity Stretch | Update | スプライトを進む向きへ、速度に応じて伸ばす |
+
+カスタムグラフで使えるノードを追加: Append、Component Mask、Swizzle、Break Vector、If、Static Switch、Remap Value Range、ConstantBiasScale、Posterize、Sphere Mask、Rotate About Axis、Noise、Ping Pong、Loop Phase、Sine Pulse、Stepped Time、Black Body、Hue Shift、Desaturation、Luminance。粒子の値は `Particles.Rotation` `Particles.CustomX` `Particles.CustomY` も読める。Rotation は書き込み先にもできる。
+
+モジュールグラフの操作: Ctrl+C / X / V、Ctrl+D で複製、C でコメント、右クリックで整列。ピンから何もない所へドラッグすると、つながるノードだけが候補に出る。プレビュー中の粒子 1 つについて、各ノードの計算結果をノード上に表示する。問題のあるノードには理由を表示する。モジュールの追加は、段階ごとの一覧から説明を見て選べる。
+
+直した問題:
+
+- GPU のエミッターで、つないでいないピンの値を変えても反映されなかった（古いシェーダーを使い続けていた）。
+- Surface Slide の摩擦が、面に乗っている粒子に効いたり効かなかったりした。
+
+検証: `tools/effects` の `niagara_test` が、モジュール 20 種とグラフのノード 69 種を CPU と GPU の両方で動かして結果を比べる（許容差は相対 0.02〜0.1%、Noise と Tangent は 2%）。GPU 側は、エンジンが生成する HLSL を glslang で SPIR-V にして Vulkan（lavapipe）で実行した。**D3D12 の実機、FXC でのコンパイル、シーンでの見た目は確認していない。**
+
+制限: Sprite Rotation と Velocity Stretch はスプライトだけに効く。テクスチャを使うスプライトと連番アニメーション（Sub-UV）は無い。

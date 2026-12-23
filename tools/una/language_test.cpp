@@ -1,5 +1,6 @@
 // UNA language behaviour: every check compiles a script and looks at what the VM returns.
 #include "harness.h"
+#include <fstream>
 #include "scripting/unavalues.h"
 
 using namespace UnaTest;
@@ -368,8 +369,52 @@ static void DebugNames()
     Check(names(7) == "dt=0.5 a=1 ", "after the blocks: " + names(7));
 }
 
+// Every example in the language reference compiles without errors or warnings.
+static void Documentation()
+{
+    std::ifstream file(UNA_LANGUAGE_REFERENCE);
+    std::string line, code;
+    int examples = 0, number = 0, first = 0;
+    bool inside = false;
+    while (std::getline(file, line))
+    {
+        ++number;
+        if (!inside && line == "```una")
+        {
+            inside = true;
+            code.clear();
+            first = number + 1;
+        }
+        else if (inside && line == "```")
+        {
+            inside = false;
+            ++examples;
+            Script script(code);
+            std::string problems;
+            for (const auto& d : script.Diagnostics)
+            {
+                problems += "\n   " + std::to_string(d.Line + first - 1) + ": " + d.Message;
+            }
+            Check(script.Compiled && problems.empty(), "the example at line " + std::to_string(first) + problems);
+            if (script.Compiled)
+            {
+                Una::VirtualMachine::InvokeOnStart(script.Runtime, script.Self);
+                Una::VirtualMachine::InvokeOnUpdate(script.Runtime, script.Self, 0.1f);
+                Check(!script.Runtime.HasRuntimeError, "the example at line " + std::to_string(first) + " runs: " +
+                                                           script.Runtime.RuntimeErrorMessage);
+            }
+        }
+        else if (inside)
+        {
+            code += line + "\n";
+        }
+    }
+    Check(examples >= 5, "the language reference has examples");
+}
+
 int main()
 {
+    Documentation();
     FoldingMatchesVm();
     DebugNames();
     HotReload();

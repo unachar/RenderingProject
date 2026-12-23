@@ -54,3 +54,35 @@ Logarithm10・Exponential2・Inverse Lerp・Reflect VectorはNiagaraカスタム
 - Epic Games: https://dev.epicgames.com/documentation/en-us/unreal-engine/particle-update-group-reference-for-niagara-effects-in-unreal-engine
 
 実画面でCPU版・GPU版のサンプル読込と継続再生、追加した全6モジュールの有効状態、カスタムグラフの実行を確認。サンプルマテリアルの読込、GPU描画時評価（93命令・12レジスター・Time利用）、青い帯の描画を確認した。CPU／GPUの数値誤差比較、大量粒子の負荷、追加機能すべての境界値とUndo／保存再読込の網羅検証は未実施。
+
+## マテリアルグラフの計算の統一（2026-12-23）
+
+マテリアルのノードには、CPU（プレビューとベイク）、描画時の命令列、生成 HLSL の 3 つの実装がある。`tools/effects/material_test` は 394 通りのグラフを 3 つすべてで計算して比べる。見つかった食い違いを直した。
+
+| 入力 | 以前のプレビュー | 以前の描画 | 現在（3 つとも） |
+| --- | --- | --- | --- |
+| Divide / Fmod / Remap Value Range で 0 で割る | 0 | 無限大か NaN | 0（Remap は Target Low） |
+| Square Root に負の数 | 0 | NaN | 0 |
+| Logarithm2 に 0 以下 | 0 | NaN か負の無限大 | 1e-8 の対数（約 -26.6） |
+| Arcsine / Arccosine に範囲外 | 0 | NaN | -1〜1 に収めて計算 |
+| Power で底が負 | 整数の指数なら計算できた | NaN | 整数の指数は計算し、それ以外は 0 |
+| Arctangent2 の (0, 0) | 0 | 環境による | 0 |
+| Smoothstep で Min と Max が同じ | 0 | 段差 | 段差 |
+| Fresnel の指数が負 | 0 乗 | 1 を超える | 0 乗 |
+| Radial Gradient の Density が 0 | 円の外も 1 | 環境による | 円の外は 0 |
+
+NaN は描画では黒点やブルームの破綻になる。通常の範囲の入力では結果は変わらない。Power・Divide などは安全な式にした分だけ演算が増える。描画時間への影響は測っていない。
+
+「整列」メニューに「出力につながっていないノードを選択 / 削除」を追加した。
+
+比べていないもの: 画面の微分を使うノード（DDX、DDY、Normal From Height、Antialiased Texture Mask）、カメラや画面に依存するノード、テクスチャを必要とするノード、Custom HLSL。描画時の命令列は glslang と Vulkan（lavapipe）で実行した。DXC でのコンパイルは確認していない。Noise は、GPU の積和演算の丸めにより 64 点中 2 点ほどで値がわずかに変わる。
+
+テストの動かし方:
+
+```
+cmake -S tools/effects -B build/effects -G Ninja
+cmake --build build/effects
+ctest --test-dir build/effects
+```
+
+DirectXMath（MIT ライセンス）はテストのときだけ取得する。製品には含まれない。

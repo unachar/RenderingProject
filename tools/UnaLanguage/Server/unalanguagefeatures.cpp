@@ -8,6 +8,7 @@
 #include <cctype>
 #include <limits>
 #include <ranges>
+#include <unordered_set>
 
 namespace UnaLanguage
 {
@@ -32,6 +33,7 @@ namespace UnaLanguage
 
         namespace LspSymbolKind
         {
+            constexpr int Enum = 10;
             constexpr int Function = 12;
             constexpr int Variable = 13;
         }
@@ -254,6 +256,7 @@ namespace UnaLanguage
         {
             std::string Name;
             bool IsFunction = false;
+            bool IsEnum = false;
             size_t DeclarationStart = 0; // 型名の位置
             size_t NameStart = 0;
             size_t NameEnd = 0;
@@ -275,7 +278,8 @@ namespace UnaLanguage
             std::string joined;
             for (size_t i = begin; i < end; ++i)
             {
-                if (!joined.empty())
+                const auto kind = tokens[i].Kind;
+                if (!joined.empty() && kind != Una::TokenKind::LBracket && kind != Una::TokenKind::RBracket)
                 {
                     joined.push_back(' ');
                 }
@@ -348,6 +352,17 @@ namespace UnaLanguage
         std::vector<Declaration> CollectDeclarations(const std::string& text, const WordSpan* lookup = nullptr)
         {
             const std::vector<Una::Token> tokens = Tokenize(text, false);
+            const auto isWord = [&](size_t index, const char* word) {
+                return index < tokens.size() && tokens[index].Kind == Una::TokenKind::Identifier && tokens[index].Text == word;
+            };
+            std::unordered_set<std::string> enums;
+            for (size_t i = 0; i + 1 < tokens.size(); ++i)
+            {
+                if (isWord(i, "enum") && tokens[i + 1].Kind == Una::TokenKind::Identifier)
+                {
+                    enums.insert(tokens[i + 1].Text);
+                }
+            }
             bool lookupCall = false;
             if (lookup)
             {
@@ -360,7 +375,8 @@ namespace UnaLanguage
                 const auto prev = use == tokens.begin() ? Una::TokenKind::EndOfFile : (use - 1)->Kind;
                 const auto next = use + 1 == tokens.end() ? Una::TokenKind::EndOfFile : (use + 1)->Kind;
                 if (prev == Una::TokenKind::Dot || prev == Una::TokenKind::ColonColon ||
-                    prev == Una::TokenKind::At || next == Una::TokenKind::ColonColon)
+                    prev == Una::TokenKind::At ||
+                    (next == Una::TokenKind::ColonColon && !enums.contains(lookup->Text)))
                 {
                     return {};
                 }
@@ -402,6 +418,33 @@ namespace UnaLanguage
                         i = open;
                         continue;
                     }
+                }
+                // 列挙型はファイル全体で見える。中身の名前は宣言として扱わない
+                if (braceDepth == 0 && parenDepth == 0 && isWord(i, "enum") && i + 1 < tokens.size() &&
+                    enums.contains(tokens[i + 1].Text))
+                {
+                    const Una::Token& name = tokens[i + 1];
+                    size_t end = i + 2;
+                    while (end < tokens.size() && tokens[end].Kind != Una::TokenKind::RBrace &&
+                           tokens[end].Kind != Una::TokenKind::Semicolon)
+                    {
+                        ++end;
+                    }
+                    if (!lookup || name.Text == lookup->Text)
+                    {
+                        Declaration declaration{};
+                        declaration.Name = name.Text;
+                        declaration.IsEnum = true;
+                        declaration.DeclarationStart = token.StartOffset;
+                        declaration.NameStart = name.StartOffset;
+                        declaration.NameEnd = name.StartOffset + name.Length;
+                        declaration.ScopeEnd = text.size();
+                        declaration.BodyEnd = end < tokens.size() ? tokens[end].StartOffset + 1 : text.size();
+                        declaration.Signature = "enum " + name.Text;
+                        declarations.push_back(std::move(declaration));
+                    }
+                    i = end;
+                    continue;
                 }
                 switch (token.Kind)
                 {
@@ -455,9 +498,14 @@ namespace UnaLanguage
                     continue;
                 }
 
-                // 「型名 名前」の並びだけを宣言として扱う（Input::Foo や a.b は対象外）
-                if (token.Kind != Una::TokenKind::Identifier || i + 1 >= tokens.size() ||
-                    tokens[i + 1].Kind != Una::TokenKind::Identifier || !IsDeclarationTypeName(token.Text))
+                // 「型名 名前」「型名[] 名前」の並びだけを宣言として扱う（Input::Foo や a.b は対象外）
+                const bool array = i + 2 < tokens.size() && tokens[i + 1].Kind == Una::TokenKind::LBracket &&
+                                   tokens[i + 2].Kind == Una::TokenKind::RBracket;
+                const size_t nameIndex = i + (array ? 3 : 1);
+                const std::string typeName = token.Text + (array ? "[]" : "");
+                if (token.Kind != Una::TokenKind::Identifier || nameIndex >= tokens.size() ||
+                    tokens[nameIndex].Kind != Una::TokenKind::Identifier ||
+                    !(IsDeclarationTypeName(token.Text) || enums.contains(token.Text)))
                 {
                     continue;
                 }
@@ -467,14 +515,14 @@ namespace UnaLanguage
                     continue;
                 }
 
-                const Una::Token& nameToken = tokens[i + 1];
-                const bool hasNext = i + 2 < tokens.size();
-                const Una::TokenKind nextKind = hasNext ? tokens[i + 2].Kind : Una::TokenKind::EndOfFile;
+                const Una::Token& nameToken = tokens[nameIndex];
+                const bool hasNext = nameIndex + 1 < tokens.size();
+                const Una::TokenKind nextKind = hasNext ? tokens[nameIndex + 1].Kind : Una::TokenKind::EndOfFile;
 
                 const bool isFunction = nextKind == Una::TokenKind::LParen && braceDepth == 0 && parenDepth == 0;
                 if (lookup && (nameToken.Text != lookup->Text || isFunction != lookupCall))
                 {
-                    ++i;
+                    i = nameIndex;
                     continue;
                 }
 
@@ -486,20 +534,22 @@ namespace UnaLanguage
 
                 if (isFunction)
                 {
-                    const size_t closeParen = FindMatchingParen(tokens, i + 2);
+                    const size_t closeParen = FindMatchingParen(tokens, nameIndex + 1);
                     declaration.IsFunction = true;
                     declaration.BraceDepth = 0;
                     declaration.ScopeEnd = text.size();
-                    declaration.Parameters = CollectParameterTexts(tokens, i + 2, closeParen);
+                    declaration.Parameters = CollectParameterTexts(tokens, nameIndex + 1, closeParen);
                     declaration.Signature =
-                        token.Text + " " + nameToken.Text + "(" + JoinParameters(declaration.Parameters) + ")";
+                        typeName + " " + nameToken.Text + "(" + JoinParameters(declaration.Parameters) + ")";
                     currentFunction = static_cast<int>(declarations.size());
                     declarations.push_back(std::move(declaration));
-                    ++i;
+                    i = nameIndex;
                     continue;
                 }
 
+                // foreach (float v in values) と for (float v : values) の変数も含む
                 const bool looksLikeVariable = nextKind == Una::TokenKind::Equal ||
+                                               nextKind == Una::TokenKind::Colon || isWord(nameIndex + 1, "in") ||
                                                nextKind == Una::TokenKind::Semicolon ||
                                                nextKind == Una::TokenKind::Comma ||
                                                nextKind == Una::TokenKind::RParen || !hasNext;
@@ -511,9 +561,9 @@ namespace UnaLanguage
                 // 関数の引数（括弧の中）は、その関数本体のスコープに属する
                 declaration.BraceDepth = parenDepth > 0 ? braceDepth + 1 : braceDepth;
                 declaration.ScopeEnd = declaration.BraceDepth == 0 ? text.size() : kNoOffset;
-                declaration.Signature = token.Text + " " + nameToken.Text;
+                declaration.Signature = typeName + " " + nameToken.Text;
                 declarations.push_back(std::move(declaration));
-                ++i;
+                i = nameIndex;
             }
 
             // 閉じていないスコープ（入力途中）は末尾まで見えるものとする
@@ -1242,12 +1292,13 @@ namespace UnaLanguage
                 continue; // ローカル変数・引数はアウトラインに出さない
             }
 
-            const size_t rangeEnd = declaration.IsFunction && declaration.BodyEnd != kNoOffset ? declaration.BodyEnd
-                                                                                                : declaration.NameEnd;
+            const size_t rangeEnd = declaration.BodyEnd != kNoOffset ? declaration.BodyEnd : declaration.NameEnd;
             Json::Value symbol = Json::Value::MakeObject();
             symbol.Set("name", declaration.Name);
             symbol.Set("detail", declaration.Signature);
-            symbol.Set("kind", declaration.IsFunction ? LspSymbolKind::Function : LspSymbolKind::Variable);
+            symbol.Set("kind", declaration.IsEnum       ? LspSymbolKind::Enum
+                               : declaration.IsFunction ? LspSymbolKind::Function
+                                                        : LspSymbolKind::Variable);
             symbol.Set("range", MakeRange(document, declaration.DeclarationStart, rangeEnd));
             symbol.Set("selectionRange", MakeRange(document, declaration.NameStart, declaration.NameEnd));
             symbols.Push(std::move(symbol));

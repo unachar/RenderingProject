@@ -42,6 +42,8 @@ foreach(test language_test blueprint_test editing_test)
   add_test(NAME ${test} COMMAND ${test})
 endforeach()
 
+target_compile_definitions(language_test PRIVATE UNA_LANGUAGE_REFERENCE="${ROOT}/Data/Docs/una/language.md")
+
 # The language server used by the Visual Studio extension, driven over stdio by the Python tests.
 set(SERVER ${ROOT}/tools/UnaLanguage/Server)
 add_executable(una_language_server ${SERVER}/main.cpp ${SERVER}/json.cpp ${SERVER}/unalanguagefeatures.cpp)
