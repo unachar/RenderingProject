@@ -587,8 +587,35 @@ namespace
             {
                 const auto center = XMLoadFloat3(&item.Position);
                 const float radius = item.Particle->Size * item.Scale * 0.5f;
-                const auto horizontal = XMVectorScale(right, radius);
-                const auto vertical = XMVectorScale(up, radius);
+                auto horizontal = XMVectorScale(right, radius);
+                auto vertical = XMVectorScale(up, radius);
+                bool aligned = false;
+                if (item.Particle->Stretch > 1.0f)
+                {
+                    // Lay the sprite along its motion as seen on screen.
+                    auto velocity = XMLoadFloat3(&item.Particle->Velocity);
+                    velocity = item.Emitter->LocalSpace ? XMVector3TransformNormal(velocity, world) : velocity;
+                    const float x = XMVectorGetX(XMVector3Dot(velocity, right));
+                    const float y = XMVectorGetX(XMVector3Dot(velocity, up));
+                    const float length = std::hypot(x, y);
+                    if (length > 1e-5f)
+                    {
+                        const auto along = (right * x + up * y) / length;
+                        const auto across = (right * y - up * x) / length;
+                        vertical = XMVectorScale(along, radius * item.Particle->Stretch);
+                        horizontal = XMVectorScale(across, radius);
+                        aligned = true;
+                    }
+                }
+                if (!aligned && item.Particle->Rotation != 0.0f)
+                {
+                    // Counterclockwise on screen, in degrees.
+                    const float angle = XMConvertToRadians(std::fmod(item.Particle->Rotation, 360.0f));
+                    const float cosine = std::cos(angle), sine = std::sin(angle);
+                    const auto unrotated = horizontal;
+                    horizontal = horizontal * cosine + vertical * sine;
+                    vertical = vertical * cosine - unrotated * sine;
+                }
                 Quad(vertices,
                      {center - horizontal + vertical, center + horizontal + vertical, center - horizontal - vertical,
                       center + horizontal - vertical},

@@ -242,17 +242,6 @@ namespace Niagara
             return true;
         }
 
-        std::string Number(float value)
-        {
-            char buffer[48]{};
-            const int length = snprintf(buffer, sizeof(buffer), "%.9e", static_cast<double>(value));
-            if (length > 0 && length < static_cast<int>(sizeof(buffer)))
-            {
-                return std::string(buffer, static_cast<size_t>(length));
-            }
-            return "0.0";
-        }
-
         void MixHash(uint64_t& hash, const void* data, size_t bytes)
         {
             const auto* raw = static_cast<const unsigned char*>(data);
@@ -315,6 +304,11 @@ namespace Niagara
                         MixHash(hash, &nodeKind, sizeof(nodeKind));
                         MixStringHash(hash, node.Name);
                         MixHash(hash, node.Value.data(), sizeof(node.Value));
+                        // Unconnected pins are baked into the shader too.
+                        for (const float value : node.PinValues)
+                        {
+                            MixHash(hash, &value, sizeof(value));
+                        }
                         MixHash(hash, &node.OutputPin, sizeof(node.OutputPin));
                         const uint64_t inCount = node.InputPins.size();
                         MixHash(hash, &inCount, sizeof(inCount));
@@ -341,12 +335,6 @@ namespace Niagara
             return hash;
         }
 
-        std::string Vector(const std::array<float, 4>& value)
-        {
-            return "float4(" + Number(value[0]) + "," + Number(value[1]) + "," + Number(value[2]) + "," +
-                   Number(value[3]) + ")";
-        }
-
         std::array<float, 4> Values(const System& system, const Module& module)
         {
             for (const auto& parameter : system.Parameters)
@@ -359,163 +347,9 @@ namespace Niagara
             return module.Value;
         }
 
-        std::string Curve(const Module& module, const std::string& fallback)
-        {
-            if (module.Curve.empty())
-            {
-                return fallback;
-            }
-            std::string expression = Vector(module.Curve.back().Value);
-            for (size_t i = module.Curve.size() - 1; i > 0; --i)
-            {
-                const auto& a = module.Curve[i - 1];
-                const auto& b = module.Curve[i];
-                expression = "(t<=" + Number(b.Time) + "?lerp(" + Vector(a.Value) + "," + Vector(b.Value) +
-                             ",saturate((t-" + Number(a.Time) + ")/" + Number(b.Time - a.Time) + ")):" + expression +
-                             ")";
-            }
-            return "(t<=" + Number(module.Curve.front().Time) + "?" + Vector(module.Curve.front().Value) + ":" +
-                   expression + ")";
-        }
-
         std::string Shader(const System& system, const Emitter& emitter, std::string& diagnostic)
         {
-            std::string shader = R"(
-struct Particle { float4 PositionAge; float4 VelocityLifetime; float4 Color; float4 SizeInitialSeed; float4 InitialColor; float4 Impact; float4 ImpactVelocity; float4 Custom; };
-RWStructuredBuffer<Particle> Particles : register(u0);
-StructuredBuffer<float4> NiagaraParameters : register(t0);
-cbuffer Settings : register(b0) { uint Count; float Time; float Dt; uint FirstParticle; };
-[numthreads(64,1,1)] void CS(uint3 id:SV_DispatchThreadID) {
-if(id.x>=Count) return;
-uint particleIndex=FirstParticle+id.x; Particle p=Particles[particleIndex]; p.PositionAge.w+=Dt;
-float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
-)";
-            for (size_t moduleIndex = 0; moduleIndex < emitter.Modules.size(); ++moduleIndex)
-            {
-                const auto& module = emitter.Modules[moduleIndex];
-                if (!module.Enabled)
-                {
-                    continue;
-                }
-                const auto index = system.Parameters.size() + moduleIndex * 2;
-                shader += "{float4 v=NiagaraParameters[" + std::to_string(index) + "];float4 s=NiagaraParameters[" +
-                          std::to_string(index + 1) + "];";
-                switch (module.Kind)
-                {
-                    case ModuleKind::CustomGraph:
-                        if (module.ExecutionStage == Stage::ParticleUpdate)
-                        {
-                            std::string graph;
-                            if (!GenerateGPUGraph(module, system, graph, diagnostic))
-                            {
-                                return {};
-                            }
-                            shader += graph;
-                        }
-                        break;
-                    case ModuleKind::PointAttraction:
-                        shader += "float3 q=v.xyz-p.PositionAge.xyz;float rSq=dot(q,q);"
-                                  "if(rSq>1e-10&&rSq<s.x*s.x){float r=sqrt(rSq);"
-                                  "p.VelocityLifetime.xyz+=q*(v.w*pow(1-r*rcp(s.x),s.y)*Dt*rcp(r));}";
-                        break;
-                    case ModuleKind::VortexForce:
-                        shader += "float3 axis=normalize(v.xyz);float3 q=p.PositionAge.xyz-s.xyz;"
-                                  "q-=axis*dot(q,axis);float rSq=dot(q,q);"
-                                  "if(rSq>1e-10&&rSq<s.w*s.w){float r=sqrt(rSq);"
-                                  "p.VelocityLifetime.xyz+=cross(axis,q)*(v.w*(1-r*rcp(s.w))*Dt*rcp(r));}";
-                        break;
-                    case ModuleKind::LimitVelocity:
-                        shader += "float speedSq=dot(p.VelocityLifetime.xyz,p.VelocityLifetime.xyz);"
-                                  "if(speedSq>v.x*v.x&&speedSq>1e-10)p.VelocityLifetime.xyz*=v.x*rsqrt(speedSq);";
-                        break;
-                    case ModuleKind::RenderRadialWave:
-                        shader += "float3 q=p.PositionAge.xyz-v.xyz;float rSq=dot(q,q);"
-                                  "if(rSq>1e-10&&rSq<s.w*s.w){float r=sqrt(rSq);float phase=(r*s.y-Time*s.x)*6.283185307+s.z;"
-                                  "p.VelocityLifetime.xyz+=q*(sin(phase)*v.w*(1-r*rcp(s.w))*Dt*rcp(r));}";
-                        break;
-                    case ModuleKind::RenderSpeedColor:
-                        shader += "float blend=saturate((length(p.VelocityLifetime.xyz)-v.w)/max(s.w-v.w,1e-5));"
-                                  "p.Color.rgb=p.InitialColor.rgb*lerp(v.rgb,s.rgb,blend);";
-                        break;
-                    case ModuleKind::Gravity:
-                        shader += "p.VelocityLifetime.xyz+=v.xyz*Dt;";
-                        break;
-                    case ModuleKind::Drag:
-                        shader += "p.VelocityLifetime.xyz*=exp(-v.x*Dt);";
-                        break;
-                    case ModuleKind::CurlNoiseForce:
-                        shader +=
-                            "float phase=Time*s.y;"
-                            "float3 q=p.PositionAge.xyz*s.x+phase*float3(1,1.31,0.79);"
-                            "float3 wave=cos(q.yzx+q.zxy);"
-                            "p.VelocityLifetime.xyz+=(wave.zxy-wave.yzx)*v.x*Dt;";
-                        break;
-                    case ModuleKind::Noise:
-                        shader +=
-                            "float seed=p.SizeInitialSeed.z*0.61803399;float3 q=p.PositionAge.xyz*s.x;"
-                            "p.VelocityLifetime.xyz+=sin(float3(q.y+Time+seed,q.z+Time*1.13+seed,q.x+Time*0.91+seed))*v.xyz*Dt;";
-                        break;
-                    case ModuleKind::ColorOverLife:
-                        shader += "p.Color=p.InitialColor*" + Curve(module, "lerp(v,s,t)") + ";";
-                        break;
-                    case ModuleKind::SplineFlow:
-                        shader +=
-                            "float duration=max(v.w,Dt); float progress=saturate(p.PositionAge.w/duration);"
-                            "float3 up=float3(0,s.w,0);"
-                            "float3 pos=lerp(s.xyz,v.xyz,progress)+up*(4*progress*(1-progress));"
-                            "float3 motion=progress<1?(v.xyz-s.xyz+up*(4*(1-2*progress)))/duration:0;"
-                            "p.PositionAge.xyz=pos-motion*Dt; p.VelocityLifetime.xyz=motion;";
-                        break;
-                    case ModuleKind::PulseScale:
-                        shader +=
-                            "float pulse=0.5-0.5*cos(6.283185307*p.PositionAge.w*v.z);"
-                            "p.SizeInitialSeed.x=p.SizeInitialSeed.y*max(0,lerp(v.x,v.y,pulse));";
-                        break;
-                    case ModuleKind::ScaleOverLife:
-                        shader +=
-                            "p.SizeInitialSeed.x=max(0,p.SizeInitialSeed.y*(" + Curve(module, "lerp(v,s,t)") + ").x);";
-                        break;
-                    case ModuleKind::GroundCollision:
-                        shader +=
-                            "if(p.PositionAge.y<v.x){p.PositionAge.y=v.x;if(p.VelocityLifetime.y<0){"
-                            "if(-p.VelocityLifetime.y>p.Impact.w){p.Impact=float4(0,1,0,-p.VelocityLifetime.y);"
-                            "p.ImpactVelocity=p.VelocityLifetime;}p.VelocityLifetime.y=-p.VelocityLifetime.y*v.y;}}";
-                        break;
-                    default:
-                        break;
-                }
-                shader += "}\n";
-            }
-            shader += "p.PositionAge.xyz+=p.VelocityLifetime.xyz*Dt;\n";
-            for (size_t moduleIndex = 0; moduleIndex < emitter.Modules.size(); ++moduleIndex)
-            {
-                const auto& module = emitter.Modules[moduleIndex];
-                if (module.Enabled && module.Kind == ModuleKind::SurfaceSlide)
-                {
-                    const auto index = system.Parameters.size() + moduleIndex * 2;
-                    shader += "{float4 plane=NiagaraParameters[" + std::to_string(index) +
-                              "];float friction=NiagaraParameters[" + std::to_string(index + 1) + "].x;"
-                              "float normalLength=length(plane.xyz);"
-                              "float3 normal=plane.xyz/max(normalLength,1e-5);"
-                              "float distance=dot(normal,p.PositionAge.xyz)-plane.w;"
-                              "float normalSpeed=dot(normal,p.VelocityLifetime.xyz);"
-                              "if(normalLength>=1e-5&&distance<=0&&normalSpeed<=0){p.PositionAge.xyz-=normal*distance;"
-                              "if(-normalSpeed>p.Impact.w){p.Impact=float4(normal,-normalSpeed);p.ImpactVelocity=p.VelocityLifetime;}"
-                              "p.VelocityLifetime.xyz=(p.VelocityLifetime.xyz-normal*normalSpeed)*exp(-friction*Dt);}}\n";
-                }
-                else if (module.Enabled && module.Kind == ModuleKind::GroundCollision)
-                {
-                    const auto index = system.Parameters.size() + moduleIndex * 2;
-                    shader += "{float4 collision=NiagaraParameters[" + std::to_string(index) +
-                              "];"
-                              "if(p.PositionAge.y<collision.x){p.PositionAge.y=collision.x;"
-                              "if(p.VelocityLifetime.y<0){if(-p.VelocityLifetime.y>p.Impact.w){"
-                              "p.Impact=float4(0,1,0,-p.VelocityLifetime.y);p.ImpactVelocity=p.VelocityLifetime;}"
-                              "p.VelocityLifetime.y=-p.VelocityLifetime.y*collision.y;}}}\n";
-                }
-            }
-            shader += "Particles[particleIndex]=p;}";
-            return shader;
+            return GenerateGPUShader(system, emitter, diagnostic);
         }
 
         bool Pipeline(GPUState& gpu, const std::string& shader, ID3D12PipelineState*& pipeline, std::string& diagnostic)
@@ -665,7 +499,8 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
                                   particle.Color,
                                   {particle.Size, particle.InitialSize, float(particle.Id % 10000),
                                    std::bit_cast<float>(static_cast<uint32_t>(particle.Id))},
-                                  particle.InitialColor, {}, {}, {particle.Custom.x, particle.Custom.y, 0, 0}});
+                                  particle.InitialColor, {}, {},
+                                  {particle.Custom.x, particle.Custom.y, particle.Rotation, 0}});
             }
 
             dispatch.UniformOffset = uniforms.size() * sizeof(Uniform);
@@ -785,6 +620,7 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
                 particle.ImpactNormal = {result.Impact.x, result.Impact.y, result.Impact.z};
                 particle.ImpactSpeed = result.Impact.w;
                 particle.Custom = {result.Custom.x, result.Custom.y};
+                particle.Rotation = result.Custom.z;
                 particle.ImpactVelocity = {result.ImpactVelocity.x, result.ImpactVelocity.y, result.ImpactVelocity.z};
                 if (!std::isfinite(particle.Position.x) || !std::isfinite(particle.Position.y) ||
                     !std::isfinite(particle.Position.z) || !std::isfinite(particle.Size) ||

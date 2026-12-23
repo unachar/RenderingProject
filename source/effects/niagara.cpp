@@ -80,6 +80,8 @@ namespace Niagara
                 case ModuleKind::SurfaceSlide:
                 case ModuleKind::SplineFlow:
                 case ModuleKind::ImpactSplitBurst:
+                case ModuleKind::SpriteRotation:
+                case ModuleKind::WindForce:
                     return 4;
                 case ModuleKind::SceneDepthCollision:
                     return 3;
@@ -89,11 +91,27 @@ namespace Niagara
                 case ModuleKind::BoxLocation:
                 case ModuleKind::PulseScale:
                 case ModuleKind::VFXDistanceBudget:
+                case ModuleKind::ShapeLocation:
+                case ModuleKind::KillVolume:
+                case ModuleKind::VelocityStretch:
                     return 3;
                 default:
                     return 1;
             }
         }
+
+        bool ValidOption(float value, int count)
+        {
+            return value >= 0.0f && value < static_cast<float>(count) && std::trunc(value) == value;
+        }
+
+        bool ValidStretch(const Vector& value)
+        {
+            return value[0] >= 0.0f && value[1] >= 1.0f && value[2] >= 0.0f;
+        }
+
+        constexpr const char* StretchError =
+            "Velocity Stretch needs a nonnegative scale and speed and a maximum length of at least 1.";
 
         int AttributeComponents(Attribute attribute)
         {
@@ -115,7 +133,8 @@ namespace Niagara
                 return 4;
             }
             if (name == "Particles.Age" || name == "Particles.NormalizedAge" || name == "Particles.Size" ||
-                name == "Particles.Lifetime" || name == "System.Time")
+                name == "Particles.Lifetime" || name == "Particles.Rotation" || name == "Particles.CustomX" ||
+                name == "Particles.CustomY" || name == "System.Time")
             {
                 return 1;
             }
@@ -128,8 +147,43 @@ namespace Niagara
                    kind == Kind::Vector2Parameter;
         }
 
+        // Nodes that need every input at once instead of one component at a time.
+        // niagaragpugraph.cpp emits the same formulas; tools/effects compares both.
+        bool UtilityNode(Kind kind)
+        {
+            switch (kind)
+            {
+                case Kind::AppendVector:
+                case Kind::ComponentMask:
+                case Kind::Swizzle:
+                case Kind::If:
+                case Kind::StaticSwitch:
+                case Kind::RemapValueRange:
+                case Kind::ConstantBiasScale:
+                case Kind::Posterize:
+                case Kind::SphereMask:
+                case Kind::RotateAboutAxis:
+                case Kind::Noise:
+                case Kind::PingPong:
+                case Kind::LoopPhase:
+                case Kind::SinePulse:
+                case Kind::SteppedTime:
+                case Kind::BlackBody:
+                case Kind::HueShift:
+                case Kind::Desaturation:
+                case Kind::Luminance:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         bool SupportedNode(Kind kind)
         {
+            if (UtilityNode(kind))
+            {
+                return true;
+            }
             if (MaterialGraphMath::IsUnary(kind))
             {
                 return kind != Kind::DDX && kind != Kind::DDY;
@@ -155,6 +209,7 @@ namespace Niagara
                 case Kind::ReflectVector:
                 case Kind::InverseLerp:
                 case Kind::Reroute:
+                case Kind::BreakVector:
                 case Kind::Time:
                 case Kind::Pi:
                 case Kind::Output:
@@ -204,6 +259,9 @@ namespace Niagara
             NormalizedAge,
             Size,
             Lifetime,
+            Rotation,
+            CustomX,
+            CustomY,
             SystemTime,
         };
 
@@ -237,6 +295,18 @@ namespace Niagara
             {
                 return ParticleAttr::Lifetime;
             }
+            if (name == "Particles.Rotation")
+            {
+                return ParticleAttr::Rotation;
+            }
+            if (name == "Particles.CustomX")
+            {
+                return ParticleAttr::CustomX;
+            }
+            if (name == "Particles.CustomY")
+            {
+                return ParticleAttr::CustomY;
+            }
             return ParticleAttr::SystemTime;
         }
 
@@ -258,6 +328,12 @@ namespace Niagara
                     return {particle.Size, 0.0f, 0.0f, 0.0f};
                 case ParticleAttr::Lifetime:
                     return {particle.Lifetime, 0.0f, 0.0f, 0.0f};
+                case ParticleAttr::Rotation:
+                    return {particle.Rotation, 0.0f, 0.0f, 0.0f};
+                case ParticleAttr::CustomX:
+                    return {particle.Custom.x, 0.0f, 0.0f, 0.0f};
+                case ParticleAttr::CustomY:
+                    return {particle.Custom.y, 0.0f, 0.0f, 0.0f};
                 default:
                     return {time, 0.0f, 0.0f, 0.0f};
             }
@@ -273,6 +349,8 @@ namespace Niagara
         {
             int16_t Reg = -1;
             int8_t Component = -1;
+            // An unconnected Time or Position input reads the particle, as the material graph reads the pixel.
+            MaterialGraphMath::SpecialInput Default = MaterialGraphMath::SpecialInput::None;
             GraphValue Constant{};
         };
 
@@ -284,7 +362,7 @@ namespace Niagara
             int32_t ParameterIndex = -1;
             bool EmitterScoped = false;
             ParticleAttr BuiltinInput = ParticleAttr::None;
-            CompiledInput Inputs[4]{};
+            CompiledInput Inputs[5]{};
             uint8_t InputCount = 0;
         };
 
@@ -295,6 +373,154 @@ namespace Niagara
                 return value.Value[0];
             }
             return value.Value[(std::min)(index, value.Count - 1)];
+        }
+
+        // Widen to three components: scalars repeat, Vector2 gets a zero Z.
+        XMFLOAT3 GraphVector3(const GraphValue& value)
+        {
+            if (value.Count == 1)
+            {
+                return {value.Value[0], value.Value[0], value.Value[0]};
+            }
+            return {value.Value[0], value.Value[1], value.Count > 2 ? value.Value[2] : 0.0f};
+        }
+
+        template <class ReadInput> GraphValue EvaluateUtility(const CompiledNode& node, const ReadInput& read)
+        {
+            const auto scalar = [&](int index) { return read(node.Inputs[index]).Value[0]; };
+            const auto color = [](const float* rgb) { return GraphValue{{rgb[0], rgb[1], rgb[2], 0.0f}, 3}; };
+            const auto single = [](float value) { return GraphValue{{value, 0.0f, 0.0f, 0.0f}, 1}; };
+            GraphValue result = read(node.Inputs[0]);
+            const auto each = [&](const auto& operation) {
+                for (int i = 0; i < result.Count; ++i)
+                {
+                    result.Value[i] = operation(result.Value[i]);
+                }
+                return result;
+            };
+            switch (node.NodeKind)
+            {
+                case Kind::AppendVector: {
+                    const GraphValue second = read(node.Inputs[1]);
+                    for (int i = 0; i < second.Count && result.Count < 4; ++i)
+                    {
+                        result.Value[result.Count++] = second.Value[i];
+                    }
+                    return result;
+                }
+                case Kind::ComponentMask: {
+                    GraphValue masked{{}, 0};
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        if (node.DefaultValue[i] > 0.5f)
+                        {
+                            masked.Value[masked.Count++] = result.Value[(std::min)(i, result.Count - 1)];
+                        }
+                    }
+                    return masked.Count ? masked : single(result.Value[0]);
+                }
+                case Kind::Swizzle: {
+                    GraphValue swizzled{{}, 0};
+                    while (swizzled.Count < 4 && node.DefaultValue[swizzled.Count] >= 0.0f)
+                    {
+                        const int source = static_cast<int>(node.DefaultValue[swizzled.Count]);
+                        swizzled.Value[swizzled.Count++] = result.Value[std::clamp(source, 0, result.Count - 1)];
+                    }
+                    return swizzled.Count ? swizzled : single(result.Value[0]);
+                }
+                case Kind::If: {
+                    const float a = result.Value[0], b = scalar(1);
+                    const GraphValue branches[3] = {read(node.Inputs[2]), read(node.Inputs[3]), read(node.Inputs[4])};
+                    const auto& chosen = branches[a > b ? 0 : (a == b ? 1 : 2)];
+                    GraphValue output{{}, (std::max)({branches[0].Count, branches[1].Count, branches[2].Count})};
+                    for (int i = 0; i < output.Count; ++i)
+                    {
+                        output.Value[i] = GraphComponent(chosen, i);
+                    }
+                    return output;
+                }
+                case Kind::StaticSwitch:
+                    return node.DefaultValue[0] > 0.5f ? result : read(node.Inputs[1]);
+                case Kind::RemapValueRange: {
+                    const float low = scalar(1), range = scalar(2) - low, target = scalar(3), span = scalar(4) - target;
+                    return each([=](float x) {
+                        return target + span * (std::abs(range) > 1e-8f ? (x - low) / range : 0.0f);
+                    });
+                }
+                case Kind::ConstantBiasScale: {
+                    const float bias = scalar(1), scale = scalar(2);
+                    return each([=](float x) { return (x + bias) * scale; });
+                }
+                case Kind::Posterize: {
+                    const float steps = (std::max)(scalar(1), 1.0f);
+                    return each([=](float x) { return std::floor(x * steps) / steps; });
+                }
+                case Kind::SphereMask: {
+                    const auto a = GraphVector3(result), b = GraphVector3(read(node.Inputs[1]));
+                    const float x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
+                    return single(MaterialGraphMath::SphereMask(std::sqrt(x * x + y * y + z * z), scalar(2), scalar(3)));
+                }
+                case Kind::RotateAboutAxis: {
+                    // Returns the offset from Position, so add it to the position (same as the material node).
+                    const auto axis3 = GraphVector3(result), pivot3 = GraphVector3(read(node.Inputs[2])),
+                               position3 = GraphVector3(read(node.Inputs[3]));
+                    auto axis = XMLoadFloat3(&axis3);
+                    axis = XMVectorGetX(XMVector3LengthSq(axis)) > 1e-16f ? XMVector3Normalize(axis)
+                                                                          : XMVectorSet(0, 0, 1, 0);
+                    const auto offset = XMLoadFloat3(&position3) - XMLoadFloat3(&pivot3);
+                    const auto across = offset - axis * XMVector3Dot(axis, offset);
+                    const float angle = scalar(1) * XM_2PI;
+                    XMFLOAT3 moved;
+                    XMStoreFloat3(&moved, across * (std::cos(angle) - 1.0f) +
+                                              XMVector3Cross(axis, across) * std::sin(angle));
+                    return {{moved.x, moved.y, moved.z, 0.0f}, 3};
+                }
+                case Kind::Noise: {
+                    const auto position = GraphVector3(result);
+                    const float scale = scalar(1);
+                    return single(MaterialGraphMath::Noise(position.x * scale, position.y * scale, position.z * scale));
+                }
+                case Kind::PingPong: {
+                    const float cycles = result.Value[0];
+                    return single(1.0f - std::abs(2.0f * (cycles - std::floor(cycles)) - 1.0f));
+                }
+                case Kind::LoopPhase:
+                case Kind::SinePulse: {
+                    const float phase =
+                        MaterialGraphMath::Frac(result.Value[0] / (std::max)(scalar(1), 1e-5f) + scalar(2));
+                    return single(node.NodeKind == Kind::LoopPhase ? phase
+                                                                   : 0.5f * (1.0f - std::cos(XM_2PI * phase)));
+                }
+                case Kind::SteppedTime: {
+                    const float interval = (std::max)(scalar(1), 1e-5f);
+                    return single(std::floor(result.Value[0] / interval) * interval);
+                }
+                case Kind::BlackBody: {
+                    float rgb[3];
+                    MaterialGraphMath::BlackBody(result.Value[0], rgb);
+                    return color(rgb);
+                }
+                case Kind::HueShift: {
+                    const auto source = GraphVector3(result);
+                    float hsv[3], rgb[3];
+                    MaterialGraphMath::RgbToHsv(&source.x, hsv);
+                    hsv[0] = MaterialGraphMath::Frac(hsv[0] + scalar(1));
+                    MaterialGraphMath::HsvToRgb(hsv, rgb);
+                    return color(rgb);
+                }
+                case Kind::Desaturation: {
+                    const auto source = GraphVector3(result);
+                    const float gray = source.x * 0.3f + source.y * 0.59f + source.z * 0.11f, fraction = scalar(1);
+                    const float rgb[3] = {std::lerp(source.x, gray, fraction), std::lerp(source.y, gray, fraction),
+                                          std::lerp(source.z, gray, fraction)};
+                    return color(rgb);
+                }
+                default: { // Luminance
+                    const auto source = GraphVector3(result);
+                    const auto& weights = MaterialGraphMath::LuminanceWeights;
+                    return single(source.x * weights[0] + source.y * weights[1] + source.z * weights[2]);
+                }
+            }
         }
 
         int32_t FindParameterIndex(const System& system, const std::string& name)
@@ -361,6 +587,7 @@ namespace Niagara
                             return input;
                         }
                     }
+                    input.Default = MaterialGraphMath::DefaultInput(node.Kind, inputIndex);
                     const auto& definition = MaterialGraph::Definition(node.Kind);
                     if (inputIndex < definition.Inputs.size())
                     {
@@ -399,6 +626,14 @@ namespace Niagara
                                     static_cast<int8_t>(graph.OutputComponent(link->SourcePin));
                             }
                         }
+                    }
+                }
+                else if (UtilityNode(node.Kind))
+                {
+                    instruction.InputCount = static_cast<uint8_t>((std::min)(node.InputPins.size(), size_t(5)));
+                    for (size_t i = 0; i < instruction.InputCount; ++i)
+                    {
+                        instruction.Inputs[i] = resolveInput(i);
                     }
                 }
                 else if (node.Kind == Kind::ReflectVector)
@@ -443,6 +678,14 @@ namespace Niagara
             const auto readInput = [&](const CompiledInput& input) -> GraphValue {
                 if (input.Reg < 0)
                 {
+                    if (input.Default == MaterialGraphMath::SpecialInput::Time)
+                    {
+                        return {{time, 0.0f, 0.0f, 0.0f}, 1};
+                    }
+                    if (input.Default == MaterialGraphMath::SpecialInput::WorldPosition)
+                    {
+                        return {{particle.Position.x, particle.Position.y, particle.Position.z, 0.0f}, 3};
+                    }
                     return input.Constant;
                 }
                 const GraphValue& source = registers[input.Reg];
@@ -508,6 +751,10 @@ namespace Niagara
                 else if (node.NodeKind == Kind::Pi)
                 {
                     result.Value = {3.14159265359f, 0.0f, 0.0f, 0.0f};
+                }
+                else if (UtilityNode(node.NodeKind))
+                {
+                    result = EvaluateUtility(node, readInput);
                 }
                 else if (node.NodeKind == Kind::ReflectVector)
                 {
@@ -680,6 +927,19 @@ namespace Niagara
                 {
                     return fail("Surface Slide needs a nonzero plane normal and nonnegative friction.");
                 }
+                if (module.Kind == ModuleKind::ShapeLocation &&
+                    (value[0] < 0.0f || value[1] < 0.0f || value[2] < 0.0f || value[2] > 360.0f))
+                {
+                    return fail("Shape Location needs nonnegative sizes and an arc within 0..360 degrees.");
+                }
+                if (module.Kind == ModuleKind::WindForce && value[3] < 0.0f)
+                {
+                    return fail("Wind Force needs a nonnegative response.");
+                }
+                if (module.Kind == ModuleKind::VelocityStretch && !ValidStretch(value))
+                {
+                    return fail(StretchError);
+                }
                 if (module.Kind == ModuleKind::VFXDistanceBudget &&
                     (value[0] < 0.0f || value[1] <= value[0] || value[2] < 0.0f || value[2] > 1.0f))
                 {
@@ -786,7 +1046,12 @@ namespace Niagara
                                       "Skeletal Mesh Location",
                                       "Impact Split Burst",
                                       "Scene Depth Collision",
-                                      "Matter Spawn Rate"};
+                                      "Matter Spawn Rate",
+                                      "Shape Location",
+                                      "Sprite Rotation",
+                                      "Wind Force",
+                                      "Kill Volume",
+                                      "Velocity Stretch"};
         static_assert(std::size(names) == static_cast<size_t>(ModuleKind::Count));
         const auto index = static_cast<size_t>(kind);
         return index < std::size(names) ? names[index] : "Unknown";
@@ -833,6 +1098,24 @@ namespace Niagara
                 break;
             case ModuleKind::PulseScale:
                 module.Value = {0.5f, 1.5f, 2, 0};
+                break;
+            case ModuleKind::ShapeLocation:
+                module.Value = {1, 1, 360, 0};     // radius, height or tube radius, arc in degrees
+                module.Secondary = {0, 0, 0, 0};   // SpawnShape, surface only, outward speed
+                break;
+            case ModuleKind::SpriteRotation:
+                module.Value = {0, 360, -90, 90};  // initial angle range, spin range (degrees, degrees/s)
+                break;
+            case ModuleKind::WindForce:
+                module.Value = {3, 0, 0, 1};       // wind velocity, how quickly particles follow it (1/s)
+                module.Secondary = {0.3f, 0.5f, 0, 0}; // gust ratio, gust frequency
+                break;
+            case ModuleKind::KillVolume:
+                module.Value = {0, 0, 0, 0};       // center
+                module.Secondary = {5, 5, 5, static_cast<float>(KillMode::OutsideBox)};
+                break;
+            case ModuleKind::VelocityStretch:
+                module.Value = {0.2f, 4, 0, 0};    // extra length per m/s, maximum length, minimum speed
                 break;
             case ModuleKind::SpawnPerUnit:
                 module.Value[0] = 10;
@@ -1081,7 +1364,7 @@ namespace Niagara
             if (!module.Id || module.Id > MaxIdentity || !ids.insert(module.Id).second ||
                 static_cast<int>(module.Kind) < 0 || module.Kind >= ModuleKind::Count || !Finite(module.Value) ||
                 !Finite(module.Secondary) || module.ParameterName.size() > 256 || module.Curve.size() > 1024 ||
-                static_cast<int>(module.Target) < 0 || static_cast<int>(module.Target) > static_cast<int>(Attribute::CustomY) ||
+                static_cast<int>(module.Target) < 0 || static_cast<int>(module.Target) > static_cast<int>(Attribute::Rotation) ||
                 module.WriteParameter.size() > 256 || static_cast<int>(module.ExecutionStage) < 0 ||
                 static_cast<int>(module.ExecutionStage) > static_cast<int>(Stage::EmitterUpdate))
             {
@@ -1134,6 +1417,34 @@ namespace Niagara
                 (std::hypot(value[0], value[1], value[2]) < 1e-5f || module.Secondary[0] < 0))
             {
                 return fail("Surface Slide needs a nonzero plane normal and nonnegative friction.");
+            }
+            if (module.Kind == ModuleKind::ShapeLocation &&
+                (value[0] < 0 || value[1] < 0 || value[2] < 0 || value[2] > 360 ||
+                 !ValidOption(module.Secondary[0], static_cast<int>(SpawnShape::Count))))
+            {
+                return fail("Shape Location needs a known shape, nonnegative sizes and an arc within 0..360 degrees.");
+            }
+            if (module.Kind == ModuleKind::WindForce && (value[3] < 0 || module.Secondary[1] < 0))
+            {
+                return fail("Wind Force needs a nonnegative response and gust frequency.");
+            }
+            if (module.Kind == ModuleKind::KillVolume)
+            {
+                const auto& size = module.Secondary;
+                if (!ValidOption(size[3], static_cast<int>(KillMode::Count)))
+                {
+                    return fail("Kill Volume has an unknown mode.");
+                }
+                if (static_cast<KillMode>(static_cast<int>(size[3])) == KillMode::BehindPlane
+                        ? std::hypot(size[0], size[1], size[2]) < 1e-5f
+                        : size[0] < 0 || size[1] < 0 || size[2] < 0)
+                {
+                    return fail("Kill Volume needs a nonnegative size, or a nonzero normal for a plane.");
+                }
+            }
+            if (module.Kind == ModuleKind::VelocityStretch && !ValidStretch(value))
+            {
+                return fail(StretchError);
             }
             if (module.Kind == ModuleKind::VFXDistanceBudget &&
                 (value[0] < 0 || value[1] <= value[0] || value[2] < 0 || value[2] > 1))
@@ -1435,6 +1746,9 @@ namespace Niagara
             case Attribute::CustomY:
                 particle.Custom.y = value[0];
                 break;
+            case Attribute::Rotation:
+                particle.Rotation = value[0];
+                break;
             case Attribute::Lifetime:
                 particle.Lifetime = (std::max)(StepSeconds, value[0]);
                 break;
@@ -1566,6 +1880,100 @@ namespace Niagara
         m_TargetStep = m_Step;
     }
 
+    namespace
+    {
+        // Uniform over the volume, or over the outer surface. Every shape stands on the local Y axis.
+        template <class Random>
+        void SpawnInShape(const Module& module, const Vector& value, const Random& random, Particle& particle)
+        {
+            const float radius = (std::max)(value[0], 0.0f), size = (std::max)(value[1], 0.0f);
+            const float angle = XMConvertToRadians(std::clamp(value[2], 0.0f, 360.0f)) * random();
+            const bool surface = module.Secondary[1] > 0.5f;
+            const float along = random();
+            const float depth = surface ? 1.0f : random();
+            const float x = std::cos(angle), z = std::sin(angle);
+            XMFLOAT3 position{}, outward{x, 0.0f, z};
+            switch (static_cast<SpawnShape>(static_cast<int>(module.Secondary[0])))
+            {
+                case SpawnShape::Sphere:
+                case SpawnShape::Hemisphere: {
+                    const bool half = static_cast<int>(module.Secondary[0]) == static_cast<int>(SpawnShape::Hemisphere);
+                    const float y = half ? along : along * 2.0f - 1.0f;
+                    const float ring = std::sqrt((std::max)(0.0f, 1.0f - y * y));
+                    const float r = radius * std::cbrt(depth);
+                    outward = {ring * x, y, ring * z};
+                    position = {outward.x * r, outward.y * r, outward.z * r};
+                    break;
+                }
+                case SpawnShape::Cylinder: {
+                    const float r = radius * std::sqrt(depth);
+                    position = {x * r, (along - 0.5f) * size, z * r};
+                    break;
+                }
+                case SpawnShape::Cone: {
+                    // The tip is at the origin and the open end is at the top.
+                    const float height = surface ? std::sqrt(along) : std::cbrt(along);
+                    const float r = radius * height * std::sqrt(depth);
+                    position = {x * r, height * size, z * r};
+                    const float slope = std::hypot(radius, size);
+                    outward = slope > 1e-6f ? XMFLOAT3{x * size / slope, -radius / slope, z * size / slope} : outward;
+                    break;
+                }
+                case SpawnShape::Torus: {
+                    // The outside of the tube has more room than the inside, so weight it by its radius.
+                    float around = along * XM_2PI, tube = size * std::sqrt(depth);
+                    for (int attempt = 0; attempt < 16; ++attempt)
+                    {
+                        if (random() * (radius + size) <= std::abs(radius + tube * std::cos(around)))
+                        {
+                            break;
+                        }
+                        around = random() * XM_2PI;
+                        tube = surface ? size : size * std::sqrt(random());
+                    }
+                    const float r = radius + tube * std::cos(around);
+                    outward = {x * std::cos(around), std::sin(around), z * std::cos(around)};
+                    position = {x * r, tube * std::sin(around), z * r};
+                    break;
+                }
+                default: {
+                    // Disc: the second size is the width of the ring measured inward from the edge.
+                    const float inner = (std::max)(0.0f, radius - size);
+                    const float r = std::sqrt(std::lerp(inner * inner, radius * radius, depth));
+                    position = {x * r, 0.0f, z * r};
+                    break;
+                }
+            }
+            particle.Position.x += position.x;
+            particle.Position.y += position.y;
+            particle.Position.z += position.z;
+            particle.Velocity.x += outward.x * module.Secondary[2];
+            particle.Velocity.y += outward.y * module.Secondary[2];
+            particle.Velocity.z += outward.z * module.Secondary[2];
+        }
+
+        bool InsideKillVolume(const Module& module, const Vector& center, const XMFLOAT3& position)
+        {
+            const auto& size = module.Secondary;
+            const float x = position.x - center[0], y = position.y - center[1], z = position.z - center[2];
+            const bool box = std::abs(x) <= size[0] && std::abs(y) <= size[1] && std::abs(z) <= size[2];
+            const bool sphere = x * x + y * y + z * z <= size[0] * size[0];
+            switch (static_cast<KillMode>(static_cast<int>(size[3])))
+            {
+                case KillMode::InsideBox:
+                    return box;
+                case KillMode::OutsideBox:
+                    return !box;
+                case KillMode::InsideSphere:
+                    return sphere;
+                case KillMode::OutsideSphere:
+                    return !sphere;
+                default:
+                    return x * size[0] + y * size[1] + z * size[2] < 0.0f;
+            }
+        }
+    }
+
     void Runtime::Spawn(size_t emitterIndex, uint32_t count, const DirectX::XMFLOAT3* eventPosition,
                         const DirectX::XMFLOAT3* worldOffset, const DirectX::XMFLOAT3* eventVelocity)
     {
@@ -1641,6 +2049,15 @@ namespace Niagara
                     particle.Position.x += (random() * 2 - 1) * std::abs(value[0]);
                     particle.Position.y += (random() * 2 - 1) * std::abs(value[1]);
                     particle.Position.z += (random() * 2 - 1) * std::abs(value[2]);
+                }
+                else if (module.Kind == ModuleKind::ShapeLocation)
+                {
+                    SpawnInShape(module, value, random, particle);
+                }
+                else if (module.Kind == ModuleKind::SpriteRotation)
+                {
+                    particle.Rotation = std::lerp(value[0], value[1], random());
+                    particle.RotationRate = std::lerp(value[2], value[3], random());
                 }
                 else if (module.Kind == ModuleKind::ConeVelocity)
                 {
@@ -2006,6 +2423,8 @@ namespace Niagara
             std::vector<PreparedModule> Modules;
             bool Active = false;
             bool HasPostIntegrateCollision = false;
+            // Kill volumes and stretch run after either backend has moved the particle.
+            std::vector<PreparedModule> Final;
         };
 
         std::vector<PreparedEmitter> preparedEmitters(m_System.Emitters.size());
@@ -2014,6 +2433,20 @@ namespace Niagara
             const auto& emitter = m_System.Emitters[ei];
             auto& prepared = preparedEmitters[ei];
             prepared.Active = active(emitter);
+            if (prepared.Active && m_LiveCounts[ei] != 0)
+            {
+                for (size_t mi = 0; mi < emitter.Modules.size(); ++mi)
+                {
+                    const auto& module = emitter.Modules[mi];
+                    if (module.Enabled &&
+                        (module.Kind == ModuleKind::KillVolume || module.Kind == ModuleKind::VelocityStretch))
+                    {
+                        auto& entry = prepared.Final.emplace_back();
+                        entry.ModuleIndex = static_cast<uint16_t>(mi);
+                        entry.Value = Values(module, ei);
+                    }
+                }
+            }
             // Regular spawns have already updated the live counts for this step.
             if (!prepared.Active || emitter.Simulation != Backend::CPU || m_LiveCounts[ei] == 0)
             {
@@ -2046,6 +2479,10 @@ namespace Niagara
                     case ModuleKind::DeathEventSpawn:
                     case ModuleKind::ImpactSplitBurst:
                     case ModuleKind::SceneDepthCollision:
+                    case ModuleKind::ShapeLocation:
+                    case ModuleKind::SpriteRotation:
+                    case ModuleKind::KillVolume:
+                    case ModuleKind::VelocityStretch:
                         continue;
                     default:
                         break;
@@ -2056,6 +2493,10 @@ namespace Niagara
                 if (module.Kind == ModuleKind::Drag)
                 {
                     entry.DragDamping = std::exp(-entry.Value[0] * StepSeconds);
+                }
+                else if (module.Kind == ModuleKind::WindForce)
+                {
+                    entry.DragDamping = std::exp(-entry.Value[3] * StepSeconds);
                 }
                 else if (module.Kind == ModuleKind::VortexForce)
                 {
@@ -2249,6 +2690,17 @@ namespace Niagara
                             particle.Velocity.z *= pre.DragDamping;
                             break;
                         }
+                        case ModuleKind::WindForce: {
+                            const float seed = float(particle.Id % 10000) * 0.61803399f;
+                            const float gust =
+                                1.0f + module.Secondary[0] *
+                                           std::sin(currentTime * module.Secondary[1] * XM_2PI + seed);
+                            const float follow = pre.DragDamping;
+                            particle.Velocity.x = std::lerp(value[0] * gust, particle.Velocity.x, follow);
+                            particle.Velocity.y = std::lerp(value[1] * gust, particle.Velocity.y, follow);
+                            particle.Velocity.z = std::lerp(value[2] * gust, particle.Velocity.z, follow);
+                            break;
+                        }
                         case ModuleKind::CurlNoiseForce: {
                             // Curl of a periodic vector potential, normalized by its spatial frequency.
                             const float frequency = module.Secondary[0];
@@ -2359,7 +2811,8 @@ namespace Niagara
                             const auto velocity = XMLoadFloat3(&particle.Velocity);
                             const float distance = XMVectorGetX(XMVector3Dot(normal, position)) - value[3];
                             const float normalSpeed = XMVectorGetX(XMVector3Dot(normal, velocity));
-                            if (distance <= 0.0f && normalSpeed <= 0.0f)
+                            // The margin keeps friction acting on a resting particle despite rounding.
+                            if (distance <= 1e-5f && normalSpeed <= 1e-5f)
                             {
                                 if (-normalSpeed > particle.ImpactSpeed)
                                 {
@@ -2399,6 +2852,21 @@ namespace Niagara
                 const auto& collision = depthCollisions[emitterIndex];
                 CollideSceneDepth(particle, *m_SceneDepth, XMLoadFloat4x4(&collision.World),
                                   XMLoadFloat4x4(&collision.Inverse), collision.Settings);
+            }
+            particle.Rotation += particle.RotationRate * StepSeconds;
+            for (const auto& entry : prepared.Final)
+            {
+                const auto& module = emitter.Modules[entry.ModuleIndex];
+                if (module.Kind == ModuleKind::VelocityStretch)
+                {
+                    const float speed = XMVectorGetX(XMVector3Length(XMLoadFloat3(&particle.Velocity)));
+                    particle.Stretch = std::clamp(1.0f + (speed - entry.Value[2]) * entry.Value[0], 1.0f,
+                                                  (std::max)(entry.Value[1], 1.0f));
+                }
+                else if (InsideKillVolume(module, entry.Value, particle.Position))
+                {
+                    particle.Age = (std::max)(particle.Age, particle.Lifetime); // Death events still fire.
+                }
             }
             if (particle.ImpactSpeed > 0)
             {

@@ -68,6 +68,11 @@ namespace Niagara
         ImpactSplitBurst,
         SceneDepthCollision,
         MatterSpawnRate,
+        ShapeLocation,
+        SpriteRotation,
+        WindForce,
+        KillVolume,
+        VelocityStretch,
         Count
     };
     enum class Attribute
@@ -78,7 +83,31 @@ namespace Niagara
         Size,
         Lifetime,
         CustomX,
-        CustomY
+        CustomY,
+        Rotation
+    };
+
+    // Shape Location: Secondary[0]
+    enum class SpawnShape
+    {
+        Sphere,
+        Hemisphere,
+        Cylinder,
+        Cone,
+        Torus,
+        Disc,
+        Count
+    };
+
+    // Kill Volume: Secondary[3]
+    enum class KillMode
+    {
+        InsideBox,
+        OutsideBox,
+        InsideSphere,
+        OutsideSphere,
+        BehindPlane,
+        Count
     };
     enum class Stage
     {
@@ -159,6 +188,8 @@ namespace Niagara
         uint64_t EmitterId = 0, Id = 0;
         float InitialSize = 0.1f;
         DirectX::XMFLOAT4 InitialColor{1, 1, 1, 1};
+        float Rotation = 0, RotationRate = 0; // Degrees and degrees per second in the sprite plane.
+        float Stretch = 1;                    // Sprite length along its motion, relative to Size.
     };
 
     struct SpawnTriangle

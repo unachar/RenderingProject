@@ -227,6 +227,26 @@ namespace
                     size = module.Secondary[1];
                     spawnRadius = std::abs(module.Secondary[2]);
                 }
+                else if (module.Kind == Niagara::ModuleKind::ShapeLocation)
+                {
+                    spawnRadius += std::abs(value[0]) + std::abs(value[1]);
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        randomVelocity[axis] += std::abs(module.Secondary[2]);
+                    }
+                }
+                else if (module.Kind == Niagara::ModuleKind::WindForce)
+                {
+                    const float gust = 1.0f + std::abs(module.Secondary[0]);
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        randomVelocity[axis] += std::abs(value[axis]) * gust;
+                    }
+                }
+                else if (module.Kind == Niagara::ModuleKind::VelocityStretch)
+                {
+                    sizeScale = (std::max)(sizeScale, std::abs(value[1]));
+                }
                 else if (module.Kind == Niagara::ModuleKind::Velocity)
                 {
                     for (int axis = 0; axis < 3; ++axis)
@@ -311,7 +331,7 @@ namespace
             {
                 position = XMVector3TransformCoord(position, world);
             }
-            result.Include(position, std::abs(particle.Size) * (emitter->LocalSpace ? worldScale : 1.0f));
+            result.Include(position, std::abs(particle.Size) * particle.Stretch * (emitter->LocalSpace ? worldScale : 1.0f));
         }
         return result;
     }
