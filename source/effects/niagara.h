@@ -305,6 +305,28 @@ namespace Niagara
     bool Save(const std::filesystem::path& path, const System& system, std::string& diagnostic);
     const char* ModuleName(ModuleKind kind);
     bool SupportsGraphNode(MaterialNodeKind kind);
+
+    struct GraphNodeValue
+    {
+        std::array<float, 4> Value{};
+        int Components = 0;
+    };
+
+    // The value of every node of a custom graph for one particle, for display in the editor.
+    std::unordered_map<uint64_t, GraphNodeValue> InspectGraph(const Module& module, const System& system,
+                                                              const Particle& particle, float time);
+
+    // Problems that belong to one node of a custom graph. Validate() reports only the first problem it finds.
+    std::vector<MaterialGraphDiagnostic> DiagnoseGraph(const Module& module, const System& system);
+
+    // Built-in names that parameter nodes can read, with their component counts.
+    struct BuiltinInput
+    {
+        const char* Name;
+        int Components;
+        const char* Description;
+    };
+    std::span<const BuiltinInput> BuiltinInputs();
     Module MakeModule(ModuleKind kind);
     uint64_t NextId(const System& system);
 }

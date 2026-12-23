@@ -52,3 +52,25 @@ enable_testing()
 add_executable(niagara_test niagara_test.cpp vulkanbackend.cpp)
 target_link_libraries(niagara_test PRIVATE effects effects_support)
 add_test(NAME niagara_test COMMAND niagara_test ${CMAKE_BINARY_DIR}/shaders)
+
+# The Niagara module graph editor, drawn offscreen and driven by synthetic input.
+set(EDITOR ${ROOT}/source/editor)
+set(IMGUI ${ROOT}/External/ImGUI)
+set(NODE_EDITOR ${ROOT}/External/imgui-node-editor)
+file(GLOB VECTOR_ICONS ${EDITOR}/vectoricons.cpp)
+add_executable(niagara_ui_test niagara_ui_test.cpp vulkanbackend.cpp ${EDITOR}/niagaragraph.cpp ${VECTOR_ICONS}
+  ${GEO}/previewrenderer.cpp ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
+  ${NODE_EDITOR}/imgui_node_editor.cpp ${NODE_EDITOR}/imgui_node_editor_api.cpp ${NODE_EDITOR}/imgui_canvas.cpp
+  ${NODE_EDITOR}/crude_json.cpp)
+target_include_directories(niagara_ui_test PRIVATE ${EDITOR} ${IMGUI})
+target_compile_definitions(niagara_ui_test PRIVATE GEO_TOOL_IMGUI)
+target_compile_options(niagara_ui_test PRIVATE -w -O1 -g0)
+target_link_libraries(niagara_ui_test PRIVATE effects effects_support)
+file(GLOB PREVIEW_SHADERS ${GEO}/*.hlsl ${ROOT}/shader/hlsl/GeometryNodes*)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/spv/stamp
+  COMMAND python3 ${GEO}/compile_shaders.py ${CMAKE_BINARY_DIR}/spv
+  COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/spv/stamp
+  DEPENDS ${PREVIEW_SHADERS} ${GEO}/compile_shaders.py)
+add_custom_target(effects_preview_shaders DEPENDS ${CMAKE_BINARY_DIR}/spv/stamp)
+add_dependencies(niagara_ui_test effects_preview_shaders)
+add_test(NAME niagara_ui_test COMMAND niagara_ui_test ${CMAKE_BINARY_DIR}/spv)

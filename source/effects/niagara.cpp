@@ -122,21 +122,27 @@ namespace Niagara
             return attribute == Attribute::Color ? 4 : 1;
         }
 
+        constexpr BuiltinInput Builtins[] = {
+            {"Particles.Position", 3, "粒子の位置"},
+            {"Particles.Velocity", 3, "粒子の速度 (m/s)"},
+            {"Particles.Color", 4, "粒子の色"},
+            {"Particles.Age", 1, "生まれてからの時間 (秒)"},
+            {"Particles.NormalizedAge", 1, "寿命に対する割合 (0〜1)"},
+            {"Particles.Size", 1, "粒子の大きさ (m)"},
+            {"Particles.Lifetime", 1, "粒子の寿命 (秒)"},
+            {"Particles.Rotation", 1, "スプライトの回転 (度)"},
+            {"Particles.CustomX", 1, "自由に使える値 X"},
+            {"Particles.CustomY", 1, "自由に使える値 Y"},
+            {"System.Time", 1, "システムの時刻 (秒)"}};
+
         int ParticleInputComponents(const std::string& name)
         {
-            if (name == "Particles.Position" || name == "Particles.Velocity")
+            for (const auto& input : Builtins)
             {
-                return 3;
-            }
-            if (name == "Particles.Color")
-            {
-                return 4;
-            }
-            if (name == "Particles.Age" || name == "Particles.NormalizedAge" || name == "Particles.Size" ||
-                name == "Particles.Lifetime" || name == "Particles.Rotation" || name == "Particles.CustomX" ||
-                name == "Particles.CustomY" || name == "System.Time")
-            {
-                return 1;
+                if (name == input.Name)
+                {
+                    return input.Components;
+                }
             }
             return 0;
         }
@@ -546,7 +552,9 @@ namespace Niagara
 
     namespace
     {
-        std::shared_ptr<Runtime::CompiledGraph> BuildCompiledGraph(const Module& module, const System& system)
+        // `everyNode`, when given, receives the register of all nodes, including those the output does not use.
+        std::shared_ptr<Runtime::CompiledGraph> BuildCompiledGraph(const Module& module, const System& system,
+                                                                   std::unordered_map<uint64_t, int16_t>* everyNode = nullptr)
         {
             auto compiled = std::make_shared<Runtime::CompiledGraph>();
             const auto& graph = module.Graph;
@@ -662,14 +670,26 @@ namespace Niagara
                 compiled->OutputReg = visitNode(*outputNode, 0);
                 compiled->OutputComponent = static_cast<int8_t>(graph.OutputComponent(module.OutputPin));
             }
+            if (everyNode)
+            {
+                for (const auto& node : graph.Nodes)
+                {
+                    if (node.Kind != Kind::Output && node.Kind != Kind::Group && SupportedNode(node.Kind))
+                    {
+                        visitNode(node, 0);
+                    }
+                }
+                *everyNode = std::move(nodeToReg);
+            }
             return compiled;
         }
 
         GraphValue EvaluateCompiledGraph(const Runtime::CompiledGraph& compiled, const System& system,
                                          const Particle& particle, float time,
-                                         const std::vector<Parameter>* emitterParameters)
+                                         const std::vector<Parameter>* emitterParameters,
+                                         std::vector<GraphValue>* inspected = nullptr)
         {
-            if (compiled.OutputReg < 0 || compiled.Nodes.empty())
+            if ((compiled.OutputReg < 0 && !inspected) || compiled.Nodes.empty())
             {
                 return {};
             }
@@ -870,6 +890,11 @@ namespace Niagara
                 registers[nodeIndex] = result;
             }
 
+            if (inspected)
+            {
+                inspected->assign(registers, registers + compiled.Nodes.size());
+                return {};
+            }
             const GraphValue& output = registers[compiled.OutputReg];
             if (compiled.OutputComponent >= 0)
             {
@@ -1012,6 +1037,117 @@ namespace Niagara
     bool SupportsGraphNode(MaterialNodeKind kind)
     {
         return SupportedNode(kind);
+    }
+
+    std::span<const BuiltinInput> BuiltinInputs()
+    {
+        return Builtins;
+    }
+
+    std::unordered_map<uint64_t, GraphNodeValue> InspectGraph(const Module& module, const System& system,
+                                                              const Particle& particle, float time)
+    {
+        std::unordered_map<uint64_t, int16_t> registers;
+        const auto compiled = BuildCompiledGraph(module, system, &registers);
+        std::vector<GraphValue> values;
+        EvaluateCompiledGraph(*compiled, system, particle, time, nullptr, &values);
+        std::unordered_map<uint64_t, GraphNodeValue> result;
+        for (const auto& [node, index] : registers)
+        {
+            if (index >= 0 && static_cast<size_t>(index) < values.size())
+            {
+                result[node] = {values[index].Value, values[index].Count};
+            }
+        }
+        return result;
+    }
+
+    std::vector<MaterialGraphDiagnostic> DiagnoseGraph(const Module& module, const System& system)
+    {
+        std::vector<MaterialGraphDiagnostic> result;
+        const auto& graph = module.Graph;
+        std::unordered_set<uint64_t> used;
+        const auto* output = graph.FindPinNode(module.OutputPin);
+        std::vector<const MaterialGraphNode*> pending;
+        if (output && output->OwnsOutput(module.OutputPin))
+        {
+            pending.push_back(output);
+        }
+        while (!pending.empty())
+        {
+            const auto* node = pending.back();
+            pending.pop_back();
+            if (!used.insert(node->Id).second)
+            {
+                continue;
+            }
+            for (const auto pin : node->InputPins)
+            {
+                const auto* link = graph.InputLink(pin);
+                if (const auto* source = link ? graph.FindPinNode(link->SourcePin) : nullptr)
+                {
+                    pending.push_back(source);
+                }
+            }
+        }
+        const bool lifecycle = module.ExecutionStage >= Stage::SystemSpawn;
+        const bool systemStage = module.ExecutionStage == Stage::SystemSpawn || module.ExecutionStage == Stage::SystemUpdate;
+        if (output)
+        {
+            const auto* target = lifecycle ? FindParameter(system, module.WriteParameter) : nullptr;
+            const int expected = !lifecycle ? AttributeComponents(module.Target) : target ? Components(target->Type) : 0;
+            const int actual = static_cast<int>(graph.PinOutputType(module.OutputPin));
+            if (expected && actual != expected)
+            {
+                result.push_back({output->Id, true,
+                                  "書き込み先は " + std::to_string(expected) + " 成分ですが、この出力は " +
+                                      std::to_string(actual) + " 成分です"});
+            }
+        }
+        for (const auto& node : graph.Nodes)
+        {
+            if (node.Kind == Kind::Output || node.Kind == Kind::Group)
+            {
+                continue;
+            }
+            if (!SupportedNode(node.Kind))
+            {
+                result.push_back({node.Id, true, "Niagara では使えないノードです"});
+                continue;
+            }
+            if (ParameterNode(node.Kind))
+            {
+                const auto* parameter = FindParameter(system, node.Name);
+                const int components = parameter ? Components(parameter->Type) : ParticleInputComponents(node.Name);
+                if (!components)
+                {
+                    result.push_back({node.Id, true, "パラメーター「" + node.Name + "」がありません"});
+                    continue;
+                }
+                if (components != static_cast<int>(graph.ResolveOutputType(node.Id)))
+                {
+                    result.push_back({node.Id, true, "「" + node.Name + "」は " + std::to_string(components) +
+                                                         " 成分です。成分数の合うパラメーターノードを使ってください"});
+                    continue;
+                }
+                if (systemStage && parameter && parameter->Scope == ParameterScope::Emitter)
+                {
+                    result.push_back({node.Id, true, "システムの段階では、エミッターのパラメーターを読めません"});
+                    continue;
+                }
+            }
+            if (lifecycle && (node.Kind == Kind::WorldPosition || node.Kind == Kind::PerInstanceRandom ||
+                              (ParameterNode(node.Kind) && node.Name.starts_with("Particles."))))
+            {
+                result.push_back({node.Id, true, "この段階には粒子が無いため、粒子の値は読めません"});
+                continue;
+            }
+            if (output && !used.contains(node.Id))
+            {
+                result.push_back({node.Id, false, "出力につながっていないため、結果に影響しません"});
+            }
+        }
+        return result;
     }
 
     const char* ModuleName(ModuleKind kind)

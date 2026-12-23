@@ -2086,6 +2086,14 @@ namespace
             ImGui::PopFont();
         }
         Nodes::Group(ImVec2(node.Width, node.Height));
+        // 端をドラッグして変えた大きさを保存する（配置前の最初のフレームは node の値のまま）
+        const ImVec2 groupSize = ImGui::GetItemRectSize();
+        if (std::fabs(groupSize.x - node.Width) > 1.0f || std::fabs(groupSize.y - node.Height) > 1.0f)
+        {
+            node.Width = groupSize.x;
+            node.Height = groupSize.y;
+            MarkChanged();
+        }
         ImGui::PopID();
         Nodes::EndNode();
         Nodes::PopStyleColor(4);

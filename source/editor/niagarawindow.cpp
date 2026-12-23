@@ -105,7 +105,7 @@ namespace
         bool PendingClose = false, PendingNew = false, ConfirmSwitch = false;
         bool ShowGrid = true, Snap = true, RuntimeDirty = false, GraphView = false;
         // レイアウト：左（プレビュー / パラメーター）、右（選択）、下段（タイムライン）の表示。最大化でグラフだけにする
-        bool ShowLeft = true, ShowRight = true, ShowBottom = true, Maximized = false, ShowMinimap = true;
+        bool ShowLeft = true, ShowRight = true, ShowBottom = true, Maximized = false, ShowMinimap = true, ShowGraphValues = true;
         bool SelectOverviewTab = false; // パンくずリストから「システム概要」へ戻る
         float Yaw = 0.5f, Pitch = 0.25f, Distance = 8.0f, Speed = 1.0f;
         DirectX::XMFLOAT3 Target{0, 1, 0};
@@ -765,7 +765,8 @@ namespace
         }
         if (module.Kind == ModuleKind::Initialize || module.Kind == ModuleKind::Velocity ||
             module.Kind == ModuleKind::ConeVelocity || module.Kind == ModuleKind::BoxLocation ||
-            module.Kind == ModuleKind::StaticMeshLocation || module.Kind == ModuleKind::SkeletalMeshLocation)
+            module.Kind == ModuleKind::StaticMeshLocation || module.Kind == ModuleKind::SkeletalMeshLocation ||
+            module.Kind == ModuleKind::ShapeLocation || module.Kind == ModuleKind::SpriteRotation)
         {
             return Stage::ParticleSpawn;
         }
@@ -788,6 +789,108 @@ namespace
                 return IM_COL32(64, 112, 76, 255);
         }
         return IM_COL32(70, 70, 70, 255);
+    }
+
+    const char* ModuleDescription(ModuleKind kind)
+    {
+        switch (kind)
+        {
+            case ModuleKind::SpawnRate: return "毎秒一定の数の粒子を発生させます";
+            case ModuleKind::Burst: return "決めた時刻にまとめて発生させます";
+            case ModuleKind::Initialize: return "寿命・大きさ・色・発生半径の初期値";
+            case ModuleKind::Velocity: return "初速とランダム幅";
+            case ModuleKind::Gravity: return "一定の加速度をかけます";
+            case ModuleKind::Drag: return "空気抵抗で減速させます";
+            case ModuleKind::ColorOverLife: return "寿命に沿って色を変えます（カーブ可）";
+            case ModuleKind::ScaleOverLife: return "寿命に沿って大きさを変えます（カーブ可）";
+            case ModuleKind::Noise: return "軸ごとの揺らぎを加えます";
+            case ModuleKind::GroundCollision: return "水平な地面で跳ね返します";
+            case ModuleKind::DeathEventSpawn: return "消えたとき、別のエミッターから発生させます";
+            case ModuleKind::CustomGraph: return "ノードで自由に計算して、粒子の属性へ書き込みます";
+            case ModuleKind::ConeVelocity: return "円錐の範囲へ初速を加えます";
+            case ModuleKind::PointAttraction: return "1 点へ引き寄せます（負の値で反発）";
+            case ModuleKind::VortexForce: return "軸のまわりに渦を作ります";
+            case ModuleKind::LimitVelocity: return "速度の上限を決めます";
+            case ModuleKind::RenderRadialWave: return "中心から広がる波で押し引きします";
+            case ModuleKind::RenderSpeedColor: return "速度に応じて色を変えます";
+            case ModuleKind::CurlNoiseForce: return "煙のように渦巻く、発散しない揺らぎ";
+            case ModuleKind::BoxLocation: return "箱の中から発生させます";
+            case ModuleKind::SpawnPerUnit: return "移動した距離に応じて発生させます（軌跡向け）";
+            case ModuleKind::BeatBurst: return "拍の強さで発生させます";
+            case ModuleKind::PulseScale: return "大きさを周期的に変えます";
+            case ModuleKind::VFXDistanceBudget: return "カメラから遠いほど発生数を減らします";
+            case ModuleKind::SurfaceSlide: return "平面に沿って滑らせます";
+            case ModuleKind::SplineFlow: return "始点から終点へ弧を描いて動かします";
+            case ModuleKind::StaticMeshLocation: return "静的モデルの表面から発生させます";
+            case ModuleKind::SkeletalMeshLocation: return "ボーンの位置から発生させます";
+            case ModuleKind::ImpactSplitBurst: return "衝突したとき、火花と破片を発生させます";
+            case ModuleKind::SceneDepthCollision: return "画面の深度を使って、シーンと衝突させます";
+            case ModuleKind::MatterSpawnRate: return "物質シミュレーションの状態で発生数を変えます";
+            case ModuleKind::ShapeLocation: return "球・円柱・円錐・トーラス・円盤から発生させます";
+            case ModuleKind::SpriteRotation: return "スプライトの初期の角度と回転速度";
+            case ModuleKind::WindForce: return "風の速度へ近づけます。突風も付けられます";
+            case ModuleKind::KillVolume: return "範囲に入った（出た）粒子を消します";
+            case ModuleKind::VelocityStretch: return "スプライトを進む向きへ速度に応じて伸ばします（火花・雨）";
+            default: return "";
+        }
+    }
+
+    // 段階ごとに分けた一覧。検索は英語名と説明のどちらでもできる
+    bool ModulePalette(bool systemOnly, ModuleKind& chosen)
+    {
+        static char search[64]{};
+        if (ImGui::IsWindowAppearing())
+        {
+            search[0] = '\0';
+            ImGui::SetKeyboardFocusHere();
+        }
+        ImGui::SetNextItemWidth(360.0f);
+        const bool enter = ImGui::InputTextWithHint("##ModuleSearch", "モジュールを検索", search, sizeof(search),
+                                                    ImGuiInputTextFlags_EnterReturnsTrue);
+        const ImGuiTextFilter filter(search);
+        bool any = false;
+        ImGui::BeginChild("ModuleChoices", {520.0f, 420.0f});
+        for (const auto stage : {Stage::EmitterUpdate, Stage::ParticleSpawn, Stage::ParticleUpdate})
+        {
+            bool heading = false;
+            for (int kind = 0; kind < static_cast<int>(ModuleKind::Count); ++kind)
+            {
+                const auto candidate = static_cast<ModuleKind>(kind);
+                Module probe;
+                probe.Kind = candidate;
+                if ((systemOnly && candidate != ModuleKind::CustomGraph) || ModuleStage(probe) != stage ||
+                    !(filter.PassFilter(ModuleName(candidate)) || filter.PassFilter(ModuleDescription(candidate))))
+                {
+                    continue;
+                }
+                if (!heading)
+                {
+                    ImGui::SeparatorText(StageName(stage));
+                    heading = true;
+                }
+                ImGui::PushID(kind);
+                const bool picked = ImGui::Selectable("##Module", false, ImGuiSelectableFlags_AllowOverlap);
+                ImGui::SameLine();
+                ImGui::TextUnformatted(ModuleName(candidate));
+                ImGui::SameLine(190.0f);
+                ImGui::TextDisabled("%s", ModuleDescription(candidate));
+                ImGui::PopID();
+                if (picked || (enter && !any))
+                {
+                    chosen = candidate;
+                    ImGui::EndChild();
+                    ImGui::CloseCurrentPopup();
+                    return true;
+                }
+                any = true;
+            }
+        }
+        if (!any)
+        {
+            ImGui::TextDisabled("見つかりません");
+        }
+        ImGui::EndChild();
+        return false;
     }
 
     // ドラッグ＆ドロップで並べ替える。ドロップした行の位置へ移す（同じ一覧の中だけ）
@@ -1306,6 +1409,42 @@ namespace
                 changed |= ImGui::DragFloat("速度のランダム幅", &module.Secondary[1], 0.05f, 0, 10000, "%.2f",
                                             ImGuiSliderFlags_AlwaysClamp);
                 break;
+            case ModuleKind::ShapeLocation: {
+                int shape = static_cast<int>(module.Secondary[0]);
+                if (ImGui::Combo("形", &shape, "球\0半球\0円柱\0円錐\0トーラス\0円盤\0"))
+                {
+                    module.Secondary[0] = static_cast<float>(shape);
+                    changed = true;
+                }
+                const auto selected = static_cast<SpawnShape>(shape);
+                changed |= ImGui::DragFloat("半径 (m)", &module.Value[0], 0.01f, 0, 10000, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                if (selected != SpawnShape::Sphere && selected != SpawnShape::Hemisphere)
+                {
+                    changed |= ImGui::DragFloat(selected == SpawnShape::Torus  ? "管の半径 (m)"
+                                                : selected == SpawnShape::Disc ? "帯の幅 (m)"
+                                                                               : "高さ (m)",
+                                                &module.Value[1], 0.01f, 0, 10000, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                }
+                changed |= ImGui::DragFloat("角度の範囲 (度)", &module.Value[2], 1.0f, 0, 360, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+                break;
+            }
+            case ModuleKind::SpriteRotation:
+                changed |= ImGui::DragFloatRange2("初期の角度 (度)", &module.Value[0], &module.Value[1], 1.0f, -3600, 3600, "%.0f");
+                changed |= ImGui::DragFloatRange2("回転速度 (度/秒)", &module.Value[2], &module.Value[3], 1.0f, -36000, 36000, "%.0f");
+                ImGui::TextWrapped("範囲の中からランダムに選びます。スプライトだけに効き、Velocity Stretch で伸びている間は進む向きを優先します。");
+                break;
+            case ModuleKind::WindForce:
+                changed |= ImGui::DragFloat3("風の速度 (m/s)", module.Value.data(), 0.05f);
+                changed |= ImGui::DragFloat("追従の速さ (1/秒)", &module.Value[3], 0.01f, 0, 1000, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                break;
+            case ModuleKind::KillVolume:
+                changed |= ImGui::DragFloat3("中心", module.Value.data(), 0.05f);
+                break;
+            case ModuleKind::VelocityStretch:
+                changed |= ImGui::DragFloat("1 m/s あたりの伸び", &module.Value[0], 0.005f, 0, 100, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("最大の長さ (倍)", &module.Value[1], 0.05f, 1, 1000, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("伸び始める速度 (m/s)", &module.Value[2], 0.05f, 0, 10000, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                break;
             case ModuleKind::PointAttraction:
                 changed |= ImGui::DragFloat3("中心", module.Value.data(), 0.05f);
                 changed |= ImGui::DragFloat("吸引加速度 (m/s²)", &module.Value[3], 0.05f);
@@ -1393,7 +1532,7 @@ namespace
             case ModuleKind::CustomGraph: {
                 int attribute = static_cast<int>(module.Target);
                 if (module.ExecutionStage <= Stage::ParticleUpdate &&
-                    ImGui::Combo("書き込み属性", &attribute, "Position\0Velocity\0Color\0Size\0Lifetime\0Custom X\0Custom Y\0"))
+                    ImGui::Combo("書き込み属性", &attribute, "Position\0Velocity\0Color\0Size\0Lifetime\0Custom X\0Custom Y\0Rotation (度)\0"))
                 {
                     module.Target = static_cast<Attribute>(attribute);
                     changed = true;
@@ -1568,6 +1707,52 @@ namespace
                 break;
         }
         ImGui::EndDisabled();
+        // パラメーターで置き換わるのは Value だけなので、Secondary の設定はいつでも編集できる
+        if (module.Kind == ModuleKind::ShapeLocation)
+        {
+            bool surface = module.Secondary[1] > 0.5f;
+            if (ImGui::Checkbox("表面だけから発生", &surface))
+            {
+                module.Secondary[1] = surface ? 1.0f : 0.0f;
+                changed = true;
+            }
+            changed |= ImGui::DragFloat("外向きの初速 (m/s)", &module.Secondary[2], 0.05f);
+            ImGui::TextWrapped("発生位置へ加算します。外向きの初速は、速度を設定するモジュールより後に置くと残ります。");
+        }
+        else if (module.Kind == ModuleKind::WindForce)
+        {
+            changed |= ImGui::SliderFloat("突風の強さ", &module.Secondary[0], 0.0f, 2.0f);
+            changed |= ImGui::DragFloat("突風の周波数 (Hz)", &module.Secondary[1], 0.01f, 0, 100, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        }
+        else if (module.Kind == ModuleKind::KillVolume)
+        {
+            int mode = static_cast<int>(module.Secondary[3]);
+            if (ImGui::Combo("消す範囲", &mode, "箱の中\0箱の外\0球の中\0球の外\0平面の裏側\0"))
+            {
+                // 平面の法線と大きさは同じ場所を使うので、切り替えたら使える値にする
+                const bool plane = mode == static_cast<int>(KillMode::BehindPlane);
+                if (plane != (static_cast<int>(module.Secondary[3]) == static_cast<int>(KillMode::BehindPlane)))
+                {
+                    module.Secondary = plane ? std::array<float, 4>{0, 1, 0, 0} : std::array<float, 4>{5, 5, 5, 0};
+                }
+                module.Secondary[3] = static_cast<float>(mode);
+                changed = true;
+            }
+            switch (static_cast<KillMode>(mode))
+            {
+                case KillMode::InsideSphere:
+                case KillMode::OutsideSphere:
+                    changed |= ImGui::DragFloat("半径 (m)", &module.Secondary[0], 0.05f, 0, 100000, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    break;
+                case KillMode::BehindPlane:
+                    changed |= ImGui::DragFloat3("平面の法線", module.Secondary.data(), 0.01f);
+                    break;
+                default:
+                    changed |= ImGui::DragFloat3("半分の大きさ (m)", module.Secondary.data(), 0.05f, 0, 100000, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    break;
+            }
+            ImGui::TextWrapped("Local Space のエミッターではローカル座標です。消えた粒子は Death Event Spawn の対象になります。");
+        }
         if (module.Kind == ModuleKind::MatterSpawnRate)
         {
             // The parameter binding supplies the maximum rate, not the signal mapping.
@@ -1698,24 +1883,17 @@ namespace
         }
         if (ImGui::BeginPopup("ModulePalette"))
         {
-            for (int kind = 0; kind < static_cast<int>(ModuleKind::Count); ++kind)
+            if (ModuleKind kind{}; ModulePalette(!emitter, kind))
             {
-                if (!emitter && static_cast<ModuleKind>(kind) != ModuleKind::CustomGraph)
+                auto module = MakeModule(kind);
+                module.Id = NextId(document.Data);
+                if (!emitter)
                 {
-                    continue;
+                    module.ExecutionStage = Stage::SystemUpdate;
                 }
-                if (ImGui::MenuItem(ModuleName(static_cast<ModuleKind>(kind))))
-                {
-                    auto module = MakeModule(static_cast<ModuleKind>(kind));
-                    module.Id = NextId(document.Data);
-                    if (!emitter)
-                    {
-                        module.ExecutionStage = Stage::SystemUpdate;
-                    }
-                    document.SelectedModule = module.Id;
-                    modules.push_back(std::move(module));
-                    changed = true;
-                }
+                document.SelectedModule = module.Id;
+                modules.push_back(std::move(module));
+                changed = true;
             }
             ImGui::EndPopup();
         }
@@ -2016,11 +2194,24 @@ namespace
             for (const auto& node : module->Graph.Nodes)
             {
                 Nodes::SetNodePosition(Nodes::NodeId(node.Id), {node.Position[0], node.Position[1]});
+                if (node.Kind == MaterialNodeKind::Group)
+                {
+                    Nodes::SetGroupSize(Nodes::NodeId(node.Id), {node.GroupSize[0], node.GroupSize[1]});
+                }
             }
             Nodes::SetCurrentEditor(nullptr);
         }
-        NiagaraGraph::ViewState view{document.Maximized, document.ShowMinimap};
-        return NiagaraGraph::Draw(*module, document.GraphContext, document.Diagnostic, view);
+        NiagaraGraph::ViewState view{document.Maximized, document.ShowMinimap, document.ShowGraphValues};
+        NiagaraGraph::Source source{document.Data, nullptr, document.Preview.Time()};
+        for (const auto& particle : document.Preview.Particles())
+        {
+            if (!emitter || particle.EmitterId == emitter->Id)
+            {
+                source.Particle = &particle;
+                break;
+            }
+        }
+        return NiagaraGraph::Draw(*module, document.GraphContext, document.Diagnostic, view, source);
     }
 
     bool DrawCenterPanel(float height)
