@@ -1,4 +1,5 @@
 #include "geometryfield.h"
+#include "geometrygpu.h"
 #include "geoparallel.h"
 
 namespace GeoNodes
@@ -309,6 +310,15 @@ namespace GeoNodes
             results.push_back(MakeArray(f->Type, context.Size()));
         if (context.Size() == 0)
             return results;
+        // GPU の出力は 2 本まで。軽い式まで巻き込まないよう、1 本ずつ行き先を決める
+        constexpr size_t kGpuThreshold = 131072;
+        const auto accelerator = context.Size() >= kGpuThreshold ? FieldAccelerator() : nullptr;
+        if (accelerator && fields.size() > 1)
+        {
+            for (size_t i = 0; i < fields.size(); ++i)
+                results[i] = std::move(Evaluate(context, {fields[i]})[0]);
+            return results;
+        }
 
         ProgramBuilder builder;
         FieldCompiler compiler(builder, ProgramBuilder::kNone);
@@ -351,6 +361,36 @@ namespace GeoNodes
         if (needsNormal)
             inputs.Normals = context.Normals().data();
         inputs.Arrays = &arrays;
+
+        // 重いノイズを大量の要素で評価するときだけ GPU へ回す。転送の往復に見合わない軽い式は CPU の方が速い
+        if (accelerator && program.FitsGpu())
+        {
+            int noise = 0;
+            for (const auto& in : program.Code)
+                noise += in.Op == GEO_OP_NOISE ? static_cast<int>(in.P[2]) : (in.Op == GEO_OP_CURL ? 12 : 0);
+            std::vector<std::vector<Float4>> out;
+            if (noise >= 4 && GpuEvaluateField(*accelerator, program, context.Positions(), needsNormal ? &context.Normals() : nullptr, arrays, out))
+            {
+                for (size_t o = 0; o < results.size(); ++o)
+                    std::visit(
+                        [&](auto& v) {
+                            using T = std::decay_t<decltype(v[0])>;
+                            for (size_t i = 0; i < v.size(); ++i)
+                                if constexpr (std::is_same_v<T, Float4>)
+                                    v[i] = out[o][i];
+                                else if constexpr (std::is_same_v<T, Float3>)
+                                    v[i] = {out[o][i].x, out[o][i].y, out[o][i].z};
+                                else if constexpr (std::is_same_v<T, uint8_t>)
+                                    v[i] = out[o][i].x > 0;
+                                else if constexpr (std::is_same_v<T, int32_t>)
+                                    v[i] = ToInt(out[o][i].x);
+                                else
+                                    v[i] = out[o][i].x;
+                        },
+                        results[o]);
+                return results;
+            }
+        }
         program.Run(context.Size(), inputs, [&](size_t o, size_t begin, size_t n, const float* const l[4]) {
             std::visit(
                 [&](auto& v) {

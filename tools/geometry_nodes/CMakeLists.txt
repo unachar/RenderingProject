@@ -20,3 +20,15 @@ target_precompile_headers(geometrynodes PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${ROOT
 
 add_executable(geometry_nodes_test geometry_nodes_test.cpp)
 target_link_libraries(geometry_nodes_test geometrynodes)
+
+# Vulkan があれば GPU 版の検証とプレビューも作る
+find_package(Vulkan)
+find_package(ZLIB)
+if(Vulkan_FOUND AND ZLIB_FOUND)
+  add_custom_target(geometry_nodes_shaders ALL
+    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/compile_shaders.py ${CMAKE_BINARY_DIR}/spv)
+  add_library(geometrynodes_vulkan STATIC vulkandevice.cpp)
+  target_link_libraries(geometrynodes_vulkan PUBLIC geometrynodes Vulkan::Vulkan ZLIB::ZLIB)
+  add_executable(geometry_nodes_gpu_test geometry_nodes_gpu_test.cpp)
+  target_link_libraries(geometry_nodes_gpu_test geometrynodes_vulkan)
+endif()
