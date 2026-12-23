@@ -1,8 +1,11 @@
 #pragma once
 #include "ecs.h"
+#ifdef UNA_EDITOR_STUB
+#include "scripting/scriptcomponent.h"
+#endif
 #include <map>
 
-enum class ComponentType { TRANSFORM, PHYSICS, LIGHT, MATERIAL, CAMERA, MOVE, ANIMATION_MODEL, NAME };
+enum class ComponentType { TRANSFORM, PHYSICS, LIGHT, MATERIAL, CAMERA, MOVE, ANIMATION_MODEL, NAME, SCRIPT };
 
 struct TransformComponent
 {
@@ -64,6 +67,12 @@ struct ComponentManager
     }
     template <typename T> static bool HasComponent(EntityID entity) { return Storage<T>().contains(entity); }
     template <typename T> static T& GetComponentUnchecked(EntityID entity) { return Storage<T>()[entity]; }
+    template <typename T> static std::vector<EntityID> GetDenseEntities()
+    {
+        std::vector<EntityID> entities;
+        for (const auto& [id, component] : Storage<T>()) entities.push_back(id);
+        return entities;
+    }
     static void AddComponent(EntityID entity, ComponentType type)
     {
         switch (type)
@@ -75,6 +84,11 @@ struct ComponentManager
             case ComponentType::CAMERA: Storage<CameraComponent>()[entity]; break;
             case ComponentType::MOVE: Storage<MoveComponent>()[entity]; break;
             case ComponentType::ANIMATION_MODEL: Storage<AnimationModelComponent>()[entity]; break;
+            case ComponentType::SCRIPT:
+#ifdef UNA_EDITOR_STUB
+                Storage<ScriptComponent>()[entity];
+#endif
+                break;
             default: break;
         }
     }

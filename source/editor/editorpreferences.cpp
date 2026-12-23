@@ -182,6 +182,16 @@ namespace EditorPreferences
                 code.SyntaxHighlight = (value == "1" || value == "true");
                 return true;
             }
+            if (key == "code_auto_pairs")
+            {
+                code.AutoPairs = (value == "1" || value == "true");
+                return true;
+            }
+            if (key == "code_indent_guides")
+            {
+                code.IndentGuides = (value == "1" || value == "true");
+                return true;
+            }
             if (key == "code_open_in_visual_studio")
             {
                 code.OpenInVisualStudio = (value == "1" || value == "true");
@@ -308,6 +318,8 @@ namespace EditorPreferences
             out << "code_font_size=" << code.FontSize << "\n";
             out << "code_syntax_highlight=" << (code.SyntaxHighlight ? 1 : 0) << "\n";
             out << "code_open_in_visual_studio=" << (code.OpenInVisualStudio ? 1 : 0) << "\n";
+            out << "code_auto_pairs=" << (code.AutoPairs ? 1 : 0) << "\n";
+            out << "code_indent_guides=" << (code.IndentGuides ? 1 : 0) << "\n";
             for (const auto& entry : kCodeColors)
             {
                 const ImVec4& color = code.*entry.Member;
@@ -1369,6 +1381,10 @@ namespace EditorPreferences
             }
         }
         ImGui::EndDisabled();
+
+        ImGui::SeparatorText("入力");
+        ImGui::Checkbox("括弧を自動で閉じ、改行で字下げする", &code.AutoPairs);
+        ImGui::Checkbox("字下げの縦線を表示する", &code.IndentGuides);
 
         ImGui::SeparatorText("外部エディター");
         ImGui::Checkbox("UNA スクリプトを Visual Studio 2026 で開く", &code.OpenInVisualStudio);

@@ -36,9 +36,10 @@ inline DWORD GetEnvironmentVariableA(const char*, char*, DWORD)
 }
 
 // File replacement as used by atomic saves. Paths are narrow because std::filesystem::path is narrow here.
-using HANDLE = intptr_t;
+using HANDLE = void*;
 using BOOL = int;
-inline constexpr HANDLE INVALID_HANDLE_VALUE = -1;
+#define INVALID_HANDLE_VALUE (reinterpret_cast<HANDLE>(intptr_t{-1}))
+inline int FileOf(HANDLE file) { return static_cast<int>(reinterpret_cast<intptr_t>(file)); }
 enum : DWORD
 {
     GENERIC_WRITE = 1, CREATE_NEW = 1, FILE_ATTRIBUTE_NORMAL = 0, ERROR_FILE_EXISTS = 80, ERROR_ALREADY_EXISTS = 183,
@@ -48,16 +49,16 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(getpid()); }
 inline DWORD GetLastError() { return errno == EEXIST ? ERROR_FILE_EXISTS : static_cast<DWORD>(errno); }
 inline HANDLE CreateFileW(const char* path, DWORD, DWORD, void*, DWORD, DWORD, void*)
 {
-    return open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    return reinterpret_cast<HANDLE>(static_cast<intptr_t>(open(path, O_WRONLY | O_CREAT | O_EXCL, 0644)));
 }
 inline BOOL WriteFile(HANDLE file, const void* data, DWORD size, DWORD* written, void*)
 {
-    const ssize_t count = write(static_cast<int>(file), data, size);
+    const ssize_t count = write(FileOf(file), data, size);
     *written = count < 0 ? 0 : static_cast<DWORD>(count);
     return count >= 0;
 }
-inline BOOL FlushFileBuffers(HANDLE file) { return fsync(static_cast<int>(file)) == 0; }
-inline BOOL CloseHandle(HANDLE file) { return close(static_cast<int>(file)) == 0; }
+inline BOOL FlushFileBuffers(HANDLE file) { return fsync(FileOf(file)) == 0; }
+inline BOOL CloseHandle(HANDLE file) { return close(FileOf(file)) == 0; }
 inline BOOL DeleteFileW(const char* path) { return unlink(path) == 0; }
 inline BOOL MoveFileExW(const char* from, const char* to, DWORD) { return rename(from, to) == 0; }
 

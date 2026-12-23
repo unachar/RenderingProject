@@ -649,6 +649,89 @@ namespace Una
         return outDiagnostics.empty();
     }
 
+    std::vector<Interpolation> Lexer::FindInterpolations(const std::string& raw)
+    {
+        std::vector<Interpolation> parts;
+        for (size_t i = 0; i < raw.size(); ++i)
+        {
+            if (raw[i] == '\\')
+            {
+                ++i;
+                continue;
+            }
+            if (raw[i] != '{')
+            {
+                continue;
+            }
+            if (i + 1 < raw.size() && raw[i + 1] == '{')
+            {
+                ++i;
+                continue;
+            }
+            // Find the matching brace and an optional ":digits" outside nested brackets and strings.
+            Interpolation part;
+            part.Open = i;
+            size_t end = i + 1;
+            int depth = 0;
+            int questions = 0;
+            bool inString = false;
+            for (; end < raw.size(); ++end)
+            {
+                const char c = raw[end];
+                if (inString)
+                {
+                    end += c == '\\' ? 1 : 0;
+                    inString = c != '"';
+                }
+                else if (c == '"')
+                {
+                    inString = true;
+                }
+                else if (c == '(' || c == '[' || c == '{')
+                {
+                    ++depth;
+                }
+                else if (c == '}' && depth == 0)
+                {
+                    part.Closed = true;
+                    break;
+                }
+                else if (c == ')' || c == ']' || c == '}')
+                {
+                    --depth;
+                }
+                else if (c == '?' && depth == 0)
+                {
+                    ++questions;
+                }
+                else if (c == ':' && depth == 0)
+                {
+                    if (end + 1 < raw.size() && raw[end + 1] == ':')
+                    {
+                        ++end;
+                    }
+                    else if (questions > 0)
+                    {
+                        --questions;
+                    }
+                    else
+                    {
+                        part.HasFormat = true;
+                        part.ExpressionEnd = end;
+                    }
+                }
+            }
+            part.Close = (std::min)(end, raw.size());
+            if (!part.HasFormat)
+            {
+                part.ExpressionEnd = part.Close;
+            }
+            parts.push_back(part);
+            i = part.Close;
+        }
+        return parts;
+    }
+
     bool Lexer::Tokenize(const std::string& source, std::vector<Token>& outTokens,
                          std::vector<Diagnostic>& outDiagnostics, bool includeComments)
     {

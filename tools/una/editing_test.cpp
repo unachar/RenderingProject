@@ -180,7 +180,13 @@ static void Symbols()
     Check(count("float[] val|ues") == 2, "array parameter");
     Check(count("transform.Pos|ition") == 0 && count("Debug::L|og") == 0 && count("retu|rn") == 0, "not user symbols");
 
+    const std::string inside = "int hp = 1;\nvoid OnStart() { Debug::Log($\"HP {hp:1} {{hp}} {Math::MaxInt(hp, 2)}\"); }";
+    const SymbolIndex insideIndex(inside);
+    Check(FindReferences(insideIndex, 5).size() == 3 && FindReferences(insideIndex, At(inside, "{h|p:1")).size() == 3,
+          "names inside interpolated strings are uses");
     std::string reason;
+    Same(RenameSymbol(inside, 5, "life", reason)->Apply(inside),
+         "int life = 1;\nvoid OnStart() { Debug::Log($\"HP {life:1} {{hp}} {Math::MaxInt(life, 2)}\"); }", "rename inside strings");
     auto renamed = RenameSymbol(kProgram, At(kProgram, "State::R|un;"), "Sprint", reason);
     Check(renamed && FindAll(renamed->Apply(kProgram), "Sprint", {true, true}).size() == 3, "rename an enum member " + reason);
     renamed = RenameSymbol(kProgram, At(kProgram, "float spe|ed = 3.0f"), "velocity", reason);

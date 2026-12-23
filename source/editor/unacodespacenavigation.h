@@ -26,6 +26,7 @@ namespace Una::CodeSpace
         {
             std::vector<Diagnostic> ignored;
             Lexer::Tokenize(source, m_Tokens, ignored, false);
+            ExpandInterpolations();
             m_Eof = m_Tokens.size() - 1; // Lexer always appends EndOfFile, even on errors.
             BuildScopes();
             for (size_t i = 0; i + 2 < m_Eof; ++i)
@@ -46,6 +47,15 @@ namespace Una::CodeSpace
                 std::partition_point(m_Tokens.begin(), m_Tokens.begin() + static_cast<std::ptrdiff_t>(m_Eof),
                                      [cursor](const Token& t) { return t.StartOffset + t.Length < cursor; }) -
                 m_Tokens.begin());
+            // An interpolated string spans the tokens of its expressions, which come right after it.
+            const size_t first = use;
+            for (size_t i = first; i < m_Eof && m_Tokens[i].StartOffset <= cursor; ++i)
+            {
+                if (m_Tokens[i].Kind == TokenKind::Identifier && m_Tokens[i].StartOffset + m_Tokens[i].Length >= cursor)
+                {
+                    return i;
+                }
+            }
             // At a boundary such as "(name", prefer the identifier. Also accept "name|" at its end.
             if (use < m_Eof && m_Tokens[use].Kind != TokenKind::Identifier &&
                 m_Tokens[use].StartOffset + m_Tokens[use].Length == cursor)
@@ -252,6 +262,40 @@ namespace Una::CodeSpace
         std::vector<Scope> m_Scopes;
         std::vector<size_t> m_Enums; // name tokens
         size_t m_Eof = 0;
+
+        // Names used inside $"{...}" count as uses. The expressions follow the string as separate tokens.
+        void ExpandInterpolations()
+        {
+            if (std::none_of(m_Tokens.begin(), m_Tokens.end(),
+                             [](const Token& t) { return t.Kind == TokenKind::InterpolatedString; }))
+            {
+                return;
+            }
+            std::vector<Token> expanded;
+            for (auto& token : m_Tokens)
+            {
+                expanded.push_back(token);
+                if (token.Kind != TokenKind::InterpolatedString)
+                {
+                    continue;
+                }
+                for (const auto& part : Lexer::FindInterpolations(token.Text))
+                {
+                    std::vector<Token> inner;
+                    std::vector<Diagnostic> ignored;
+                    Lexer::Tokenize(token.Text.substr(part.Open + 1, part.ExpressionEnd - part.Open - 1), inner, ignored, false);
+                    inner.pop_back(); // EndOfFile
+                    for (auto& t : inner)
+                    {
+                        t.StartOffset += token.StartOffset + 3 + part.Open;
+                        t.Column += token.Column + 2 + static_cast<int>(part.Open);
+                        t.Line = token.Line;
+                        expanded.push_back(std::move(t));
+                    }
+                }
+            }
+            m_Tokens = std::move(expanded);
+        }
 
         bool IsWord(size_t i, const char* word) const
         {

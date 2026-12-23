@@ -1740,6 +1740,8 @@ namespace Una
             {
                 CheckDepth(m_Stack, token.Line, token.Column);
                 const std::string& raw = token.Text;
+                const auto parts = Lexer::FindInterpolations(raw);
+                size_t nextPart = 0;
                 std::unique_ptr<ExprNode> result;
                 std::string text;
                 const auto append = [&](std::unique_ptr<ExprNode> part) {
@@ -1771,58 +1773,11 @@ namespace Una
                         continue;
                     }
 
-                    // Find the matching brace and an optional ":digits" outside nested brackets and strings.
+                    const Interpolation& part = parts[nextPart++];
                     const size_t start = i + 1;
-                    size_t end = start;
-                    size_t format = std::string::npos;
-                    int depth = 0;
-                    int questions = 0;
-                    bool inString = false;
-                    for (; end < raw.size(); ++end)
-                    {
-                        const char c = raw[end];
-                        if (inString)
-                        {
-                            end += c == '\\' ? 1 : 0;
-                            inString = c != '"';
-                        }
-                        else if (c == '"')
-                        {
-                            inString = true;
-                        }
-                        else if (c == '(' || c == '[' || c == '{')
-                        {
-                            ++depth;
-                        }
-                        else if (c == '}' && depth == 0)
-                        {
-                            break;
-                        }
-                        else if (c == ')' || c == ']' || c == '}')
-                        {
-                            --depth;
-                        }
-                        else if (c == '?' && depth == 0)
-                        {
-                            ++questions;
-                        }
-                        else if (c == ':' && depth == 0)
-                        {
-                            if (end + 1 < raw.size() && raw[end + 1] == ':')
-                            {
-                                ++end;
-                            }
-                            else if (questions > 0)
-                            {
-                                --questions;
-                            }
-                            else
-                            {
-                                format = end;
-                            }
-                        }
-                    }
-                    if (end >= raw.size())
+                    const size_t end = part.Close;
+                    const size_t format = part.HasFormat ? part.ExpressionEnd : std::string::npos;
+                    if (!part.Closed)
                     {
                         ReportError(token, "文字列中の '{' が閉じられていません");
                         break;

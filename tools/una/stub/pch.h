@@ -13,5 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#define sscanf_s sscanf
+
 using namespace DirectX;
 using namespace std;

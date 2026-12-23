@@ -79,6 +79,8 @@ namespace EditorPreferences
         // .una をダブルクリックしたとき、UNA Code Space ではなく Visual Studio 2026 で開く
         // （Visual Studio が見つからなければ UNA Code Space で開く）
         bool OpenInVisualStudio = true;
+        bool AutoPairs = true;    // 括弧の補完と、改行したときの字下げ
+        bool IndentGuides = true; // 字下げの縦線
 
         ImVec4 Text{1.0f, 1.0f, 1.0f, 1.0f}; // 通常の文字（識別子・記号）
         ImVec4 Background{0.086f, 0.094f, 0.114f, 1.0f};

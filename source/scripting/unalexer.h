@@ -81,9 +81,21 @@ namespace Una
         float FloatValue = 0.0f;
     };
 
+    // One {expression:digits} of an interpolated string. Offsets are inside Token::Text, which starts two bytes
+    // after the token ($").
+    struct Interpolation
+    {
+        size_t Open = 0;          // the brace
+        size_t ExpressionEnd = 0; // the ':' or the closing brace
+        size_t Close = 0;         // the closing brace, or the end of the text if it is missing
+        bool Closed = false;
+        bool HasFormat = false;
+    };
+
     class Lexer
     {
       public:
+        static std::vector<Interpolation> FindInterpolations(const std::string& rawText);
         static bool Tokenize(const std::string& source, std::vector<Token>& outTokens,
                              std::vector<Diagnostic>& outDiagnostics, bool includeComments = false);
 

@@ -64,3 +64,36 @@ foreach(test una_compiler_functions_test una_vm_stack_test una_script_batch_test
   target_compile_options(${test} PRIVATE -w)
   add_test(NAME ${test} COMMAND ${test} WORKING_DIRECTORY ${ROOT})
 endforeach()
+
+# The real Code Space and Blueprint windows, drawn offscreen with Vulkan and driven by synthetic input.
+find_package(Vulkan)
+find_package(ZLIB)
+set(GEO ${ROOT}/tools/geometry_nodes)
+if(Vulkan_FOUND AND ZLIB_FOUND)
+  set(EDITOR ${ROOT}/source/editor)
+  set(IMGUI ${ROOT}/External/ImGUI)
+  set(NODE_EDITOR ${ROOT}/External/imgui-node-editor)
+  set(JSONCPP ${ROOT}/External/RTXNS/external/donut/thirdparty/jsoncpp)
+  # Compiled from copies so that "imguimanager.h" and similar engine headers resolve to editor_stub/.
+  foreach(window unacodespacewindow unablueprintwindow editorpreferences editorworkspace)
+    configure_file(${EDITOR}/${window}.cpp ${CMAKE_BINARY_DIR}/windows/${window}.cpp COPYONLY)
+    list(APPEND WINDOWS ${CMAKE_BINARY_DIR}/windows/${window}.cpp)
+  endforeach()
+  file(GLOB GEOMETRY_CORE ${ROOT}/source/geometrynodes/*.cpp)
+  add_library(una_preview_support STATIC ${GEOMETRY_CORE} ${GEO}/vulkandevice.cpp ${GEO}/previewrenderer.cpp
+    ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
+    ${JSONCPP}/src/lib_json/json_reader.cpp ${JSONCPP}/src/lib_json/json_value.cpp ${JSONCPP}/src/lib_json/json_writer.cpp)
+  target_include_directories(una_preview_support PUBLIC ${ROOT}/source/geometrynodes ${GEO} ${IMGUI} ${JSONCPP}/include)
+  target_compile_definitions(una_preview_support PRIVATE GEO_TOOL_IMGUI)
+  target_compile_options(una_preview_support PRIVATE -w)
+  target_link_libraries(una_preview_support PUBLIC Vulkan::Vulkan ZLIB::ZLIB Threads::Threads)
+  add_executable(script_ui_test script_ui_test.cpp ${WINDOWS}
+    ${NODE_EDITOR}/imgui_node_editor.cpp ${NODE_EDITOR}/imgui_node_editor_api.cpp ${NODE_EDITOR}/imgui_canvas.cpp
+    ${NODE_EDITOR}/crude_json.cpp)
+  target_include_directories(script_ui_test BEFORE PRIVATE editor_stub ${EDITOR} ${ROOT}/source/assets)
+  target_compile_definitions(script_ui_test PRIVATE GEO_TOOL_IMGUI UNA_EDITOR_STUB)
+  target_compile_options(script_ui_test PRIVATE -w)
+  target_link_libraries(script_ui_test PRIVATE una una_preview_support)
+  add_custom_command(TARGET script_ui_test POST_BUILD
+    COMMAND python3 ${GEO}/compile_shaders.py ${CMAKE_BINARY_DIR}/spv)
+endif()
