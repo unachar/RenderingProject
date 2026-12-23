@@ -1,6 +1,6 @@
 #include "geoprogram.h"
 #include "geoparallel.h"
-#include "../procedural/noise.h"
+#include "../procedural/noisebatch.h"
 
 namespace GeoNodes
 {
@@ -39,9 +39,9 @@ namespace GeoNodes
             return static_cast<uint32_t>(static_cast<int32_t>(std::clamp(std::floor(v + 0.5f), -kInt24, kInt24)));
         }
 
-        float FractalSum(const Instruction& in, const Float3& p)
+        void FractalSum(const Instruction& in, const Register& p, float* out, size_t n)
         {
-            // 基底は Procedural Studio と共通（source/procedural/noise.h）。クランプ前の値を使い、山頂が平らになるのを防ぐ
+            // 基底は Procedural Studio と共通（source/procedural）。クランプ前の値を使い、山頂が平らになるのを防ぐ
             ProcStudio::NoiseParams s;
             s.BasisType = static_cast<ProcStudio::Basis>(static_cast<int>(in.P[0]));
             s.Fractal = static_cast<ProcStudio::FractalType>(static_cast<int>(in.P[1]));
@@ -51,12 +51,32 @@ namespace GeoNodes
             s.Lacunarity = in.P[4];
             s.Gain = in.P[5];
             s.RidgeOffset = in.P[6];
-            return ProcStudio::FractalNoiseUnclamped(s, p.x, p.y, p.z, false);
+            ProcStudio::FractalNoiseBatch(s, p.L[0], p.L[1], p.L[2], out, n);
         }
 
-        float CurlPotential(const Float3& p, uint32_t seed, uint32_t axis)
+        // 3 つの Perlin ノイズを成分とするポテンシャルの回転（中心差分）
+        void Curl(const Register& p, Register& d, uint32_t seed, size_t n)
         {
-            return ProcStudio::BasisNoise(ProcStudio::Basis::Perlin, p.x, p.y, p.z, HashU32(seed, axis), 0);
+            const float h = 0.01f;
+            float shifted[kBatch], plus[kBatch], minus[kBatch];
+            for (int axis = 0; axis < 3; ++axis)
+                std::fill_n(d.L[axis], n, 0.0f);
+            // 成分 out に、ポテンシャル potential の along 方向の傾きを sign 倍して足す
+            const auto add = [&](int out, uint32_t potential, int along, float sign) {
+                const float* c[3] = {p.L[0], p.L[1], p.L[2]};
+                c[along] = shifted;
+                for (size_t i = 0; i < n; ++i)
+                    shifted[i] = p.L[along][i] + h;
+                ProcStudio::PerlinBatch(c[0], c[1], c[2], HashU32(seed, potential), plus, n);
+                for (size_t i = 0; i < n; ++i)
+                    shifted[i] = p.L[along][i] - h;
+                ProcStudio::PerlinBatch(c[0], c[1], c[2], HashU32(seed, potential), minus, n);
+                for (size_t i = 0; i < n; ++i)
+                    d.L[out][i] += sign * ((plus[i] - minus[i]) / (2 * h));
+            };
+            add(0, 2, 1, 1), add(0, 1, 2, -1);
+            add(1, 0, 2, 1), add(1, 2, 0, -1);
+            add(2, 1, 0, 1), add(2, 0, 1, -1);
         }
 
         float SmoothMin(float a, float b, float k)
@@ -228,24 +248,8 @@ namespace GeoNodes
                         for (size_t i = 0; i < n; ++i)
                             set(i, vec(a, i)), d.L[3][i] = 1;
                         break;
-                    case GEO_OP_NOISE:
-                        for (size_t i = 0; i < n; ++i)
-                            d.L[0][i] = FractalSum(in, vec(a, i));
-                        break;
-                    case GEO_OP_CURL: {
-                        const uint32_t seed = static_cast<uint32_t>(in.P[3]);
-                        const float h = 0.01f;
-                        for (size_t i = 0; i < n; ++i)
-                        {
-                            const Float3 p = vec(a, i);
-                            const Float3 dx{h, 0, 0}, dy{0, h, 0}, dz{0, 0, h};
-                            const auto slope = [&](uint32_t axis, const Float3& e) {
-                                return (CurlPotential(p + e, seed, axis) - CurlPotential(p - e, seed, axis)) / (2 * h);
-                            };
-                            set(i, {slope(2, dy) - slope(1, dz), slope(0, dz) - slope(2, dx), slope(1, dx) - slope(0, dy)});
-                        }
-                        break;
-                    }
+                    case GEO_OP_NOISE: FractalSum(in, a, d.L[0], n); break;
+                    case GEO_OP_CURL: Curl(a, d, static_cast<uint32_t>(in.P[3]), n); break;
                     case GEO_OP_RANDOM:
                         for (size_t i = 0; i < n; ++i)
                         {

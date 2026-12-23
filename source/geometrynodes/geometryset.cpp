@@ -522,7 +522,16 @@ namespace GeoNodes
 
     namespace
     {
-        // 属性を連結する。無い側は型の 0 で埋める。型が違えば最初の型に変換する
+        // 属性を持たない側を埋める値。色と不透明度の「指定なし」は白・不透明、それ以外は 0
+        GArray MissingValues(const std::string& name, SocketType type, size_t count)
+        {
+            GArray out = MakeArray(type, count);
+            if (name == "color" || name == "alpha" || name == "radius")
+                std::visit([](auto& v) { std::fill(v.begin(), v.end(), Convert<std::decay_t<decltype(v[0])>>(1.0f)); }, out);
+            return out;
+        }
+
+        // 属性を連結する。型が違えば最初の型に変換する
         struct AttributeAppender
         {
             AttributeSet Out;
@@ -532,13 +541,13 @@ namespace GeoNodes
             {
                 for (const auto& a : in.All())
                     if (!Out.Find(a.Name))
-                        Out.Set(a.Name, a.On, MakeArray(a.Type(), before(a.On)));
+                        Out.Set(a.Name, a.On, MissingValues(a.Name, a.Type(), before(a.On)));
                 const auto items = Out.All();
                 for (const auto& o : items)
                 {
                     const Attribute* a = in.Find(o.Name);
                     const size_t n = added(o.On);
-                    GArray tail = a && a->On == o.On ? ConvertArray(*a->Data, o.Type()) : MakeArray(o.Type(), n);
+                    GArray tail = a && a->On == o.On ? ConvertArray(*a->Data, o.Type()) : MissingValues(o.Name, o.Type(), n);
                     GArray joined = *o.Data;
                     std::visit(
                         [&](auto& dst) {

@@ -20,6 +20,7 @@ target_precompile_headers(geometrynodes PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${ROOT
 
 add_executable(geometry_nodes_test geometry_nodes_test.cpp)
 target_link_libraries(geometry_nodes_test geometrynodes)
+add_executable(noise_batch_test noise_batch_test.cpp)
 
 # Vulkan があれば GPU 版の検証とプレビューも作る
 find_package(Vulkan)
@@ -31,4 +32,8 @@ if(Vulkan_FOUND AND ZLIB_FOUND)
   target_link_libraries(geometrynodes_vulkan PUBLIC geometrynodes Vulkan::Vulkan ZLIB::ZLIB)
   add_executable(geometry_nodes_gpu_test geometry_nodes_gpu_test.cpp)
   target_link_libraries(geometry_nodes_gpu_test geometrynodes_vulkan)
+endif()
+if(TARGET geometrynodes_vulkan)
+  add_executable(geometry_nodes_render geometry_nodes_render.cpp samplegraphs.cpp previewrenderer.cpp)
+  target_link_libraries(geometry_nodes_render geometrynodes_vulkan)
 endif()

@@ -752,7 +752,7 @@ namespace GeoNodes
                     if (actual > c.Float("voxel_size") * 1.001f)
                         c.Warn("解像度の上限のため Voxel Size を " + std::to_string(actual) + " に広げました");
                     SurfaceSettings s;
-                    s.VoxelSize = actual, s.Sharp = c.Flag("sharp");
+                    s.VoxelSize = actual, s.Sharp = c.Flag("sharp"), s.StepScale = 0.8f;
                     g.Set(ExtractSurface(CompileSdf(SdfNode::FromGrid(grid)), grid->Box(), s, actual));
                 }
                 c.Set("geometry", std::move(g));
@@ -776,7 +776,7 @@ namespace GeoNodes
                 const auto gb = std::make_shared<const Volume>(MeshToDistance(*b->MeshData, voxel, smooth, vb));
                 constexpr SdfNode::Op ops[] = {SdfNode::Op::Union, SdfNode::Op::Subtract, SdfNode::Op::Intersect};
                 SurfaceSettings s;
-                s.VoxelSize = (std::max)(va, vb), s.Sharp = smooth <= 0;
+                s.VoxelSize = (std::max)(va, vb), s.Sharp = smooth <= 0, s.StepScale = 0.8f;
                 if (s.VoxelSize > voxel * 1.001f)
                     c.Warn("解像度の上限のため Voxel Size を " + std::to_string(s.VoxelSize) + " に広げました");
                 float actual = 0;

@@ -255,7 +255,7 @@ namespace GeoNodes
                 if (!RequireSdf(c, g))
                     return;
                 SurfaceSettings s;
-                s.VoxelSize = c.Float("voxel_size"), s.Threshold = c.Float("threshold"), s.Sharp = c.Enum("method") == 1;
+                s.VoxelSize = c.Float("voxel_size"), s.Threshold = c.Float("threshold"), s.Sharp = c.Enum("method") == 1, s.StepScale = g.SdfData->Root->StepScale;
                 float actual = 0;
                 Mesh m = ExtractSurface(CompileSdf(g.SdfData->Root), g.SdfData->Box.Expanded((std::max)(s.Threshold, 0.0f)), s, actual);
                 WarnVoxel(c, s.VoxelSize, actual);

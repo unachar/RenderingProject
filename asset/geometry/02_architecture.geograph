@@ -1,0 +1,4643 @@
+{
+ "format" : "RenderingProject.GeometryGraph",
+ "graphs" : 
+ [
+  {
+   "id" : "main",
+   "inputs" : 
+   [
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     },
+     "id" : "geometry",
+     "max" : 0.0,
+     "min" : 0.0,
+     "name" : "Geometry",
+     "type" : "Geometry"
+    },
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       7.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     },
+     "id" : "floors",
+     "max" : 60.0,
+     "min" : 1.0,
+     "name" : "Floors",
+     "type" : "Integer"
+    },
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       5.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     },
+     "id" : "front",
+     "max" : 30.0,
+     "min" : 1.0,
+     "name" : "Front Bays",
+     "type" : "Integer"
+    },
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       3.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     },
+     "id" : "side",
+     "max" : 30.0,
+     "min" : 1.0,
+     "name" : "Side Bays",
+     "type" : "Integer"
+    },
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       3.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     },
+     "id" : "seed",
+     "max" : 1000.0,
+     "min" : 0.0,
+     "name" : "Seed",
+     "type" : "Integer"
+    }
+   ],
+   "links" : 
+   [
+    {
+     "from" : 3,
+     "id" : 5,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 4
+    },
+    {
+     "from" : 4,
+     "id" : 7,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 6
+    },
+    {
+     "from" : 8,
+     "id" : 10,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 9
+    },
+    {
+     "from" : 9,
+     "id" : 12,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 11
+    },
+    {
+     "from" : 13,
+     "id" : 15,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 14
+    },
+    {
+     "from" : 14,
+     "id" : 17,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 16
+    },
+    {
+     "from" : 18,
+     "id" : 20,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 19
+    },
+    {
+     "from" : 19,
+     "id" : 22,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 21
+    },
+    {
+     "from" : 23,
+     "id" : 25,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 24
+    },
+    {
+     "from" : 24,
+     "id" : 27,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 26
+    },
+    {
+     "from" : 28,
+     "id" : 30,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 29
+    },
+    {
+     "from" : 29,
+     "id" : 32,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 31
+    },
+    {
+     "from" : 33,
+     "id" : 35,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 34
+    },
+    {
+     "from" : 34,
+     "id" : 37,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 36
+    },
+    {
+     "from" : 38,
+     "id" : 40,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 39
+    },
+    {
+     "from" : 39,
+     "id" : 42,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 41
+    },
+    {
+     "from" : 43,
+     "id" : 45,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 44
+    },
+    {
+     "from" : 44,
+     "id" : 47,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 46
+    },
+    {
+     "from" : 6,
+     "id" : 49,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 48
+    },
+    {
+     "from" : 11,
+     "id" : 50,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 48
+    },
+    {
+     "from" : 16,
+     "id" : 51,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 48
+    },
+    {
+     "from" : 21,
+     "id" : 52,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 48
+    },
+    {
+     "from" : 26,
+     "id" : 53,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 48
+    },
+    {
+     "from" : 31,
+     "id" : 54,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 48
+    },
+    {
+     "from" : 36,
+     "id" : 55,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 48
+    },
+    {
+     "from" : 41,
+     "id" : 56,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 48
+    },
+    {
+     "from" : 46,
+     "id" : 57,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 48
+    },
+    {
+     "from" : 58,
+     "id" : 60,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 59
+    },
+    {
+     "from" : 59,
+     "id" : 62,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 61
+    },
+    {
+     "from" : 63,
+     "id" : 65,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 64
+    },
+    {
+     "from" : 64,
+     "id" : 67,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 66
+    },
+    {
+     "from" : 69,
+     "id" : 75,
+     "in" : "value",
+     "out" : "value",
+     "to" : 70
+    },
+    {
+     "from" : 70,
+     "id" : 76,
+     "in" : "x",
+     "out" : "result",
+     "to" : 71
+    },
+    {
+     "from" : 71,
+     "id" : 77,
+     "in" : "position",
+     "out" : "vector",
+     "to" : 68
+    },
+    {
+     "from" : 68,
+     "id" : 78,
+     "in" : "points",
+     "out" : "points",
+     "to" : 73
+    },
+    {
+     "from" : 72,
+     "id" : 79,
+     "in" : "instance",
+     "out" : "mesh",
+     "to" : 73
+    },
+    {
+     "from" : 73,
+     "id" : 80,
+     "in" : "geometry",
+     "out" : "instances",
+     "to" : 74
+    },
+    {
+     "from" : 74,
+     "id" : 82,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 81
+    },
+    {
+     "from" : 48,
+     "id" : 84,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 83
+    },
+    {
+     "from" : 61,
+     "id" : 85,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 83
+    },
+    {
+     "from" : 66,
+     "id" : 86,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 83
+    },
+    {
+     "from" : 81,
+     "id" : 87,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 83
+    },
+    {
+     "from" : 88,
+     "id" : 90,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 89
+    },
+    {
+     "from" : 89,
+     "id" : 92,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 91
+    },
+    {
+     "from" : 93,
+     "id" : 95,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 94
+    },
+    {
+     "from" : 94,
+     "id" : 97,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 96
+    },
+    {
+     "from" : 48,
+     "id" : 99,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 98
+    },
+    {
+     "from" : 91,
+     "id" : 100,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 98
+    },
+    {
+     "from" : 96,
+     "id" : 101,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 98
+    },
+    {
+     "from" : 48,
+     "id" : 103,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 102
+    },
+    {
+     "from" : 83,
+     "id" : 104,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 102
+    },
+    {
+     "from" : 98,
+     "id" : 105,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 102
+    },
+    {
+     "from" : 1,
+     "id" : 107,
+     "in" : "a",
+     "out" : "front",
+     "to" : 106
+    },
+    {
+     "from" : 1,
+     "id" : 109,
+     "in" : "a",
+     "out" : "side",
+     "to" : 108
+    },
+    {
+     "from" : 1,
+     "id" : 111,
+     "in" : "a",
+     "out" : "floors",
+     "to" : 110
+    },
+    {
+     "from" : 1,
+     "id" : 114,
+     "in" : "a",
+     "out" : "seed",
+     "to" : 113
+    },
+    {
+     "from" : 108,
+     "id" : 116,
+     "in" : "a",
+     "out" : "value",
+     "to" : 115
+    },
+    {
+     "from" : 102,
+     "id" : 120,
+     "in" : "module",
+     "out" : "instances",
+     "to" : 112
+    },
+    {
+     "from" : 1,
+     "id" : 121,
+     "in" : "columns",
+     "out" : "front",
+     "to" : 112
+    },
+    {
+     "from" : 1,
+     "id" : 122,
+     "in" : "floors",
+     "out" : "floors",
+     "to" : 112
+    },
+    {
+     "from" : 113,
+     "id" : 123,
+     "in" : "seed",
+     "out" : "value",
+     "to" : 112
+    },
+    {
+     "from" : 115,
+     "id" : 124,
+     "in" : "z",
+     "out" : "value",
+     "to" : 117
+    },
+    {
+     "from" : 112,
+     "id" : 125,
+     "in" : "geometry",
+     "out" : "instances",
+     "to" : 118
+    },
+    {
+     "from" : 117,
+     "id" : 126,
+     "in" : "translation",
+     "out" : "vector",
+     "to" : 118
+    },
+    {
+     "from" : 118,
+     "id" : 127,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 119
+    },
+    {
+     "from" : 1,
+     "id" : 130,
+     "in" : "a",
+     "out" : "seed",
+     "to" : 129
+    },
+    {
+     "from" : 108,
+     "id" : 132,
+     "in" : "a",
+     "out" : "value",
+     "to" : 131
+    },
+    {
+     "from" : 102,
+     "id" : 136,
+     "in" : "module",
+     "out" : "instances",
+     "to" : 128
+    },
+    {
+     "from" : 1,
+     "id" : 137,
+     "in" : "columns",
+     "out" : "front",
+     "to" : 128
+    },
+    {
+     "from" : 1,
+     "id" : 138,
+     "in" : "floors",
+     "out" : "floors",
+     "to" : 128
+    },
+    {
+     "from" : 129,
+     "id" : 139,
+     "in" : "seed",
+     "out" : "value",
+     "to" : 128
+    },
+    {
+     "from" : 131,
+     "id" : 140,
+     "in" : "z",
+     "out" : "value",
+     "to" : 133
+    },
+    {
+     "from" : 128,
+     "id" : 141,
+     "in" : "geometry",
+     "out" : "instances",
+     "to" : 134
+    },
+    {
+     "from" : 133,
+     "id" : 142,
+     "in" : "translation",
+     "out" : "vector",
+     "to" : 134
+    },
+    {
+     "from" : 134,
+     "id" : 143,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 135
+    },
+    {
+     "from" : 1,
+     "id" : 146,
+     "in" : "a",
+     "out" : "seed",
+     "to" : 145
+    },
+    {
+     "from" : 106,
+     "id" : 148,
+     "in" : "a",
+     "out" : "value",
+     "to" : 147
+    },
+    {
+     "from" : 102,
+     "id" : 152,
+     "in" : "module",
+     "out" : "instances",
+     "to" : 144
+    },
+    {
+     "from" : 1,
+     "id" : 153,
+     "in" : "columns",
+     "out" : "side",
+     "to" : 144
+    },
+    {
+     "from" : 1,
+     "id" : 154,
+     "in" : "floors",
+     "out" : "floors",
+     "to" : 144
+    },
+    {
+     "from" : 145,
+     "id" : 155,
+     "in" : "seed",
+     "out" : "value",
+     "to" : 144
+    },
+    {
+     "from" : 147,
+     "id" : 156,
+     "in" : "z",
+     "out" : "value",
+     "to" : 149
+    },
+    {
+     "from" : 144,
+     "id" : 157,
+     "in" : "geometry",
+     "out" : "instances",
+     "to" : 150
+    },
+    {
+     "from" : 149,
+     "id" : 158,
+     "in" : "translation",
+     "out" : "vector",
+     "to" : 150
+    },
+    {
+     "from" : 150,
+     "id" : 159,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 151
+    },
+    {
+     "from" : 1,
+     "id" : 162,
+     "in" : "a",
+     "out" : "seed",
+     "to" : 161
+    },
+    {
+     "from" : 106,
+     "id" : 164,
+     "in" : "a",
+     "out" : "value",
+     "to" : 163
+    },
+    {
+     "from" : 102,
+     "id" : 168,
+     "in" : "module",
+     "out" : "instances",
+     "to" : 160
+    },
+    {
+     "from" : 1,
+     "id" : 169,
+     "in" : "columns",
+     "out" : "side",
+     "to" : 160
+    },
+    {
+     "from" : 1,
+     "id" : 170,
+     "in" : "floors",
+     "out" : "floors",
+     "to" : 160
+    },
+    {
+     "from" : 161,
+     "id" : 171,
+     "in" : "seed",
+     "out" : "value",
+     "to" : 160
+    },
+    {
+     "from" : 163,
+     "id" : 172,
+     "in" : "z",
+     "out" : "value",
+     "to" : 165
+    },
+    {
+     "from" : 160,
+     "id" : 173,
+     "in" : "geometry",
+     "out" : "instances",
+     "to" : 166
+    },
+    {
+     "from" : 165,
+     "id" : 174,
+     "in" : "translation",
+     "out" : "vector",
+     "to" : 166
+    },
+    {
+     "from" : 166,
+     "id" : 175,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 167
+    },
+    {
+     "from" : 106,
+     "id" : 180,
+     "in" : "size_x",
+     "out" : "value",
+     "to" : 177
+    },
+    {
+     "from" : 108,
+     "id" : 181,
+     "in" : "size_z",
+     "out" : "value",
+     "to" : 177
+    },
+    {
+     "from" : 110,
+     "id" : 183,
+     "in" : "a",
+     "out" : "value",
+     "to" : 182
+    },
+    {
+     "from" : 182,
+     "id" : 184,
+     "in" : "y",
+     "out" : "value",
+     "to" : 178
+    },
+    {
+     "from" : 177,
+     "id" : 185,
+     "in" : "points",
+     "out" : "mesh",
+     "to" : 179
+    },
+    {
+     "from" : 176,
+     "id" : 187,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 186
+    },
+    {
+     "from" : 186,
+     "id" : 189,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 188
+    },
+    {
+     "from" : 188,
+     "id" : 190,
+     "in" : "instance",
+     "out" : "geometry",
+     "to" : 179
+    },
+    {
+     "from" : 178,
+     "id" : 191,
+     "in" : "scale",
+     "out" : "vector",
+     "to" : 179
+    },
+    {
+     "from" : 106,
+     "id" : 197,
+     "in" : "a",
+     "out" : "value",
+     "to" : 196
+    },
+    {
+     "from" : 196,
+     "id" : 198,
+     "in" : "x",
+     "out" : "value",
+     "to" : 192
+    },
+    {
+     "from" : 108,
+     "id" : 200,
+     "in" : "a",
+     "out" : "value",
+     "to" : 199
+    },
+    {
+     "from" : 199,
+     "id" : 201,
+     "in" : "z",
+     "out" : "value",
+     "to" : 192
+    },
+    {
+     "from" : 192,
+     "id" : 202,
+     "in" : "size",
+     "out" : "vector",
+     "to" : 193
+    },
+    {
+     "from" : 110,
+     "id" : 204,
+     "in" : "a",
+     "out" : "value",
+     "to" : 203
+    },
+    {
+     "from" : 203,
+     "id" : 205,
+     "in" : "y",
+     "out" : "value",
+     "to" : 194
+    },
+    {
+     "from" : 193,
+     "id" : 206,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 195
+    },
+    {
+     "from" : 194,
+     "id" : 207,
+     "in" : "translation",
+     "out" : "vector",
+     "to" : 195
+    },
+    {
+     "from" : 195,
+     "id" : 209,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 208
+    },
+    {
+     "from" : 106,
+     "id" : 215,
+     "in" : "a",
+     "out" : "value",
+     "to" : 214
+    },
+    {
+     "from" : 214,
+     "id" : 216,
+     "in" : "x",
+     "out" : "value",
+     "to" : 210
+    },
+    {
+     "from" : 108,
+     "id" : 218,
+     "in" : "a",
+     "out" : "value",
+     "to" : 217
+    },
+    {
+     "from" : 217,
+     "id" : 219,
+     "in" : "z",
+     "out" : "value",
+     "to" : 210
+    },
+    {
+     "from" : 210,
+     "id" : 220,
+     "in" : "size",
+     "out" : "vector",
+     "to" : 211
+    },
+    {
+     "from" : 110,
+     "id" : 222,
+     "in" : "a",
+     "out" : "value",
+     "to" : 221
+    },
+    {
+     "from" : 221,
+     "id" : 223,
+     "in" : "y",
+     "out" : "value",
+     "to" : 212
+    },
+    {
+     "from" : 211,
+     "id" : 224,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 213
+    },
+    {
+     "from" : 212,
+     "id" : 225,
+     "in" : "translation",
+     "out" : "vector",
+     "to" : 213
+    },
+    {
+     "from" : 213,
+     "id" : 227,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 226
+    },
+    {
+     "from" : 106,
+     "id" : 233,
+     "in" : "a",
+     "out" : "value",
+     "to" : 232
+    },
+    {
+     "from" : 232,
+     "id" : 234,
+     "in" : "x",
+     "out" : "value",
+     "to" : 228
+    },
+    {
+     "from" : 108,
+     "id" : 236,
+     "in" : "a",
+     "out" : "value",
+     "to" : 235
+    },
+    {
+     "from" : 235,
+     "id" : 237,
+     "in" : "z",
+     "out" : "value",
+     "to" : 228
+    },
+    {
+     "from" : 228,
+     "id" : 238,
+     "in" : "size",
+     "out" : "vector",
+     "to" : 229
+    },
+    {
+     "from" : 110,
+     "id" : 240,
+     "in" : "a",
+     "out" : "value",
+     "to" : 239
+    },
+    {
+     "from" : 239,
+     "id" : 241,
+     "in" : "y",
+     "out" : "value",
+     "to" : 230
+    },
+    {
+     "from" : 229,
+     "id" : 242,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 231
+    },
+    {
+     "from" : 230,
+     "id" : 243,
+     "in" : "translation",
+     "out" : "vector",
+     "to" : 231
+    },
+    {
+     "from" : 231,
+     "id" : 245,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 244
+    },
+    {
+     "from" : 106,
+     "id" : 254,
+     "in" : "a",
+     "out" : "value",
+     "to" : 253
+    },
+    {
+     "from" : 253,
+     "id" : 255,
+     "in" : "size_x",
+     "out" : "value",
+     "to" : 246
+    },
+    {
+     "from" : 108,
+     "id" : 257,
+     "in" : "a",
+     "out" : "value",
+     "to" : 256
+    },
+    {
+     "from" : 256,
+     "id" : 258,
+     "in" : "size_z",
+     "out" : "value",
+     "to" : 246
+    },
+    {
+     "from" : 246,
+     "id" : 259,
+     "in" : "mesh",
+     "out" : "mesh",
+     "to" : 248
+    },
+    {
+     "from" : 1,
+     "id" : 260,
+     "in" : "seed",
+     "out" : "seed",
+     "to" : 248
+    },
+    {
+     "from" : 248,
+     "id" : 261,
+     "in" : "points",
+     "out" : "points",
+     "to" : 249
+    },
+    {
+     "from" : 247,
+     "id" : 263,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 262
+    },
+    {
+     "from" : 262,
+     "id" : 265,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 264
+    },
+    {
+     "from" : 264,
+     "id" : 266,
+     "in" : "instance",
+     "out" : "geometry",
+     "to" : 249
+    },
+    {
+     "from" : 250,
+     "id" : 267,
+     "in" : "scale",
+     "out" : "value",
+     "to" : 249
+    },
+    {
+     "from" : 110,
+     "id" : 269,
+     "in" : "a",
+     "out" : "value",
+     "to" : 268
+    },
+    {
+     "from" : 268,
+     "id" : 270,
+     "in" : "y",
+     "out" : "value",
+     "to" : 252
+    },
+    {
+     "from" : 249,
+     "id" : 271,
+     "in" : "geometry",
+     "out" : "instances",
+     "to" : 251
+    },
+    {
+     "from" : 252,
+     "id" : 272,
+     "in" : "translation",
+     "out" : "vector",
+     "to" : 251
+    },
+    {
+     "from" : 273,
+     "id" : 275,
+     "in" : "geometry",
+     "out" : "mesh",
+     "to" : 274
+    },
+    {
+     "from" : 119,
+     "id" : 277,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 276
+    },
+    {
+     "from" : 135,
+     "id" : 278,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 276
+    },
+    {
+     "from" : 151,
+     "id" : 279,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 276
+    },
+    {
+     "from" : 167,
+     "id" : 280,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 276
+    },
+    {
+     "from" : 179,
+     "id" : 281,
+     "in" : "geometry",
+     "out" : "instances",
+     "to" : 276
+    },
+    {
+     "from" : 208,
+     "id" : 282,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 276
+    },
+    {
+     "from" : 226,
+     "id" : 283,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 276
+    },
+    {
+     "from" : 244,
+     "id" : 284,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 276
+    },
+    {
+     "from" : 251,
+     "id" : 285,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 276
+    },
+    {
+     "from" : 274,
+     "id" : 286,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 276
+    },
+    {
+     "from" : 276,
+     "id" : 287,
+     "in" : "geometry",
+     "out" : "geometry",
+     "to" : 2
+    }
+   ],
+   "name" : "Procedural Architecture",
+   "nextId" : 291,
+   "nodes" : 
+   [
+    {
+     "id" : 1,
+     "type" : "group_input",
+     "x" : -700.0,
+     "y" : 700.0
+    },
+    {
+     "id" : 2,
+     "type" : "group_output",
+     "x" : 3250.0,
+     "y" : 1000.0
+    },
+    {
+     "id" : 3,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        2.5999999046325684,
+        0.89999997615814209,
+        0.30000001192092896,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 0.0
+    },
+    {
+     "id" : 4,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.44999998807907104,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 0.0
+    },
+    {
+     "id" : 6,
+     "parent" : 288,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Plaster",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 0.0
+    },
+    {
+     "id" : 8,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        2.5999999046325684,
+        0.5,
+        0.30000001192092896,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 170.0
+    },
+    {
+     "id" : 9,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        2.8499999046325684,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 170.0
+    },
+    {
+     "id" : 11,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Plaster",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 170.0
+    },
+    {
+     "id" : 13,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        0.62000000476837158,
+        3.0999999046325684,
+        0.30000001192092896,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 340.0
+    },
+    {
+     "id" : 14,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        -0.98999994993209839,
+        1.5499999523162842,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 340.0
+    },
+    {
+     "id" : 16,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Plaster",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 340.0
+    },
+    {
+     "id" : 18,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        0.62000000476837158,
+        3.0999999046325684,
+        0.30000001192092896,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 510.0
+    },
+    {
+     "id" : 19,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.98999994993209839,
+        1.5499999523162842,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 510.0
+    },
+    {
+     "id" : 21,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Plaster",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 510.0
+    },
+    {
+     "id" : 23,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        1.3999998569488525,
+        1.75,
+        0.05000000074505806,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 680.0
+    },
+    {
+     "id" : 24,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        1.7599999904632568,
+        0.059999998658895493,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 680.0
+    },
+    {
+     "id" : 26,
+     "parent" : 288,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Glass",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 680.0
+    },
+    {
+     "id" : 28,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        1.5999999046325684,
+        0.090000003576278687,
+        0.5,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 850.0
+    },
+    {
+     "id" : 29,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.93000000715255737,
+        -0.10000000149011612,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 850.0
+    },
+    {
+     "id" : 31,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Concrete",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 850.0
+    },
+    {
+     "id" : 33,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        0.070000000298023224,
+        1.75,
+        0.10000000149011612,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 1020.0
+    },
+    {
+     "id" : 34,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        1.7599999904632568,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 1020.0
+    },
+    {
+     "id" : 36,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Metal",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 1020.0
+    },
+    {
+     "id" : 38,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        1.3999998569488525,
+        0.070000000298023224,
+        0.10000000149011612,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 1190.0
+    },
+    {
+     "id" : 39,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        2.1500000953674316,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 1190.0
+    },
+    {
+     "id" : 41,
+     "parent" : 288,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Metal",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 1190.0
+    },
+    {
+     "id" : 43,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        1.6999999284744263,
+        0.15999999642372131,
+        0.41999998688697815,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 1360.0
+    },
+    {
+     "id" : 44,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        2.6800000667572021,
+        -0.059999998658895493,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 1360.0
+    },
+    {
+     "id" : 46,
+     "parent" : 288,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Concrete",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 1360.0
+    },
+    {
+     "id" : 48,
+     "parent" : 288,
+     "type" : "join_geometry",
+     "x" : 480.0,
+     "y" : 300.0
+    },
+    {
+     "id" : 58,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        2.0999999046325684,
+        0.14000000059604645,
+        1.1000000238418579,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 1560.0
+    },
+    {
+     "id" : 59,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.070000000298023224,
+        -0.64999997615814209,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 1560.0
+    },
+    {
+     "id" : 61,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Concrete",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 1560.0
+    },
+    {
+     "id" : 63,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        2.0999999046325684,
+        0.059999998658895493,
+        0.059999998658895493,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 1730.0
+    },
+    {
+     "id" : 64,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        1.0,
+        -1.1599999666213989,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 1730.0
+    },
+    {
+     "id" : 66,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Metal",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 1730.0
+    },
+    {
+     "id" : 68,
+     "parent" : 289,
+     "type" : "points",
+     "values" : 
+     {
+      "count" : 
+      {
+       "v" : 
+       [
+        15.0,
+        15.0,
+        15.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 1960.0
+    },
+    {
+     "id" : 69,
+     "parent" : 289,
+     "type" : "index",
+     "x" : -400.0,
+     "y" : 1960.0
+    },
+    {
+     "id" : 70,
+     "parent" : 289,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 1.0
+      },
+      "mode" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "map_range",
+     "values" : 
+     {
+      "from_max" : 
+      {
+       "v" : 
+       [
+        14.0,
+        14.0,
+        14.0,
+        1.0
+       ]
+      },
+      "to_max" : 
+      {
+       "v" : 
+       [
+        0.99999994039535522,
+        0.99999994039535522,
+        0.99999994039535522,
+        1.0
+       ]
+      },
+      "to_min" : 
+      {
+       "v" : 
+       [
+        -0.99999994039535522,
+        -0.99999994039535522,
+        -0.99999994039535522,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 1960.0
+    },
+    {
+     "id" : 71,
+     "parent" : 289,
+     "type" : "combine_xyz",
+     "values" : 
+     {
+      "y" : 
+      {
+       "v" : 
+       [
+        0.55000001192092896,
+        0.55000001192092896,
+        0.55000001192092896,
+        1.0
+       ]
+      },
+      "z" : 
+      {
+       "v" : 
+       [
+        -1.1599999666213989,
+        -1.1599999666213989,
+        -1.1599999666213989,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 2200.0
+    },
+    {
+     "id" : 72,
+     "parent" : 289,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        0.029999999329447746,
+        0.89999997615814209,
+        0.029999999329447746,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 2160.0
+    },
+    {
+     "id" : 73,
+     "parent" : 289,
+     "type" : "instance_on_points",
+     "x" : 220.0,
+     "y" : 1960.0
+    },
+    {
+     "id" : 74,
+     "parent" : 289,
+     "type" : "realize_instances",
+     "x" : 420.0,
+     "y" : 1960.0
+    },
+    {
+     "id" : 81,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Metal",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 620.0,
+     "y" : 1960.0
+    },
+    {
+     "id" : 83,
+     "type" : "join_geometry",
+     "x" : 860.0,
+     "y" : 1560.0
+    },
+    {
+     "id" : 88,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        0.55000001192092896,
+        1.75,
+        0.059999998658895493,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 2500.0
+    },
+    {
+     "id" : 89,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        -0.96999990940093994,
+        1.7599999904632568,
+        -0.18000000715255737,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 2500.0
+    },
+    {
+     "id" : 91,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Roof",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 2500.0
+    },
+    {
+     "id" : 93,
+     "type" : "mesh_cube",
+     "values" : 
+     {
+      "size" : 
+      {
+       "v" : 
+       [
+        0.55000001192092896,
+        1.75,
+        0.059999998658895493,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 2670.0
+    },
+    {
+     "id" : 94,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.96999990940093994,
+        1.7599999904632568,
+        -0.18000000715255737,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 2670.0
+    },
+    {
+     "id" : 96,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Roof",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 2670.0
+    },
+    {
+     "id" : 98,
+     "type" : "join_geometry",
+     "x" : 480.0,
+     "y" : 2500.0
+    },
+    {
+     "id" : 102,
+     "type" : "geometry_to_instance",
+     "x" : 1060.0,
+     "y" : 300.0
+    },
+    {
+     "id" : 106,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        2.5999999046325684,
+        2.5999999046325684,
+        2.5999999046325684,
+        1.0
+       ]
+      }
+     },
+     "x" : 1060.0,
+     "y" : 700.0
+    },
+    {
+     "id" : 108,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        2.5999999046325684,
+        2.5999999046325684,
+        2.5999999046325684,
+        1.0
+       ]
+      }
+     },
+     "x" : 1060.0,
+     "y" : 900.0
+    },
+    {
+     "id" : 110,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        3.0999999046325684,
+        3.0999999046325684,
+        3.0999999046325684,
+        1.0
+       ]
+      }
+     },
+     "x" : 1060.0,
+     "y" : 1100.0
+    },
+    {
+     "group" : "facade",
+     "id" : 112,
+     "type" : "group",
+     "values" : 
+     {
+      "bay" : 
+      {
+       "v" : 
+       [
+        2.5999999046325684,
+        2.5999999046325684,
+        2.5999999046325684,
+        1.0
+       ]
+      },
+      "height" : 
+      {
+       "v" : 
+       [
+        3.0999999046325684,
+        3.0999999046325684,
+        3.0999999046325684,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 0.0
+    },
+    {
+     "id" : 113,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 260.0
+    },
+    {
+     "id" : 115,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        -0.5,
+        -0.5,
+        -0.5,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 180.0
+    },
+    {
+     "id" : 117,
+     "type" : "combine_xyz",
+     "x" : 1700.0,
+     "y" : 180.0
+    },
+    {
+     "id" : 118,
+     "type" : "transform_geometry",
+     "x" : 1700.0,
+     "y" : 0.0
+    },
+    {
+     "id" : 119,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1900.0,
+     "y" : 0.0
+    },
+    {
+     "group" : "facade",
+     "id" : 128,
+     "type" : "group",
+     "values" : 
+     {
+      "bay" : 
+      {
+       "v" : 
+       [
+        2.5999999046325684,
+        2.5999999046325684,
+        2.5999999046325684,
+        1.0
+       ]
+      },
+      "height" : 
+      {
+       "v" : 
+       [
+        3.0999999046325684,
+        3.0999999046325684,
+        3.0999999046325684,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 500.0
+    },
+    {
+     "id" : 129,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        17.0,
+        17.0,
+        17.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 760.0
+    },
+    {
+     "id" : 131,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        -0.5,
+        -0.5,
+        -0.5,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 680.0
+    },
+    {
+     "id" : 133,
+     "type" : "combine_xyz",
+     "x" : 1700.0,
+     "y" : 680.0
+    },
+    {
+     "id" : 134,
+     "type" : "transform_geometry",
+     "x" : 1700.0,
+     "y" : 500.0
+    },
+    {
+     "id" : 135,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        3.1415927410125732,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1900.0,
+     "y" : 500.0
+    },
+    {
+     "group" : "facade",
+     "id" : 144,
+     "type" : "group",
+     "values" : 
+     {
+      "bay" : 
+      {
+       "v" : 
+       [
+        2.5999999046325684,
+        2.5999999046325684,
+        2.5999999046325684,
+        1.0
+       ]
+      },
+      "height" : 
+      {
+       "v" : 
+       [
+        3.0999999046325684,
+        3.0999999046325684,
+        3.0999999046325684,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 1000.0
+    },
+    {
+     "id" : 145,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        31.0,
+        31.0,
+        31.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 1260.0
+    },
+    {
+     "id" : 147,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        -0.5,
+        -0.5,
+        -0.5,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 1180.0
+    },
+    {
+     "id" : 149,
+     "type" : "combine_xyz",
+     "x" : 1700.0,
+     "y" : 1180.0
+    },
+    {
+     "id" : 150,
+     "type" : "transform_geometry",
+     "x" : 1700.0,
+     "y" : 1000.0
+    },
+    {
+     "id" : 151,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        1.5707963705062866,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1900.0,
+     "y" : 1000.0
+    },
+    {
+     "group" : "facade",
+     "id" : 160,
+     "type" : "group",
+     "values" : 
+     {
+      "bay" : 
+      {
+       "v" : 
+       [
+        2.5999999046325684,
+        2.5999999046325684,
+        2.5999999046325684,
+        1.0
+       ]
+      },
+      "height" : 
+      {
+       "v" : 
+       [
+        3.0999999046325684,
+        3.0999999046325684,
+        3.0999999046325684,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 1500.0
+    },
+    {
+     "id" : 161,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        47.0,
+        47.0,
+        47.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 1760.0
+    },
+    {
+     "id" : 163,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        -0.5,
+        -0.5,
+        -0.5,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 1680.0
+    },
+    {
+     "id" : 165,
+     "type" : "combine_xyz",
+     "x" : 1700.0,
+     "y" : 1680.0
+    },
+    {
+     "id" : 166,
+     "type" : "transform_geometry",
+     "x" : 1700.0,
+     "y" : 1500.0
+    },
+    {
+     "id" : 167,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        -1.5707963705062866,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1900.0,
+     "y" : 1500.0
+    },
+    {
+     "id" : 176,
+     "type" : "mesh_cylinder",
+     "values" : 
+     {
+      "radius" : 
+      {
+       "v" : 
+       [
+        0.34000000357627869,
+        0.34000000357627869,
+        0.34000000357627869,
+        1.0
+       ]
+      },
+      "segments" : 
+      {
+       "v" : 
+       [
+        20.0,
+        20.0,
+        20.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 2100.0
+    },
+    {
+     "id" : 177,
+     "type" : "mesh_grid",
+     "values" : 
+     {
+      "vx" : 
+      {
+       "v" : 
+       [
+        2.0,
+        2.0,
+        2.0,
+        1.0
+       ]
+      },
+      "vz" : 
+      {
+       "v" : 
+       [
+        2.0,
+        2.0,
+        2.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 2300.0
+    },
+    {
+     "id" : 178,
+     "type" : "combine_xyz",
+     "values" : 
+     {
+      "x" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "z" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 2520.0
+    },
+    {
+     "id" : 179,
+     "type" : "instance_on_points",
+     "x" : 1700.0,
+     "y" : 2100.0
+    },
+    {
+     "id" : 182,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.5,
+        0.5,
+        0.5,
+        1.0
+       ]
+      }
+     },
+     "x" : 1100.0,
+     "y" : 2520.0
+    },
+    {
+     "id" : 186,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.5,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 2300.0
+    },
+    {
+     "id" : 188,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Concrete",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 2100.0
+    },
+    {
+     "id" : 192,
+     "type" : "combine_xyz",
+     "values" : 
+     {
+      "y" : 
+      {
+       "v" : 
+       [
+        0.34999999403953552,
+        0.34999999403953552,
+        0.34999999403953552,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 2800.0
+    },
+    {
+     "id" : 193,
+     "type" : "mesh_cube",
+     "x" : 1700.0,
+     "y" : 2800.0
+    },
+    {
+     "id" : 194,
+     "type" : "combine_xyz",
+     "x" : 1700.0,
+     "y" : 3000.0
+    },
+    {
+     "id" : 195,
+     "type" : "transform_geometry",
+     "x" : 1900.0,
+     "y" : 2800.0
+    },
+    {
+     "id" : 196,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        1.1000000238418579,
+        1.1000000238418579,
+        1.1000000238418579,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 2800.0
+    },
+    {
+     "id" : 199,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        1.1000000238418579,
+        1.1000000238418579,
+        1.1000000238418579,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 3000.0
+    },
+    {
+     "id" : 203,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.17000000178813934,
+        0.17000000178813934,
+        0.17000000178813934,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 3000.0
+    },
+    {
+     "id" : 208,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Concrete",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 2100.0,
+     "y" : 2800.0
+    },
+    {
+     "id" : 210,
+     "type" : "combine_xyz",
+     "values" : 
+     {
+      "y" : 
+      {
+       "v" : 
+       [
+        0.69999998807907104,
+        0.69999998807907104,
+        0.69999998807907104,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 3250.0
+    },
+    {
+     "id" : 211,
+     "type" : "mesh_cube",
+     "x" : 1700.0,
+     "y" : 3250.0
+    },
+    {
+     "id" : 212,
+     "type" : "combine_xyz",
+     "x" : 1700.0,
+     "y" : 3450.0
+    },
+    {
+     "id" : 213,
+     "type" : "transform_geometry",
+     "x" : 1900.0,
+     "y" : 3250.0
+    },
+    {
+     "id" : 214,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.5,
+        0.5,
+        0.5,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 3250.0
+    },
+    {
+     "id" : 217,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.5,
+        0.5,
+        0.5,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 3450.0
+    },
+    {
+     "id" : 221,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.60000002384185791,
+        0.60000002384185791,
+        0.60000002384185791,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 3450.0
+    },
+    {
+     "id" : 226,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Plaster",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 2100.0,
+     "y" : 3250.0
+    },
+    {
+     "id" : 228,
+     "type" : "combine_xyz",
+     "values" : 
+     {
+      "y" : 
+      {
+       "v" : 
+       [
+        0.10000000149011612,
+        0.10000000149011612,
+        0.10000000149011612,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 3700.0
+    },
+    {
+     "id" : 229,
+     "type" : "mesh_cube",
+     "x" : 1700.0,
+     "y" : 3700.0
+    },
+    {
+     "id" : 230,
+     "type" : "combine_xyz",
+     "x" : 1700.0,
+     "y" : 3900.0
+    },
+    {
+     "id" : 231,
+     "type" : "transform_geometry",
+     "x" : 1900.0,
+     "y" : 3700.0
+    },
+    {
+     "id" : 232,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 3700.0
+    },
+    {
+     "id" : 235,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 1300.0,
+     "y" : 3900.0
+    },
+    {
+     "id" : 239,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.98000001907348633,
+        0.98000001907348633,
+        0.98000001907348633,
+        1.0
+       ]
+      }
+     },
+     "x" : 1500.0,
+     "y" : 3900.0
+    },
+    {
+     "id" : 244,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Roof",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 2100.0,
+     "y" : 3700.0
+    },
+    {
+     "id" : 246,
+     "parent" : 290,
+     "type" : "mesh_grid",
+     "x" : 2100.0,
+     "y" : 4200.0
+    },
+    {
+     "id" : 247,
+     "parent" : 290,
+     "type" : "mesh_cube",
+     "x" : 2100.0,
+     "y" : 4420.0
+    },
+    {
+     "id" : 248,
+     "parent" : 290,
+     "properties" : 
+     {
+      "method" : 
+      {
+       "n" : 1.0
+      }
+     },
+     "type" : "distribute_points_on_faces",
+     "values" : 
+     {
+      "density" : 
+      {
+       "v" : 
+       [
+        0.5,
+        0.5,
+        0.5,
+        1.0
+       ]
+      },
+      "distance" : 
+      {
+       "v" : 
+       [
+        2.2999999523162842,
+        2.2999999523162842,
+        2.2999999523162842,
+        1.0
+       ]
+      }
+     },
+     "x" : 2300.0,
+     "y" : 4200.0
+    },
+    {
+     "id" : 249,
+     "parent" : 290,
+     "type" : "instance_on_points",
+     "x" : 2500.0,
+     "y" : 4200.0
+    },
+    {
+     "id" : 250,
+     "parent" : 290,
+     "properties" : 
+     {
+      "type" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "random_value",
+     "values" : 
+     {
+      "max" : 
+      {
+       "v" : 
+       [
+        1.8999999761581421,
+        1.6000000238418579,
+        1.6000000238418579,
+        1.0
+       ]
+      },
+      "min" : 
+      {
+       "v" : 
+       [
+        0.80000001192092896,
+        0.69999998807907104,
+        0.69999998807907104,
+        1.0
+       ]
+      }
+     },
+     "x" : 2300.0,
+     "y" : 4480.0
+    },
+    {
+     "id" : 251,
+     "parent" : 290,
+     "type" : "transform_geometry",
+     "x" : 2700.0,
+     "y" : 4200.0
+    },
+    {
+     "id" : 252,
+     "parent" : 290,
+     "type" : "combine_xyz",
+     "x" : 2500.0,
+     "y" : 4480.0
+    },
+    {
+     "id" : 253,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.69999998807907104,
+        0.69999998807907104,
+        0.69999998807907104,
+        1.0
+       ]
+      }
+     },
+     "x" : 1900.0,
+     "y" : 4200.0
+    },
+    {
+     "id" : 256,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.69999998807907104,
+        0.69999998807907104,
+        0.69999998807907104,
+        1.0
+       ]
+      }
+     },
+     "x" : 1900.0,
+     "y" : 4400.0
+    },
+    {
+     "id" : 262,
+     "type" : "transform_geometry",
+     "values" : 
+     {
+      "rotation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "scale" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      },
+      "translation" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.5,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 2300.0,
+     "y" : 4700.0
+    },
+    {
+     "id" : 264,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Metal",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 2500.0,
+     "y" : 4700.0
+    },
+    {
+     "id" : 268,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 0.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 2300.0,
+     "y" : 4900.0
+    },
+    {
+     "id" : 273,
+     "type" : "mesh_plane",
+     "values" : 
+     {
+      "size_x" : 
+      {
+       "v" : 
+       [
+        46.0,
+        46.0,
+        46.0,
+        1.0
+       ]
+      },
+      "size_z" : 
+      {
+       "v" : 
+       [
+        46.0,
+        46.0,
+        46.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 2300.0,
+     "y" : 5200.0
+    },
+    {
+     "id" : 274,
+     "type" : "set_material",
+     "values" : 
+     {
+      "material" : 
+      {
+       "text" : "builtin:Concrete",
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 2500.0,
+     "y" : 5200.0
+    },
+    {
+     "id" : 276,
+     "type" : "join_geometry",
+     "x" : 3000.0,
+     "y" : 1000.0
+    },
+    {
+     "height" : 1620.0,
+     "id" : 288,
+     "label" : "窓の部品",
+     "type" : "frame",
+     "width" : 516.0,
+     "x" : 176.0,
+     "y" : -44.0
+    },
+    {
+     "height" : 500.0,
+     "id" : 289,
+     "label" : "手すり",
+     "type" : "frame",
+     "width" : 1056.0,
+     "x" : -424.0,
+     "y" : 1916.0
+    },
+    {
+     "height" : 540.0,
+     "id" : 290,
+     "label" : "屋上",
+     "type" : "frame",
+     "width" : 836.0,
+     "x" : 2076.0,
+     "y" : 4156.0
+    }
+   ],
+   "outputs" : 
+   [
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     },
+     "id" : "geometry",
+     "max" : 0.0,
+     "min" : 0.0,
+     "name" : "Geometry",
+     "type" : "Geometry"
+    }
+   ]
+  },
+  {
+   "id" : "facade",
+   "inputs" : 
+   [
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     },
+     "id" : "module",
+     "max" : 0.0,
+     "min" : 0.0,
+     "name" : "Module",
+     "type" : "Instances"
+    },
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       5.0,
+       5.0,
+       5.0,
+       1.0
+      ]
+     },
+     "id" : "columns",
+     "max" : 100.0,
+     "min" : 1.0,
+     "name" : "Columns",
+     "type" : "Integer"
+    },
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       6.0,
+       6.0,
+       6.0,
+       1.0
+      ]
+     },
+     "id" : "floors",
+     "max" : 200.0,
+     "min" : 1.0,
+     "name" : "Floors",
+     "type" : "Integer"
+    },
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       3.0,
+       3.0,
+       3.0,
+       1.0
+      ]
+     },
+     "id" : "bay",
+     "max" : 100.0,
+     "min" : 0.10000000149011612,
+     "name" : "Bay Width",
+     "type" : "Float"
+    },
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       3.2000000476837158,
+       3.2000000476837158,
+       3.2000000476837158,
+       1.0
+      ]
+     },
+     "id" : "height",
+     "max" : 100.0,
+     "min" : 0.10000000149011612,
+     "name" : "Floor Height",
+     "type" : "Float"
+    },
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     },
+     "id" : "seed",
+     "max" : 1000.0,
+     "min" : 0.0,
+     "name" : "Seed",
+     "type" : "Integer"
+    }
+   ],
+   "links" : 
+   [
+    {
+     "from" : 1,
+     "id" : 4,
+     "in" : "a",
+     "out" : "columns",
+     "to" : 3
+    },
+    {
+     "from" : 1,
+     "id" : 5,
+     "in" : "b",
+     "out" : "floors",
+     "to" : 3
+    },
+    {
+     "from" : 6,
+     "id" : 8,
+     "in" : "a",
+     "out" : "value",
+     "to" : 7
+    },
+    {
+     "from" : 1,
+     "id" : 9,
+     "in" : "b",
+     "out" : "columns",
+     "to" : 7
+    },
+    {
+     "from" : 6,
+     "id" : 11,
+     "in" : "a",
+     "out" : "value",
+     "to" : 10
+    },
+    {
+     "from" : 1,
+     "id" : 12,
+     "in" : "b",
+     "out" : "columns",
+     "to" : 10
+    },
+    {
+     "from" : 10,
+     "id" : 14,
+     "in" : "a",
+     "out" : "value",
+     "to" : 13
+    },
+    {
+     "from" : 1,
+     "id" : 16,
+     "in" : "a",
+     "out" : "columns",
+     "to" : 15
+    },
+    {
+     "from" : 15,
+     "id" : 18,
+     "in" : "a",
+     "out" : "value",
+     "to" : 17
+    },
+    {
+     "from" : 7,
+     "id" : 20,
+     "in" : "a",
+     "out" : "value",
+     "to" : 19
+    },
+    {
+     "from" : 17,
+     "id" : 21,
+     "in" : "b",
+     "out" : "value",
+     "to" : 19
+    },
+    {
+     "from" : 19,
+     "id" : 23,
+     "in" : "a",
+     "out" : "value",
+     "to" : 22
+    },
+    {
+     "from" : 1,
+     "id" : 24,
+     "in" : "b",
+     "out" : "bay",
+     "to" : 22
+    },
+    {
+     "from" : 13,
+     "id" : 26,
+     "in" : "a",
+     "out" : "value",
+     "to" : 25
+    },
+    {
+     "from" : 1,
+     "id" : 27,
+     "in" : "b",
+     "out" : "height",
+     "to" : 25
+    },
+    {
+     "from" : 22,
+     "id" : 32,
+     "in" : "x",
+     "out" : "value",
+     "to" : 28
+    },
+    {
+     "from" : 25,
+     "id" : 33,
+     "in" : "y",
+     "out" : "value",
+     "to" : 28
+    },
+    {
+     "from" : 3,
+     "id" : 34,
+     "in" : "count",
+     "out" : "value",
+     "to" : 29
+    },
+    {
+     "from" : 28,
+     "id" : 35,
+     "in" : "position",
+     "out" : "vector",
+     "to" : 29
+    },
+    {
+     "from" : 1,
+     "id" : 36,
+     "in" : "seed",
+     "out" : "seed",
+     "to" : 30
+    },
+    {
+     "from" : 29,
+     "id" : 37,
+     "in" : "points",
+     "out" : "points",
+     "to" : 31
+    },
+    {
+     "from" : 1,
+     "id" : 38,
+     "in" : "instance",
+     "out" : "module",
+     "to" : 31
+    },
+    {
+     "from" : 30,
+     "id" : 39,
+     "in" : "index",
+     "out" : "value",
+     "to" : 31
+    },
+    {
+     "from" : 31,
+     "id" : 40,
+     "in" : "instances",
+     "out" : "instances",
+     "to" : 2
+    }
+   ],
+   "name" : "Facade",
+   "nextId" : 41,
+   "nodes" : 
+   [
+    {
+     "id" : 1,
+     "type" : "group_input",
+     "x" : -500.0,
+     "y" : 0.0
+    },
+    {
+     "id" : 2,
+     "type" : "group_output",
+     "x" : 1100.0,
+     "y" : 0.0
+    },
+    {
+     "id" : 3,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : -200.0,
+     "y" : 0.0
+    },
+    {
+     "id" : 6,
+     "type" : "index",
+     "x" : -200.0,
+     "y" : 200.0
+    },
+    {
+     "id" : 7,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 17.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 200.0
+    },
+    {
+     "id" : 10,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 3.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 400.0
+    },
+    {
+     "id" : 13,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 14.0
+      }
+     },
+     "type" : "math",
+     "x" : 200.0,
+     "y" : 400.0
+    },
+    {
+     "id" : 15,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 1.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 0.0,
+     "y" : 600.0
+    },
+    {
+     "id" : 17,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.5,
+        0.5,
+        0.5,
+        1.0
+       ]
+      }
+     },
+     "x" : 200.0,
+     "y" : 600.0
+    },
+    {
+     "id" : 19,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 1.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 400.0,
+     "y" : 200.0
+    },
+    {
+     "id" : 22,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 600.0,
+     "y" : 200.0
+    },
+    {
+     "id" : 25,
+     "properties" : 
+     {
+      "clamp" : 
+      {
+       "n" : 0.0
+      },
+      "operation" : 
+      {
+       "n" : 2.0
+      }
+     },
+     "type" : "math",
+     "values" : 
+     {
+      "b" : 
+      {
+       "v" : 
+       [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 400.0,
+     "y" : 400.0
+    },
+    {
+     "id" : 28,
+     "type" : "combine_xyz",
+     "x" : 600.0,
+     "y" : 420.0
+    },
+    {
+     "id" : 29,
+     "type" : "points",
+     "x" : 700.0,
+     "y" : 0.0
+    },
+    {
+     "id" : 30,
+     "properties" : 
+     {
+      "type" : 
+      {
+       "n" : 1.0
+      }
+     },
+     "type" : "random_value",
+     "values" : 
+     {
+      "max" : 
+      {
+       "v" : 
+       [
+        2.0,
+        2.0,
+        2.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 700.0,
+     "y" : 240.0
+    },
+    {
+     "id" : 31,
+     "type" : "instance_on_points",
+     "values" : 
+     {
+      "pick" : 
+      {
+       "v" : 
+       [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+       ]
+      }
+     },
+     "x" : 900.0,
+     "y" : 0.0
+    }
+   ],
+   "outputs" : 
+   [
+    {
+     "default" : 
+     {
+      "v" : 
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     },
+     "id" : "instances",
+     "max" : 0.0,
+     "min" : 0.0,
+     "name" : "Instances",
+     "type" : "Instances"
+    }
+   ]
+  }
+ ],
+ "version" : 1
+}

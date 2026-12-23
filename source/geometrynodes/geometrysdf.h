@@ -45,6 +45,8 @@ namespace GeoNodes
         float Threshold = 0;
         bool Sharp = false;        // Dual Contouring（角を残す）。false は Surface Nets
         size_t MaxCells = 256u * 256u * 256u;
+        // 距離の信頼度（SdfNode::StepScale）。0 より大きいと、表面から十分離れた塊の計算を省く
+        float StepScale = 0;
     };
     // 格子の符号変化から四角形メッシュを作る。上限を超えると VoxelSize を広げ、actual に実際の値を返す
     Mesh ExtractSurface(const Program& distance, const Bounds& box, const SurfaceSettings& settings, float& actual);

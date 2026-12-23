@@ -195,6 +195,13 @@ static void TestInstances()
     // 同じ設定なら必ず同じ点になる
     const auto again = Run(b.Doc);
     CHECK(again.Geometry.MeshData->Positions.Get() == e.Geometry.MeshData->Positions.Get());
+    // 片方だけが色を持つ形状を結合しても、持たない側は黒にならない
+    GraphBuilder j;
+    const Port red = j.Add("mesh_cube", 0, 0), paint = j.Add("attribute_to_material", 100, 0), plain = j.Add("mesh_cube", 0, 200), both = j.Add("join_geometry", 200, 0);
+    j.Set(paint, "color", Float4{1, 0, 0, 1}).Link(red, paint, "geometry").Link(paint, both, "geometry").Link(plain, both, "geometry").Finish(both);
+    const auto joined = Run(j.Doc).Geometry;
+    const auto colors = std::get<std::vector<Float4>>(*joined.MeshData->Attributes.Find("color")->Data);
+    CHECK(colors.size() == 48 && colors.front() == Float4(1, 0, 0, 1) && colors.back() == Float4(1, 1, 1, 1));
     // ポアソンディスク：最小距離を守る
     b.Prop(points, "method", 1).Set(points, "distance", 0.3f).Set(points, "density", 60.f);
     b.Finish(points);

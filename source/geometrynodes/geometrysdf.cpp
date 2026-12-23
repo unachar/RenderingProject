@@ -360,22 +360,47 @@ namespace GeoNodes
         actual = FitVoxel(box.Size(), settings.VoxelSize, settings.MaxCells);
         const Lattice g = MakeLattice(box, actual);
         std::vector<float> d(g.Count());
-        ParallelFor(g.N[2], 1, [&](size_t zb, size_t ze) {
-            std::vector<Float3> p(static_cast<size_t>(g.N[0]) * g.N[1]);
-            for (size_t z = zb; z < ze; ++z)
+        // 面が格子点とほぼ重なると、丸め誤差で符号がまだらになり面が壊れる。ごく小さい値は外側にそろえる
+        const float tiny = g.H * 1e-3f;
+        const auto clean = [&](float raw) {
+            const float v = std::isfinite(raw) ? raw - settings.Threshold : g.H;
+            return std::fabs(v) < tiny ? tiny : v;
+        };
+        // 8 点角の塊ごとに中心の距離を見て、面が届かない塊は中心の値で埋める（符号だけが使われる）。
+        // StepScale は推定値なので、必要な距離に 1.5 倍の余裕を取る
+        constexpr int kBlock = 8;
+        const int bx = (g.N[0] + kBlock - 1) / kBlock, by = (g.N[1] + kBlock - 1) / kBlock, bz = (g.N[2] + kBlock - 1) / kBlock;
+        std::vector<float> center(static_cast<size_t>(bx) * by * bz);
+        if (settings.StepScale > 0)
+        {
+            std::vector<Float3> p(center.size());
+            for (size_t i = 0; i < p.size(); ++i)
+                p[i] = g.Origin + Float3(float(i % bx) + 0.5f, float(i / bx % by) + 0.5f, float(i / (size_t(bx) * by)) + 0.5f) * (g.H * kBlock) - Float3(g.H * 0.5f);
+            distance.RunScalar(p.data(), p.size(), center.data());
+        }
+        const float reach = settings.StepScale > 0 ? 1.5f * std::sqrt(3.0f) * 0.5f * kBlock * g.H / settings.StepScale : 0;
+        ParallelFor(center.size(), 1, [&](size_t begin, size_t end) {
+            Float3 p[kBlock * kBlock * kBlock];
+            float value[kBlock * kBlock * kBlock];
+            for (size_t block = begin; block < end; ++block)
             {
-                for (int y = 0; y < g.N[1]; ++y)
-                    for (int x = 0; x < g.N[0]; ++x)
-                        p[x + static_cast<size_t>(g.N[0]) * y] = g.At(x, y, static_cast<int>(z));
-                float* out = &d[g.Index(0, 0, static_cast<int>(z))];
-                distance.RunScalar(p.data(), p.size(), out, false);
-                // 面が格子点とほぼ重なると、丸め誤差で符号がまだらになり面が壊れる。ごく小さい値は外側にそろえる
-                const float tiny = g.H * 1e-3f;
-                for (size_t i = 0; i < p.size(); ++i)
+                const int x0 = static_cast<int>(block % bx) * kBlock, y0 = static_cast<int>(block / bx % by) * kBlock, z0 = static_cast<int>(block / (static_cast<size_t>(bx) * by)) * kBlock;
+                const int x1 = (std::min)(x0 + kBlock, g.N[0]), y1 = (std::min)(y0 + kBlock, g.N[1]), z1 = (std::min)(z0 + kBlock, g.N[2]);
+                const bool skip = settings.StepScale > 0 && std::isfinite(center[block]) && std::fabs(center[block] - settings.Threshold) > reach;
+                size_t n = 0;
+                if (!skip)
                 {
-                    const float v = std::isfinite(out[i]) ? out[i] - settings.Threshold : g.H;
-                    out[i] = std::fabs(v) < tiny ? tiny : v;
+                    for (int z = z0; z < z1; ++z)
+                        for (int y = y0; y < y1; ++y)
+                            for (int x = x0; x < x1; ++x)
+                                p[n++] = g.At(x, y, z);
+                    distance.RunScalar(p, n, value, false);
                 }
+                n = 0;
+                for (int z = z0; z < z1; ++z)
+                    for (int y = y0; y < y1; ++y)
+                        for (int x = x0; x < x1; ++x)
+                            d[g.Index(x, y, z)] = skip ? center[block] - settings.Threshold : clean(value[n++]);
             }
         });
         CloseBorder(g, d);

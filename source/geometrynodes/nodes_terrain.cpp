@@ -118,25 +118,27 @@ namespace GeoNodes
         {
             NodeBuilder b(list, type, name, kTerrain, description, keywords);
             return b.FloatIn("density", "Density", 1, 0, 1e5f).FloatIn("max_slope", "Max Slope", slope, 0, kPi / 2).AsAngle()
-                .FloatIn("altitude_min", "Altitude Min", lo, -1e6f, 1e6f).FloatIn("altitude_max", "Altitude Max", hi, -1e6f, 1e6f).FloatIn("clumping", "Clumping", 0.5f, 0, 1).FloatIn("clump_scale", "Clump Scale", 0.15f, 0.0001f, 1000).IntIn("seed", "Seed", 0, 0, 100000)
+                .FloatIn("altitude_min", "Altitude Min", lo, -1e6f, 1e6f).FloatIn("altitude_max", "Altitude Max", hi, -1e6f, 1e6f).FloatIn("clumping", "Clumping", 0.5f, 0, 1).FloatIn("clump_scale", "Clump Scale", 0.15f, 0.0001f, 1000).IntIn("seed", "Seed", 0, 0, 100000).VecIn("up", "Up", {0, 1, 0}, kField).Tip("上とみなす向き。惑星では Position をつなぎます")
                 .Out("density", "Density", F, SocketUse::Source).Gpu();
         }
-        FieldPtr SlopeWeight(float limit) // 傾きが limit を超えると 0
+        // 面がどれだけ上を向いているか（1 = 水平、0 = 垂直）。惑星では Up に Position をつなぐ
+        FieldPtr Flatness(const FieldPtr& up) { return Op(GEO_OP_DOT, F, {Op(GEO_OP_NORMALIZE, V, {Fields::Normal()}), Op(GEO_OP_NORMALIZE, V, {up})}); }
+        FieldPtr SlopeWeight(float limit, const FieldPtr& flat) // 傾きが limit を超えると 0
         {
             const float edge = std::cos(std::clamp(limit, 0.0f, kPi / 2));
-            return Smooth(edge - 0.04f, (std::min)(edge + 0.08f, 1.0f), Y(Fields::Normal()));
+            return Smooth(edge - 0.04f, (std::min)(edge + 0.08f, 1.0f), flat);
         }
         void RunDistribution(ExecContext& c, bool rocks)
         {
-            const FieldPtr p = Fields::Position(), y = Y(p);
+            const FieldPtr p = Fields::Position(), y = Y(p), flat = Flatness(c.Field("up"));
             const float lo = c.Float("altitude_min"), hi = c.Float("altitude_max"), fade = (std::max)((hi - lo) * 0.08f, 1e-4f);
             const FieldPtr altitude = Op(GEO_OP_MUL, F, {Smooth(lo - fade, lo + fade, y), Op(GEO_OP_SUB, F, {K(1), Smooth(hi - fade, hi + fade, y)})});
             // 群れ：植物は広くまとまり、岩は急斜面の足元に集まりやすい
             const FieldPtr noise = Noise(Scaled(p, c.Float("clump_scale")), ProcStudio::FractalType::FBm, 3, c.Int("seed") + 7);
             const FieldPtr clump = Op(GEO_OP_MIX, F, {K(1), Smooth(0.42f, 0.62f, noise), K(c.Float("clumping"))});
-            FieldPtr d = Op(GEO_OP_MUL, F, {Op(GEO_OP_MUL, F, {altitude, clump}), Op(GEO_OP_MUL, F, {SlopeWeight(c.Float("max_slope")), K(c.Float("density"))})});
+            FieldPtr d = Op(GEO_OP_MUL, F, {Op(GEO_OP_MUL, F, {altitude, clump}), Op(GEO_OP_MUL, F, {SlopeWeight(c.Float("max_slope"), flat), K(c.Float("density"))})});
             if (rocks)
-                d = Op(GEO_OP_MUL, F, {d, Op(GEO_OP_MIX, F, {K(1), K(0.25f), Smooth(0.85f, 0.98f, Y(Fields::Normal()))})});
+                d = Op(GEO_OP_MUL, F, {d, Op(GEO_OP_MIX, F, {K(1), K(0.25f), Smooth(0.85f, 0.98f, flat)})});
             c.Set("density", d);
         }
     }
@@ -232,10 +234,10 @@ namespace GeoNodes
                 c.Set("terrain", std::move(g));
             });
         NodeBuilder(list, "slope_mask", "Slope Mask", kTerrain, "傾きが指定した範囲にある場所を 1 にします", "傾斜 斜面 崖 mask steep")
-            .FloatIn("min", "Min Angle", 0, 0, kPi).AsAngle().FloatIn("max", "Max Angle", 0.6f, 0, kPi).AsAngle().FloatIn("falloff", "Falloff", 0.1f, 0.0001f, kPi).AsAngle()
+            .FloatIn("min", "Min Angle", 0, 0, kPi).AsAngle().FloatIn("max", "Max Angle", 0.6f, 0, kPi).AsAngle().FloatIn("falloff", "Falloff", 0.1f, 0.0001f, kPi).AsAngle().VecIn("up", "Up", {0, 1, 0}, kField).Tip("上とみなす向き。惑星では Position をつなぎます")
             .Out("mask", "Mask", F, SocketUse::Source).Gpu()
             .Run([](ExecContext& c) {
-                const FieldPtr angle = Op(GEO_OP_ACOS, F, {Y(Fields::Normal())});
+                const FieldPtr angle = Op(GEO_OP_ACOS, F, {Flatness(c.Field("up"))});
                 const float lo = c.Float("min"), hi = c.Float("max"), f = c.Float("falloff");
                 const FieldPtr lower = lo > 0 ? Smooth(lo - f, lo, angle) : K(1);
                 c.Set("mask", Op(GEO_OP_MUL, F, {lower, Op(GEO_OP_SUB, F, {K(1), Smooth(hi, hi + f, angle)})}));
@@ -252,13 +254,13 @@ namespace GeoNodes
                 c.Set("mask", Op(GEO_OP_MUL, F, {Smooth(lo - f, lo, y), Op(GEO_OP_SUB, F, {K(1), Smooth(hi, hi + f, y)})}));
             });
         NodeBuilder(list, "biome_distribution", "Biome Distribution", kTerrain, "気温と湿度からバイオームの番号と色を決めます（0 海 / 1 砂浜 / 2 砂漠 / 3 草原 / 4 森林 / 5 ツンドラ / 6 岩 / 7 雪）", "バイオーム 気候 植生 climate color")
-            .FloatIn("altitude", "Altitude", 0, -1e6f, 1e6f, kField).Tip("海面からの高さ").FloatIn("altitude_range", "Mountain Height", 5, 0.0001f, 1e6f).FloatIn("temperature", "Temperature", 0.6f, 0, 1, kField).FloatIn("moisture", "Moisture", 0.5f, 0, 1, kField)
+            .FloatIn("altitude", "Altitude", 0, -1e6f, 1e6f, kField).Tip("海面からの高さ").FloatIn("altitude_range", "Mountain Height", 5, 0.0001f, 1e6f).FloatIn("temperature", "Temperature", 0.6f, 0, 1, kField).FloatIn("moisture", "Moisture", 0.5f, 0, 1, kField).VecIn("up", "Up", {0, 1, 0}, kField).Tip("上とみなす向き。惑星では Position をつなぎます")
             .Out("biome", "Biome", SocketType::Int, SocketUse::Source).Out("color", "Color", SocketType::Color, SocketUse::Source).Gpu()
             .Run([](ExecContext& c) {
                 const FieldPtr h = Op(GEO_OP_DIV, F, {c.Field("altitude"), c.Field("altitude_range")});
                 // 高いほど寒い
                 const FieldPtr t = Op(GEO_OP_SUB, F, {c.Field("temperature"), Op(GEO_OP_MUL, F, {Op(GEO_OP_MAX, F, {h, K(0)}), K(0.7f)})}), m = c.Field("moisture");
-                const FieldPtr steep = Op(GEO_OP_LESS, SocketType::Bool, {Y(Fields::Normal()), K(0.62f)});
+                const FieldPtr flat = Flatness(c.Field("up")), steep = Op(GEO_OP_LESS, SocketType::Bool, {flat, K(0.62f)});
                 const auto below = [](const FieldPtr& a, float v) { return Op(GEO_OP_LESS, SocketType::Bool, {a, K(v)}); };
                 const auto pick = [](const FieldPtr& otherwise, const FieldPtr& value, const FieldPtr& when) { return Op(GEO_OP_SELECT, value->Type, {otherwise, value, when}); };
                 struct Biome
@@ -273,7 +275,7 @@ namespace GeoNodes
                     v = pick(v, leaf(forest), Op(GEO_OP_NOT, SocketType::Bool, {below(m, 0.52f)}));
                     v = pick(v, leaf(tundra), below(t, 0.34f));
                     v = pick(v, leaf(rock), steep);
-                    v = pick(v, leaf(snow), Op(GEO_OP_AND, SocketType::Bool, {below(t, 0.2f), Op(GEO_OP_NOT, SocketType::Bool, {below(Y(Fields::Normal()), 0.5f)})}));
+                    v = pick(v, leaf(snow), Op(GEO_OP_AND, SocketType::Bool, {below(t, 0.2f), Op(GEO_OP_NOT, SocketType::Bool, {below(flat, 0.5f)})}));
                     v = pick(v, leaf(beach), below(h, 0.015f));
                     return pick(v, leaf(sea), below(h, 0));
                 };
